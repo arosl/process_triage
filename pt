@@ -7,7 +7,7 @@
 #
 set -euo pipefail
 
-readonly VERSION="2.3.0-herdr.1"
+readonly VERSION="2.3.0-herdr.2"
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Configuration
