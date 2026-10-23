@@ -12,6 +12,7 @@ arosl/process_triage is a fork of [Dicklesworthstone/process_triage](https://git
 | CI's version-format check accepts that suffix | the check accepted only `X.Y.Z` | 8e94674 |
 | `.beads/` is no longer tracked, except its `.gitignore`, which ignores everything. The files stay on disk, and the fork's own work is tracked in this checkout's br. It is not part of a release. | ACFS's agents take reports on pt in this repo (the operator, 2026-10-14), and br writes the local user name and checkout path into every bead, while this fork is public | b643128 |
 | A bare `pt update` runs the installer without `--verify` and warns that the release is unsigned; `pt update --verify` still requires a signature | the fork has no signing key (the operator, 2026-10-12), so a verified update refused every fork release | 83054a3 |
+| `release.yml`'s release notes take the install URL from `${{ github.repository }}`, show `--verify` only for a signed release, and say when a release is unsigned | the notes told readers to curl upstream's installer and to use a `--verify` that refuses the fork's releases | 2d3738b |
 
 ## Releases
 
@@ -22,7 +23,7 @@ Releases are unsigned: the fork has no signing key. A bare `pt update` installs 
 | Release | Base |
 |---|---|
 | v2.3.0-herdr.1 | upstream's v2.3.0, plus the herdr, `OWNER`, version-suffix and CI changes above |
-| v2.3.0-herdr.2 | v2.3.0-herdr.1, plus the local bead queue and the unsigned `pt update` |
+| v2.3.0-herdr.2 | v2.3.0-herdr.1, plus the local bead queue, the unsigned `pt update` and the release notes |
 
 ## Merging upstream
 
