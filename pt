@@ -270,8 +270,9 @@ Wrapper options (before the command):
 
 Wrapper commands (work even when pt-core is missing):
   help            Show wrapper-aware top-level help
-  update          Run the verified installer update flow (fails closed on unsigned releases;
-                  --no-verify to override); \`pt update rollback|list-backups|...\` go to pt-core
+  update          Run the release's installer (this fork's releases are unsigned, so it runs
+                  without signature verification; --verify requires a signature and refuses
+                  them); \`pt update rollback|list-backups|...\` go to pt-core
   history         Show learned decision memory from decisions.json
   clear [TEXT]    Clear learned decisions (only patterns containing TEXT) after confirmation
   deep            Alias for \`deep-scan\`
@@ -320,16 +321,18 @@ fetch_to_file() {
 }
 
 # Bare `pt update [--verify|--no-verify]`: run the published release's installer.
+# This fork's releases are unsigned (it has no signing key; FORK.md), so a bare
+# `pt update` runs the installer as --no-verify does. --verify still requires a
+# signature, and the installer refuses the fork's releases with it.
 run_update() {
-    local verify_arg="--verify"
+    local verify_arg="--no-verify"
     if [[ $# -gt 1 ]]; then
         echo "Error: unexpected arguments to 'pt update': $*" >&2
         exit 2
     fi
-    if [[ "${1:-}" == "--no-verify" ]]; then
-        verify_arg="--no-verify"
-        echo "Warning: --no-verify: installing WITHOUT signature/checksum verification." >&2
-    elif [[ -n "${1:-}" && "$1" != "--verify" ]]; then
+    if [[ "${1:-}" == "--verify" ]]; then
+        verify_arg="--verify"
+    elif [[ -n "${1:-}" && "$1" != "--no-verify" ]]; then
         echo "Error: unknown update option '$1' (use --verify or --no-verify, or a pt-core update subcommand such as rollback)." >&2
         exit 2
     fi
@@ -364,6 +367,10 @@ run_update() {
         echo "(network problem, or that release is not published yet). Nothing was changed." >&2
         exit 1
     fi
+    # Said only now, so a failed lookup or download never reads as a verification problem.
+    if [[ "$verify_arg" == "--no-verify" ]]; then
+        echo "Warning: this fork's releases are unsigned: installing WITHOUT signature/checksum verification ('pt update --verify' requires a signature)." >&2
+    fi
     # Fed through a pipe, exactly as `curl ... | bash -s` would run it (the installer
     # behaves differently when its stdin is a pipe).
     local status=0
@@ -372,7 +379,7 @@ run_update() {
     if [[ $status -ne 0 ]]; then
         echo "Update failed: the v${target_version} installer exited with status ${status}; its message is above." >&2
         if [[ "$verify_arg" == "--verify" ]]; then
-            echo "If it refused an unsigned release or an unknown signing key, 'pt update --no-verify' installs it unverified." >&2
+            echo "If it refused an unsigned release (this fork publishes no signatures) or an unknown signing key, 'pt update' without --verify installs it unverified." >&2
         fi
     fi
     exit $status

@@ -306,7 +306,7 @@ EOF
     [[ "$output" != *"pt version"* ]]
 }
 
-@test "wrapper: update enforces VERIFY=1 for installer invocation" {
+@test "wrapper: a bare update runs the installer without --verify (the fork's releases are unsigned)" {
     cat > "${MOCK_BIN_DIR}/curl" << 'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -316,14 +316,13 @@ if [[ "${@: -1}" == */releases/latest ]]; then
   exit 0
 fi
 
-# Return an installer script to stdout. The script fails unless VERIFY=1.
+# Return an installer script to stdout. Like the fork's installer facing its
+# own unsigned release, it fails when asked to verify.
 cat <<'INSTALLER'
 #!/usr/bin/env bash
 set -euo pipefail
-# Like the published installers (<= v2.1.0), which reset VERIFY=0 at startup:
-# only the --verify argument turns verification on.
-if [[ " $* " != *" --verify "* ]]; then
-  echo "VERIFY missing" >&2
+if [[ " $* " != *" --no-verify "* || "${VERIFY:-}" != 0 ]]; then
+  echo "unexpected verification request: $* VERIFY=${VERIFY:-}" >&2
   exit 44
 fi
 exit 0
@@ -338,6 +337,7 @@ EOF
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"Updating Process Triage to v"* ]]
+    [[ "$output" == *"this fork's releases are unsigned"* ]]
 }
 
 @test "wrapper: update resolves latest version and fetches matching installer" {
@@ -360,10 +360,9 @@ if [[ "$url" == *"/v9.9.9/install.sh" ]]; then
   cat <<'INSTALLER'
 #!/usr/bin/env bash
 set -euo pipefail
-# Like the published installers (<= v2.1.0), which reset VERIFY=0 at startup:
-# only the --verify argument turns verification on.
-if [[ " $* " != *" --verify "* ]]; then
-  echo "VERIFY missing" >&2
+# A bare update runs the fork's installer without verification.
+if [[ " $* " != *" --no-verify "* ]]; then
+  echo "--no-verify missing" >&2
   exit 44
 fi
 exit 0
@@ -503,7 +502,7 @@ EOF
     chmod +x "${MOCK_BIN_DIR}/wget"
     local download_log="${TEST_DIR}/wget.log" installer_log="${TEST_DIR}/wget-installer.log"
     run env PT_DOWNLOAD_LOG="$download_log" PT_INSTALLER_LOG="$installer_log" \
-        PATH="$MOCK_BIN_DIR" TMPDIR="$TEST_DIR" "$PT_SCRIPT" update
+        PATH="$MOCK_BIN_DIR" TMPDIR="$TEST_DIR" "$PT_SCRIPT" update --verify
     [ "$status" -eq 0 ]
     [ "$(wc -l < "$download_log")" -eq 2 ]
     grep -qx 'https://api.github.com/repos/arosl/process_triage/releases/latest' "$download_log"
@@ -567,20 +566,19 @@ EOF
     chmod +x "${MOCK_BIN_DIR}/curl"
 }
 
-@test "wrapper: update fails closed on an unverifiable release and says how to override" {
+@test "wrapper: a bare update installs the fork's unsigned release and warns that it is unverified" {
     write_unsigned_release_curl
     local log="${TEST_DIR}/installer.log"
 
     run env PT_CORE_PATH="$MOCK_PT_CORE" PT_INSTALLER_LOG="$log" \
         PATH="${MOCK_BIN_DIR}:$PATH" "$PT_SCRIPT" update
 
-    [ "$status" -ne 0 ]
-    # The installer's own reason is shown; the wrapper does not guess another one.
-    [[ "$output" == *"does not publish release-signing-public.pem"* ]]
-    [[ "$output" == *"installer exited with status 1"* ]]
-    [[ "$output" == *"pt update --no-verify"* ]]
-    grep -q '^INSTALLER_ARGS=--verify$' "$log"
-    grep -q '^INSTALLER_VERIFY=1$' "$log"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"WITHOUT signature/checksum verification"* ]]
+    [[ "$output" == *"pt update --verify"* ]]
+    [[ "$output" != *"does not publish release-signing-public.pem"* ]]
+    grep -q '^INSTALLER_ARGS=--no-verify$' "$log"
+    grep -q '^INSTALLER_VERIFY=0$' "$log"
 }
 
 @test "wrapper: explicit --verify preserves the signed installer refusal" {
@@ -588,7 +586,11 @@ EOF
     local log="${TEST_DIR}/installer-explicit-verify.log"
     run env PT_INSTALLER_LOG="$log" PATH="${MOCK_BIN_DIR}:$PATH" "$PT_SCRIPT" update --verify
     [ "$status" -eq 1 ]
+    # The installer's own reason is shown; the wrapper does not guess another one.
     [[ "$output" == *"does not publish release-signing-public.pem"* ]]
+    [[ "$output" == *"installer exited with status 1"* ]]
+    [[ "$output" == *"'pt update' without --verify"* ]]
+    [[ "$output" != *"WITHOUT signature/checksum verification"* ]]
     grep -q '^INSTALLER_ARGS=--verify$' "$log"
     grep -q '^INSTALLER_VERIFY=1$' "$log"
 }
@@ -712,10 +714,10 @@ isolated_wrapper() {
     local installer_log="${TEST_DIR}/missing-core-installer.log"
     run env -u PT_CORE_PATH HOME="${TEST_DIR}/home" PATH="${MOCK_BIN_DIR}:/usr/bin:/bin" \
         PT_INSTALLER_LOG="$installer_log" "$pt" update
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"does not publish release-signing-public.pem"* ]]
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Updating Process Triage to v9.9.9"* ]]
     [[ "$output" != *"binary not found"* ]]
-    grep -q '^INSTALLER_ARGS=--verify$' "$installer_log"
+    grep -q '^INSTALLER_ARGS=--no-verify$' "$installer_log"
 }
 
 @test "wrapper: a symlinked wrapper finds pt-core next to its real location" {
