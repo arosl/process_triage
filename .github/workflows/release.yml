@@ -342,12 +342,7 @@ jobs:
 
           ### Quick Install (recommended)
           ```bash
-          curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/process_triage/main/install.sh | bash
-          ```
-
-          ### Verify Installation
-          ```bash
-          curl -fsSL https://raw.githubusercontent.com/Dicklesworthstone/process_triage/main/install.sh | bash -s -- --verify
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash
           ```
 
           ### Manual Installation
@@ -380,7 +375,18 @@ jobs:
           # Compare against release-signing-public.pem.sha256
           openssl dgst -sha256 -verify release-signing-public.pem -signature <artifact>.sig <artifact>
           ```
+
+          ### Verified Installation
+          ```bash
+          curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash -s -- --verify
+          ```
           SIGNED
+          else
+            cat >> release-notes.md << 'UNSIGNED'
+
+          ## Unsigned Release
+          No signing key built this release, so it publishes no `*.sig` files: `install.sh --verify` and `pt update --verify` refuse it. `checksums.sha256` still lists every artifact.
+          UNSIGNED
           fi
 
           cat >> release-notes.md << 'PLATFORMS'
