@@ -1,0 +1,35 @@
+schema_version: 2
+name: playbook
+description: Auto-generated from cass-memory reflections
+metadata:
+  createdAt: 2026-11-11T16:59:31.168Z
+  totalReflections: 0
+  totalSessionsProcessed: 0
+deprecatedPatterns: []
+bullets:
+  - id: b-mwcd6db5-53wa39
+    content: "Before blaming your change for a failing test in a forked Rust tool
+      (pt-core), run the same test at upstream HEAD in a git worktree sharing
+      CARGO_TARGET_DIR: some tests depend on the environment (an ancestor
+      process named claude)."
+    category: general
+    kind: workflow_rule
+    type: rule
+    isNegative: false
+    scope: workspace
+    source: learned
+    tags: []
+    state: draft
+    maturity: candidate
+    createdAt: 2026-11-11T16:59:31.169Z
+    updatedAt: 2026-11-11T16:59:31.169Z
+    sourceSessions:
+      - manual-cli
+    sourceAgents:
+      - unknown
+    helpfulCount: 0
+    harmfulCount: 0
+    feedbackEvents: []
+    deprecated: false
+    pinned: false
+    confidenceDecayHalfLifeDays: 90
