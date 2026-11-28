@@ -2,16 +2,18 @@
 
 arosl/process_triage is a fork of [Dicklesworthstone/process_triage](https://github.com/Dicklesworthstone/process_triage), made for [arosl/agentic_coding_flywheel_setup](https://github.com/arosl/agentic_coding_flywheel_setup). That ACFS fork runs its coding agents in [herdr](https://herdr.dev) instead of tmux, and upstream's pt classes the herdr server as an abandoned process that is safe to kill. The fork follows upstream closely and carries only the changes below. Upstream is merged regularly, in a worktree (see "Merging upstream").
 
+Last merge: upstream `main` at b4f44dc (committed 2026-11-27 22:10 -0500; v2.4.2 and 145 commits after it), merged in 40dd523 on 2026-11-28.
+
 ## Changes from upstream
 
 | Change | Why | Commit |
 |---|---|---|
-| herdr is treated as a terminal multiplexer, like tmux and screen: its server is protected, and a herdr pane counts as a session signal | pt must never kill the server that runs every agent | 38c08b8 |
+| herdr is treated as a terminal multiplexer, like tmux and screen: its server is protected, and a herdr pane counts as a session signal | pt must never kill the server that runs every agent | 38c08b8; 40dd523 moved its session check onto upstream's fail-closed session analysis |
 | `install.sh` defaults `OWNER` to arosl, and the `pt` wrapper's `pt update` reads the fork's releases | an install or an update would otherwise fetch upstream's build, which lacks the herdr change | d5d7065 |
 | The version carries a `-herdr.N` suffix (`2.3.0-herdr.1`), and the installer's installed-version check keeps the suffix | it tells the fork's builds apart from upstream's; without the suffix the check never matches, and every run reinstalls | d5d7065 |
 | CI's version-format check accepts that suffix | the check accepted only `X.Y.Z` | 8e94674 |
 | `.beads/` is no longer tracked, except its `.gitignore`, which ignores everything. The files stay on disk, and the fork's own work is tracked in this checkout's br. It is not part of a release. | ACFS's agents take reports on pt in this repo (the operator, 2026-10-14), and br writes the local user name and checkout path into every bead, while this fork is public | b643128 |
-| A bare `pt update` runs the installer without `--verify` and warns that the release is unsigned; `pt update --verify` still requires a signature | the fork has no signing key (the operator, 2026-10-12), so a verified update refused every fork release | 83054a3 |
+| A bare `pt update` runs the installer without `--verify` and warns that the release is unsigned; `pt update --verify` still requires a signature | the fork has no signing key (the operator, 2026-10-12), so a verified update refused every fork release | 83054a3; kept in 40dd523 on upstream's direct run of the downloaded installer |
 | `release.yml`'s release notes take the install URL from `${{ github.repository }}`, show `--verify` only for a signed release, and say when a release is unsigned | the notes told readers to curl upstream's installer and to use a `--verify` that refuses the fork's releases | 2d3738b |
 
 ## Releases
@@ -24,6 +26,7 @@ Releases are unsigned: the fork has no signing key. A bare `pt update` installs 
 |---|---|
 | v2.3.0-herdr.1 | upstream's v2.3.0, plus the herdr, `OWNER`, version-suffix and CI changes above |
 | v2.3.0-herdr.2 | v2.3.0-herdr.1, plus the local bead queue, the unsigned `pt update` and the release notes |
+| v2.4.2-herdr.1 | upstream `main` at b4f44dc (v2.4.2 and 145 commits after it), plus every change above |
 
 ## Merging upstream
 
