@@ -4157,7 +4157,7 @@ dependencies = [
 
 [[package]]
 name = "pt-core"
-version = "2.4.2-herdr.1"
+version = "2.4.2-herdr.2"
 dependencies = [
  "assert_cmd",
  "base64",

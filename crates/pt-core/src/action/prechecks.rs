@@ -2105,7 +2105,7 @@ fn kernel_has_no_time_namespaces() -> bool {
     let mut fs = std::mem::MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: fstatfs initializes fs on success, and root owns the descriptor.
     if unsafe { libc::fstatfs(root.as_raw_fd(), fs.as_mut_ptr()) } != 0
-        || unsafe { fs.assume_init() }.f_type != libc::PROC_SUPER_MAGIC
+        || unsafe { fs.assume_init() }.f_type as u64 != libc::PROC_SUPER_MAGIC as u64
         || !root.metadata().is_ok_and(|meta| meta.ino() == 1)
     {
         return false;
