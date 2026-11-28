@@ -50,6 +50,243 @@ pub struct ReportGenerator {
     config: ReportConfig,
 }
 
+/// Recorded session data after validation and the requested export redaction.
+/// Every output format uses the same unknown-aware overview and artifacts.
+#[derive(Debug)]
+pub struct PreparedReport {
+    data: ReportData,
+    recorded: serde_json::Value,
+}
+
+/// Plain-text report destination and markup conventions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextReportFormat {
+    /// Slack mrkdwn with escaped mentions and links.
+    Slack,
+    /// Plain prose suitable for a terminal or saved text file.
+    Prose,
+}
+
+/// Presentation style; every style uses the same recorded facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextReportStyle {
+    /// Compact counts and outcomes.
+    Terse,
+    /// A formal report with recorded timing and candidate details.
+    Formal,
+    /// Separate fact lines including saved host and mode metadata.
+    Technical,
+    /// A conversational introduction to the recorded facts.
+    Conversational,
+}
+
+impl PreparedReport {
+    /// Render the prepared artifacts with the configured HTML sections.
+    pub fn render_html(&self) -> Result<String> {
+        let generator = ReportGenerator::new(self.data.config.clone());
+        let sections = generator.generate_recorded_sections(&self.recorded)?;
+        generator.finish_html(
+            generator.generate_html(&self.data, &sections, Some(&self.recorded["overview"])),
+            &self.data,
+        )
+    }
+
+    /// Summarize recorded observations, never current host state or predictions
+    /// reconstructed under today's policy. Rendering cannot bypass redaction.
+    pub fn render_summary(&self, format: TextReportFormat, style: TextReportStyle) -> String {
+        recorded_text_summary(&self.recorded, format, style)
+    }
+}
+
+fn summary_text(value: &serde_json::Value) -> String {
+    let Some(value) = value.as_str().filter(|value| !value.trim().is_empty()) else {
+        return "unknown".to_string();
+    };
+    value
+        .chars()
+        .take(160)
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect()
+}
+
+fn summary_count(value: &serde_json::Value) -> String {
+    value
+        .as_u64()
+        .map(|count| count.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn summary_recommendation(candidate: &serde_json::Value) -> String {
+    summary_text(
+        candidate
+            .get("recommended_action")
+            .or_else(|| candidate.get("recommendation"))
+            .unwrap_or(&serde_json::Value::Null),
+    )
+}
+
+fn summary_counts(values: impl Iterator<Item = String>) -> String {
+    let mut counts = std::collections::BTreeMap::new();
+    for value in values {
+        *counts.entry(value).or_insert(0usize) += 1;
+    }
+    if counts.is_empty() {
+        return "none recorded".to_string();
+    }
+    counts
+        .into_iter()
+        .map(|(value, count)| format!("{value} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn verification_text(recorded: &serde_json::Value) -> String {
+    let Some(summary) = recorded.get("verification") else {
+        return "No independent verification is available in this report.".into();
+    };
+    let counts = summary["outcomes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(outcome, count)| format!("{} {count}", outcome.replace('_', " ")))
+        .collect::<Vec<_>>();
+    format!(
+        "Independent verification at {}: {} observed outcomes{}.",
+        summary_text(&summary["completed_at"]),
+        summary_count(&summary["count"]),
+        if counts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", counts.join(", "))
+        }
+    )
+}
+
+/// Text formats deliberately consume the already redacted, null-aware snapshot
+/// used by HTML. Recommendations and outcome records remain distinct facts.
+fn recorded_text_summary(
+    recorded: &serde_json::Value,
+    format: TextReportFormat,
+    style: TextReportStyle,
+) -> String {
+    let overview = &recorded["overview"];
+    let session = summary_text(&overview["session_id"]);
+    let state = summary_text(&overview["state"]);
+    let scanned = summary_count(&overview["processes_scanned"]);
+    let candidate_count = summary_count(&overview["candidates_found"]);
+    let minimal = overview["export_profile"] == "minimal";
+    let candidates = recorded
+        .pointer("/plan/candidates")
+        .and_then(|v| v.as_array());
+    let recommendations = if minimal {
+        "withheld by the minimal profile".to_string()
+    } else if let Some(candidates) = candidates {
+        summary_counts(candidates.iter().map(summary_recommendation))
+    } else {
+        "not recorded".to_string()
+    };
+    let outcomes = recorded["outcomes"].as_array();
+    let outcome_count = outcomes
+        .map(|outcomes| outcomes.len() as u64)
+        .or_else(|| recorded["outcome_count"].as_u64());
+    let outcome_summary = match outcome_count {
+        Some(count) if count > 0 && minimal => {
+            format!("{count} recorded entries; details withheld by the minimal profile")
+        }
+        Some(count) if count > 0 => {
+            let statuses = summary_counts(
+                outcomes
+                    .into_iter()
+                    .flatten()
+                    .map(|outcome| summary_text(&outcome["status"])),
+            );
+            format!("{count} recorded entries ({statuses})")
+        }
+        _ => "not recorded; execution is unknown".to_string(),
+    };
+    // The legacy aggregate counts success/failed entries, not proven signal
+    // deliveries. Timeouts and refusals remain visible in the status counts.
+    let kill_outcomes = format!(
+        "Kill outcome records: success/failure entries {}; successes {}.",
+        summary_count(&overview["kills_attempted"]),
+        summary_count(&overview["kills_successful"]),
+    );
+    let mut facts = vec![
+        format!(
+            "Recorded state: {state}; processes scanned: {scanned}; candidates: {candidate_count}."
+        ),
+        format!("Recommendations: {recommendations}."),
+        format!("Outcomes: {outcome_summary}."),
+        kill_outcomes,
+        verification_text(recorded),
+    ];
+    if style != TextReportStyle::Terse {
+        facts.push(format!(
+            "Recorded start: {}; terminal transition: {}.",
+            summary_text(&overview["started_at"]),
+            summary_text(&overview["ended_at"]),
+        ));
+        if let Some(candidates) = candidates.filter(|candidates| !candidates.is_empty()) {
+            let details = candidates
+                .iter()
+                .take(5)
+                .map(|candidate| {
+                    format!(
+                        "PID {}: {}",
+                        summary_count(&candidate["pid"]),
+                        summary_recommendation(candidate),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            facts.push(format!(
+                "Recorded candidates (first {} of {}): {details}.",
+                candidates.len().min(5),
+                candidates.len(),
+            ));
+        }
+        facts.push(format!(
+            "Export profile: {}. Recommendations do not establish execution.",
+            summary_text(&overview["export_profile"]),
+        ));
+    }
+    if style == TextReportStyle::Technical {
+        facts.push(format!(
+            "Recorded host: {}; mode: {}.",
+            summary_text(&overview["host_id"]),
+            summary_text(&overview["mode"]),
+        ));
+    }
+    let title = match style {
+        TextReportStyle::Terse | TextReportStyle::Technical => {
+            format!("Process Triage — session {session}")
+        }
+        TextReportStyle::Formal => format!("Process Triage report for session {session}"),
+        TextReportStyle::Conversational => {
+            format!("Here's the recorded triage summary for session {session}.")
+        }
+    };
+    match format {
+        TextReportFormat::Slack => {
+            // Prevent saved metadata from turning into Slack mentions or links.
+            let text = format!("*{title}*\n• {}", facts.join("\n• "));
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        }
+        TextReportFormat::Prose if style == TextReportStyle::Technical => {
+            format!("{title}\n{}", facts.join("\n"))
+        }
+        TextReportFormat::Prose => format!("{title}\n\n{}", facts.join(" ")),
+    }
+}
+
 /// A session ends at its recorded terminal transition, not at an update or
 /// export. Resumed sessions and incomplete or inconsistent history stay unknown.
 pub fn recorded_session_end(metadata: &serde_json::Value) -> Option<DateTime<Utc>> {
@@ -80,6 +317,156 @@ pub fn recorded_session_end(metadata: &serde_json::Value) -> Option<DateTime<Utc
     (ended >= started).then_some(ended)
 }
 
+/// Join only the exported inventory and inference. Birth identities can already
+/// be pseudonyms in a shared archive, so compare their recorded values exactly.
+fn archived_snapshot_report<R: Read + Seek>(
+    reader: &mut pt_bundle::BundleReader<R>,
+    overview: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    use serde_json::{json, Value};
+    use std::collections::{BTreeMap, HashSet};
+
+    let inventory: Value = reader.read_json("scan/inventory.json")?;
+    let inference: Value = reader.read_json("inference/results.json")?;
+    let invalid = |message: &str| ReportError::MissingData(format!("recorded snapshot: {message}"));
+    for source in [&inventory, &inference] {
+        if source["session_id"].as_str() != Some(reader.manifest().session_id.as_str())
+            || source["host_id"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty())
+            || source["host_id"] != inventory["host_id"]
+            || (overview["host_id"] != "unknown" && source["host_id"] != overview["host_id"])
+            || (reader.manifest().host_id != "unknown"
+                && source["host_id"] != reader.manifest().host_id)
+        {
+            return Err(invalid("inconsistent session or host identity"));
+        }
+        if source["schema_version"]
+            .as_str()
+            .and_then(|v| v.split('.').next())
+            != Some("1")
+        {
+            return Err(invalid("unsupported snapshot schema"));
+        }
+        // Older exports calculated this digest over the sanitized JSON, which
+        // can differ from the local source payload. The ZIP entry is separately
+        // verified by read_json before any of these values are used.
+        if source["integrity_sha256"]
+            != pt_bundle::FileEntry::compute_checksum(&serde_json::to_vec(&source["payload"])?)
+        {
+            return Err(invalid("payload checksum mismatch"));
+        }
+    }
+    let inventory_payload = &inventory["payload"];
+    let inference_payload = &inference["payload"];
+    let records = inventory_payload["records"]
+        .as_array()
+        .ok_or_else(|| invalid("missing inventory records"))?;
+    let inferences = inference_payload["candidates"]
+        .as_array()
+        .ok_or_else(|| invalid("missing inference candidates"))?;
+    if inventory_payload["record_count"].as_u64() != Some(records.len() as u64)
+        || inference_payload["candidate_count"].as_u64() != Some(inferences.len() as u64)
+    {
+        return Err(invalid("recorded artifact counts disagree"));
+    }
+
+    let mut by_pid = BTreeMap::new();
+    let mut births = HashSet::new();
+    for record in records {
+        let pid = record["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or_else(|| invalid("invalid inventory PID"))?;
+        let birth = record["start_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && *id != "[REDACTED]")
+            .ok_or_else(|| invalid("missing process birth identity"))?;
+        if !births.insert(birth) || by_pid.insert(pid, record).is_some() {
+            return Err(invalid("duplicate inventory identity"));
+        }
+    }
+    let mut candidates = BTreeMap::new();
+    for row in inferences {
+        let pid = row["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .ok_or_else(|| invalid("invalid inference PID"))?;
+        let process = by_pid
+            .get(&pid)
+            .filter(|p| p["start_id"] == row["start_id"])
+            .ok_or_else(|| invalid("inference does not match its inventory birth identity"))?;
+        let mut posterior = serde_json::Map::new();
+        let mut sum = 0.0;
+        for class in ["useful", "useful_bad", "abandoned", "zombie"] {
+            let value = &row[format!("posterior_{class}")];
+            sum += value
+                .as_f64()
+                .filter(|p| (0.0..=1.0).contains(p))
+                .ok_or_else(|| invalid("invalid posterior probability"))?;
+            posterior.insert(class.into(), value.clone());
+        }
+        if (sum - 1.0).abs() > 1e-6
+            || row
+                .get("evidence_ledger")
+                .is_some_and(|ledger| !ledger.is_object())
+        {
+            return Err(invalid("invalid posterior or evidence ledger"));
+        }
+        let mut candidate = json!({
+            "pid": pid, "start_id": process["start_id"], "posterior": posterior,
+        });
+        for (source, dest) in [
+            ("comm", "command_short"),
+            ("cmd", "command"),
+            ("elapsed_secs", "age_seconds"),
+            ("ppid", "ppid"),
+            ("uid", "uid"),
+            ("state", "state"),
+            ("identity_quality", "identity_quality"),
+            ("start_time_unix", "start_time_unix"),
+        ] {
+            if let Some(value) = process.get(source) {
+                candidate[dest] = value.clone();
+            }
+        }
+        for field in [
+            "classification",
+            "confidence",
+            "recommended_action",
+            "score",
+            "evidence_ledger",
+            "blast_radius_risk_level",
+            "blast_radius_total_affected",
+            "provenance_evidence_completeness",
+            "provenance_score_terms",
+            "provenance_log_odds_shift",
+        ] {
+            if let Some(value) = row.get(field) {
+                candidate[field] = value.clone();
+            }
+        }
+        if candidates.insert(pid, candidate).is_some() {
+            return Err(invalid("duplicate inference PID"));
+        }
+    }
+    Ok(json!({
+        "session_id": inference["session_id"],
+        "generated_at": inference["generated_at"],
+        "host_id": inference["host_id"],
+        "summary": {
+            "total_processes_scanned": inventory_payload["total_system_processes"],
+            "protected_filtered": inventory_payload["protected_filtered"],
+        },
+        "source": {
+            "artifact_path": "inference/results.json", "session_id": inference["session_id"],
+            "host_id": inference["host_id"], "integrity_sha256": inference["integrity_sha256"],
+        },
+        "candidates": candidates.into_values().collect::<Vec<_>>(),
+    }))
+}
+
 impl ReportGenerator {
     /// Create a new report generator with configuration.
     pub fn new(config: ReportConfig) -> Self {
@@ -101,6 +488,14 @@ impl ReportGenerator {
         &self,
         reader: &mut pt_bundle::BundleReader<R>,
     ) -> Result<String> {
+        self.prepare_from_bundle(reader)?.render_html()
+    }
+
+    /// Read and redact verified bundle artifacts once for any report format.
+    pub fn prepare_from_bundle<R: Read + Seek>(
+        &self,
+        reader: &mut pt_bundle::BundleReader<R>,
+    ) -> Result<PreparedReport> {
         debug!("Generating report from bundle");
 
         let overview = self.build_overview_from_manifest(reader.manifest());
@@ -113,6 +508,14 @@ impl ReportGenerator {
         if reader.has_file("session/context.json") {
             let context: serde_json::Value =
                 serde_json::from_slice(&reader.read_verified("session/context.json")?)?;
+            if context
+                .get("session_id")
+                .is_some_and(|id| id != &overview.session_id)
+            {
+                return Err(ReportError::MissingData(
+                    "bundle context session ID mismatch".into(),
+                ));
+            }
             recorded_overview["host_id"] = context["host_id"].clone();
             recorded_overview["os_family"] = context["os"]["family"].clone();
             recorded_overview["arch"] = context["os"]["arch"].clone();
@@ -120,25 +523,53 @@ impl ReportGenerator {
         if reader.has_file("session/manifest.json") {
             let metadata: serde_json::Value =
                 serde_json::from_slice(&reader.read_verified("session/manifest.json")?)?;
+            if metadata
+                .get("session_id")
+                .is_some_and(|id| id != &overview.session_id)
+            {
+                return Err(ReportError::MissingData(
+                    "bundle session manifest ID mismatch".into(),
+                ));
+            }
             recorded_overview["started_at"] = metadata["timing"]["created_at"].clone();
             recorded_overview["state"] = metadata["state"].clone();
             recorded_overview["mode"] = metadata["mode"].clone();
             recorded_overview["ended_at"] = serde_json::to_value(recorded_session_end(&metadata))?;
         }
+        let mut summary = if reader.has_file("summary.json") {
+            Some(reader.read_summary::<serde_json::Value>()?)
+        } else {
+            None
+        };
+        let verification = summary
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|fields| fields.remove("action_verification"))
+            .map(serde_json::from_value)
+            .transpose()?;
         let plan: Option<serde_json::Value> = reader.read_plan()?;
         let plan = match plan {
             Some(plan) => plan,
-            None if reader.has_file("summary.json") => {
-                serde_json::json!({"summary": reader.read_summary::<serde_json::Value>()?})
+            None if reader.has_file("inference/results.json") => {
+                archived_snapshot_report(reader, &recorded_overview)?
             }
-            None => serde_json::json!({}),
+            None => summary.map_or_else(
+                || serde_json::json!({}),
+                |summary| serde_json::json!({"summary":summary}),
+            ),
         };
         let outcomes = if reader.has_file("logs/outcomes.jsonl") {
             parse_outcomes(&reader.read_verified("logs/outcomes.jsonl")?)?
         } else {
             Vec::new()
         };
-        self.generate_recorded_artifacts(overview, recorded_overview, &plan, &outcomes)
+        self.prepare_recorded_artifacts(
+            overview,
+            recorded_overview,
+            &plan,
+            &outcomes,
+            verification.as_ref(),
+        )
     }
 
     /// Render recorded plan evidence and outcomes without reconstructing missing
@@ -149,17 +580,56 @@ impl ReportGenerator {
         plan: &serde_json::Value,
         outcomes: &[serde_json::Value],
     ) -> Result<String> {
-        let recorded_overview = serde_json::to_value(&overview)?;
-        self.generate_recorded_artifacts(overview, recorded_overview, plan, outcomes)
+        self.prepare_from_session_artifacts(overview, plan, outcomes)?
+            .render_html()
     }
 
-    fn generate_recorded_artifacts(
+    /// Validate and redact saved session artifacts without choosing a format.
+    pub fn prepare_from_session_artifacts(
+        &self,
+        overview: OverviewSection,
+        plan: &serde_json::Value,
+        outcomes: &[serde_json::Value],
+    ) -> Result<PreparedReport> {
+        self.prepare_from_verified_session_artifacts(overview, plan, outcomes, None)
+    }
+
+    /// Prepare a report using observations bound to the session's recorded plan.
+    pub fn prepare_from_verified_session_artifacts(
+        &self,
+        overview: OverviewSection,
+        plan: &serde_json::Value,
+        outcomes: &[serde_json::Value],
+        verification: Option<&serde_json::Value>,
+    ) -> Result<PreparedReport> {
+        let verification = verification
+            .map(|saved| {
+                pt_bundle::writer::VerificationSummary::from_artifacts(
+                    &overview.session_id,
+                    plan,
+                    saved,
+                )
+            })
+            .transpose()?
+            .flatten();
+        let recorded_overview = serde_json::to_value(&overview)?;
+        self.prepare_recorded_artifacts(
+            overview,
+            recorded_overview,
+            plan,
+            outcomes,
+            verification.as_ref(),
+        )
+    }
+
+    fn prepare_recorded_artifacts(
         &self,
         mut overview: OverviewSection,
         mut recorded_overview: serde_json::Value,
         plan: &serde_json::Value,
         outcomes: &[serde_json::Value],
-    ) -> Result<String> {
+        verification: Option<&pt_bundle::writer::VerificationSummary>,
+    ) -> Result<PreparedReport> {
         if !plan.is_object()
             || plan
                 .get("candidates")
@@ -177,15 +647,18 @@ impl ReportGenerator {
         let engine = pt_redact::RedactionEngine::new(pt_redact::RedactionPolicy::default())
             .map_err(|error| ReportError::InvalidConfig(error.to_string()))?;
         let candidate_count = plan["candidates"].as_array().map(Vec::len);
-        recorded_overview["candidates_found"] = candidate_count
+        let candidate_count = candidate_count
             .map(serde_json::Value::from)
             .or_else(|| plan.pointer("/summary/candidates_returned").cloned())
             .or_else(|| plan.pointer("/summary/candidates").cloned())
+            .or_else(|| plan.pointer("/summary/candidate_count").cloned())
             .unwrap_or(serde_json::Value::Null);
+        recorded_overview["candidates_found"] = candidate_count.clone();
         recorded_overview["processes_scanned"] = plan
             .pointer("/scan/total_processes")
             .or_else(|| plan.pointer("/summary/total_processes_scanned"))
             .or_else(|| plan.pointer("/summary/total_processes"))
+            .or_else(|| plan.pointer("/summary/total_system_processes"))
             .cloned()
             .unwrap_or(serde_json::Value::Null);
         // The planner records elapsed deep-scan time only when --deep is set;
@@ -235,11 +708,14 @@ impl ReportGenerator {
                 recorded_overview["kills_successful"] = serde_json::json!(successful);
             }
         }
+        let verification = verification
+            .map(|saved| saved.report_value(&overview.session_id))
+            .transpose()?;
         let overview: OverviewSection = serde_json::from_value(
             engine.redact_json_for_export(&serde_json::to_value(overview)?, profile),
         )?;
         let recorded_overview = engine.redact_json_for_export(&recorded_overview, profile);
-        let recorded = if profile == pt_redact::ExportProfile::Minimal {
+        let mut recorded = if profile == pt_redact::ExportProfile::Minimal {
             serde_json::json!({"overview": recorded_overview, "candidate_count": candidate_count, "outcome_count": outcomes.len()})
         } else {
             // One engine preserves correlation between candidate and outcome
@@ -250,6 +726,9 @@ impl ReportGenerator {
                 "outcomes": outcomes.iter().map(|outcome| engine.redact_json_for_export(outcome, profile)).collect::<Vec<_>>(),
             })
         };
+        if let Some(verification) = verification {
+            recorded["verification"] = verification;
+        }
         let data = ReportData {
             config: self.config.clone(),
             generated_at: Utc::now(),
@@ -260,11 +739,7 @@ impl ReportGenerator {
             actions: None,
             galaxy_brain: None,
         };
-        let sections = self.generate_recorded_sections(&recorded)?;
-        self.finish_html(
-            self.generate_html(&data, &sections, Some(&recorded["overview"])),
-            &data,
-        )
+        Ok(PreparedReport { data, recorded })
     }
 
     /// Generate report from structured data.
@@ -313,16 +788,12 @@ impl ReportGenerator {
     }
 
     fn finish_html(&self, html: String, data: &ReportData) -> Result<String> {
-        // Optionally minify
+        // Release builds minify; debug builds keep readable output. Tests call
+        // `minify_report_html` directly so the shipped path is exercised too.
         let output = if cfg!(debug_assertions) {
             html
         } else {
-            let cfg = minify_html::Cfg {
-                minify_js: true,
-                minify_css: true,
-                ..Default::default()
-            };
-            String::from_utf8(minify_html::minify(html.as_bytes(), &cfg)).unwrap_or(html)
+            minify_report_html(html)
         };
 
         info!(
@@ -743,6 +1214,10 @@ impl ReportGenerator {
             html.push_str("<section class=\"card\"><h2>Candidate Processes</h2><p>Candidate details were not recorded in this plan.</p></section>");
         }
         if self.config.sections.actions {
+            html.push_str(&format!(
+                "<section class=\"card\" id=\"recorded-verification\"><h2>Independent Verification</h2><p>{}</p></section>",
+                html_escape(&verification_text(recorded)),
+            ));
             if let Some(outcomes) = recorded.get("outcomes").and_then(|v| v.as_array()) {
                 html.push_str("<section class=\"card\" id=\"recorded-outcomes\"><h2>Recorded Actions and Outcomes</h2>");
                 if outcomes.is_empty() {
@@ -1287,9 +1762,373 @@ fn json_script_escape(s: &str) -> String {
     escaped
 }
 
+/// Minify a rendered report, as release builds do before writing it.
+///
+/// Inline JavaScript is deliberately left unminified. `minify-html` 0.16 hands
+/// scripts to `minify-js` 0.6, which panics on the report's own inline script
+/// (`pass1.rs:288: called Option::unwrap() on a None value`); under the release
+/// profile's `panic = "abort"` that aborted every `pt report` in v2.4.2. Later
+/// `minify-html` releases switch to `oxc`, which pins `bumpalo =3.19.0` and cannot
+/// share a lockfile with ftui's `bumpalo ^3.19.1`. With `minify_js: false` the JS
+/// minifier is never called; HTML whitespace and CSS are still minified.
+fn minify_report_html(html: String) -> String {
+    let cfg = minify_html::Cfg {
+        minify_js: false,
+        minify_css: true,
+        ..Default::default()
+    };
+    String::from_utf8(minify_html::minify(html.as_bytes(), &cfg)).unwrap_or(html)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body of the inline script that defines `REPORT_DATA`.
+    fn report_data_script(html: &str) -> &str {
+        let start = html
+            .find("const REPORT_DATA = ")
+            .expect("report defines REPORT_DATA");
+        let open = html[..start].rfind("<script>").expect("opening script tag") + "<script>".len();
+        let close = start + html[start..].find("</script>").expect("closing script tag");
+        html[open..close].trim()
+    }
+
+    /// The recorded-artifact JSON block. The minifier may drop attribute quotes,
+    /// so locate the element by its id and read from the end of its opening tag.
+    fn recorded_session_data(html: &str) -> serde_json::Value {
+        let id = html
+            .find("recorded-session-data")
+            .expect("rendered recorded artifacts");
+        let body = id + html[id..].find('>').expect("end of opening tag") + 1;
+        let end = body + html[body..].find("</script>").expect("closing script tag");
+        serde_json::from_str(&html[body..end]).expect("recorded artifacts are valid JSON")
+    }
+
+    /// Debug builds skip minification, so the suite never ran the code that
+    /// shipped and every release `pt report` aborted. Run the release minifier
+    /// over real session and bundle reports here, in every build profile.
+    #[test]
+    fn release_minifier_preserves_report_data_and_never_rewrites_inline_scripts() {
+        let generator = ReportGenerator::new(
+            ReportConfig::new()
+                .with_embed_assets(true)
+                .with_galaxy_brain(true),
+        );
+        let plan = serde_json::json!({
+            "summary": {"deep_scan_ms": 17},
+            "scan": {"total_processes": 42},
+            "candidates": [{
+                "pid": 4242, "command": "sleep 86402", "score": 97,
+                "recommended_action": "kill",
+                "posterior": {"useful": 0.006, "useful_bad": 0.004, "abandoned": 0.97, "zombie": 0.02},
+                "evidence_ledger": {"evidence_terms": [{
+                    "feature": "cpu",
+                    "log_likelihood": {"abandoned": -0.4, "useful": -2.0}
+                }]}
+            }],
+        });
+        let outcome = serde_json::json!({
+            "pid": 4242, "command": "sleep 86402", "action": "kill", "status": "success",
+        });
+        let manifest = pt_bundle::BundleManifest::new(
+            "pt-20261127-230637-vqb4",
+            "minifier-host",
+            pt_redact::ExportProfile::Forensic,
+        );
+        let session_html = generator
+            .generate_from_session_artifacts(
+                generator.build_overview_from_manifest(&manifest),
+                &plan,
+                std::slice::from_ref(&outcome),
+            )
+            .unwrap();
+        let mut writer = pt_bundle::BundleWriter::new(
+            "pt-20261127-230637-vqb4",
+            "minifier-host",
+            pt_redact::ExportProfile::Forensic,
+        );
+        writer.add_plan(&plan).unwrap();
+        writer.add_log("outcomes", format!("{outcome}\n").into_bytes());
+        let (bytes, _) = writer.write_to_vec().unwrap();
+        let mut reader = pt_bundle::BundleReader::from_bytes(bytes).unwrap();
+        assert!(reader.verify_all().is_empty());
+        let bundle_html = generator.generate_from_bundle(&mut reader).unwrap();
+
+        for html in [session_html, bundle_html] {
+            let minified = minify_report_html(html.clone());
+            assert!(
+                minified.len() < html.len(),
+                "release minification must still shrink the document ({} >= {})",
+                minified.len(),
+                html.len()
+            );
+            assert_eq!(
+                recorded_session_data(&minified),
+                recorded_session_data(&html),
+                "embedded recorded artifacts must survive minification exactly"
+            );
+            assert_eq!(
+                report_data_script(&minified),
+                report_data_script(&html),
+                "inline scripts must reach the browser unmodified (JS minification panics)"
+            );
+            assert!(minified.contains("Recorded Evidence Ledger"));
+            // Optional closing tags such as </td> may be omitted after minification.
+            assert!(minified.contains("<td>4242"));
+        }
+    }
+
+    #[test]
+    fn reports_distinguish_apply_success_from_later_verification() {
+        let session = "private-source-session";
+        let target = serde_json::json!({"pid": 4721, "start_id": "boot:1234:4721", "uid": 1000});
+        let plan = serde_json::json!({"session_id": session, "actions": [
+            {"action_id": "a1", "action": "kill", "target": target}
+        ]});
+        let saved = serde_json::json!({
+            "session_id": session, "verification": {
+                "requested_at": "2026-01-15T12:01:00Z", "completed_at": "2026-01-15T12:01:01Z",
+            }, "action_outcomes": [{
+                "action_id": "a1", "target": target, "action": "kill", "outcome": "respawned", "note": "private note"
+            }]
+        });
+        for profile in [
+            pt_bundle::ExportProfile::Safe,
+            pt_bundle::ExportProfile::Forensic,
+            pt_bundle::ExportProfile::Minimal,
+        ] {
+            let mut writer = pt_bundle::BundleWriter::new(session, "host", profile);
+            writer.add_plan(&plan).unwrap();
+            writer
+                .add_summary(&serde_json::json!({"total": 19}))
+                .unwrap();
+            writer.set_recorded_verification(serde_json::to_vec(&saved).unwrap());
+            writer.add_file(
+                "logs/outcomes.jsonl",
+                br#"{"action_id":"a1","action":"kill","status":"success"}"#.to_vec(),
+                Some(pt_bundle::FileType::Log),
+            );
+            let (bytes, _) = writer.write_to_vec().unwrap();
+            let mut reader = pt_bundle::BundleReader::from_bytes(bytes).unwrap();
+            assert!(reader.verify_all().is_empty());
+            assert!(!reader.has_file("action/verifications.json"));
+            let summary = reader.read_summary::<serde_json::Value>().unwrap();
+            assert_eq!(summary["total"], 19);
+            assert_eq!(
+                summary["action_verification"]["session_id"],
+                reader.manifest().session_id.as_str()
+            );
+            if profile != pt_bundle::ExportProfile::Forensic {
+                assert_ne!(reader.manifest().session_id, session);
+            }
+            let summary_json = summary.to_string();
+            for private in [
+                "private note",
+                "\"pid\"",
+                "\"uid\"",
+                "action_outcomes",
+                "start_id",
+                "cmd_full",
+            ] {
+                assert!(!summary_json.contains(private));
+            }
+            assert_eq!(summary["action_verification"]["outcomes"]["respawned"], 1);
+            let mut config = ReportConfig::new();
+            config.redaction_profile = profile.to_string();
+            let report = ReportGenerator::new(config)
+                .prepare_from_bundle(&mut reader)
+                .unwrap();
+            assert_eq!(report.recorded["verification"]["outcomes"]["respawned"], 1);
+            if profile == pt_bundle::ExportProfile::Minimal {
+                assert!(report.recorded.get("plan").is_none());
+                assert!(!reader.has_file("plan.json"));
+            } else {
+                assert_eq!(report.recorded["overview"]["kills_successful"], 1);
+            }
+            assert!(report.render_html().unwrap().contains("respawned 1"));
+            assert!(report
+                .render_summary(TextReportFormat::Slack, TextReportStyle::Terse)
+                .contains("respawned 1"));
+        }
+
+        let mut older =
+            pt_bundle::BundleWriter::new(session, "host", pt_bundle::ExportProfile::Forensic);
+        older.add_plan(&plan).unwrap();
+        let (bytes, _) = older.write_to_vec().unwrap();
+        let mut reader = pt_bundle::BundleReader::from_bytes(bytes).unwrap();
+        let generator = ReportGenerator::default_config();
+        let historical = generator.prepare_from_bundle(&mut reader).unwrap();
+        assert!(historical.recorded.get("verification").is_none());
+        assert!(historical
+            .render_summary(TextReportFormat::Prose, TextReportStyle::Terse)
+            .contains("No independent verification is available"));
+        let overview = generator.build_overview_from_manifest(reader.manifest());
+        let local = generator
+            .prepare_from_verified_session_artifacts(overview, &plan, &[], Some(&saved))
+            .unwrap();
+        assert_eq!(local.recorded["verification"]["outcomes"]["respawned"], 1);
+
+        let mut newer = saved.clone();
+        newer["action_outcomes"][0]["outcome"] = serde_json::json!("private new label");
+        let aggregate =
+            pt_bundle::writer::VerificationSummary::from_artifacts(session, &plan, &newer)
+                .unwrap()
+                .unwrap();
+        let projection = aggregate.report_value(session).unwrap();
+        assert_eq!(projection["outcomes"]["other"], 1);
+        assert!(!projection.to_string().contains("private new label"));
+        assert!(aggregate.report_value("different archive").is_err());
+        let mut legacy = saved.clone();
+        legacy["action_outcomes"][0]["target"]["start_id"] = serde_json::Value::Null;
+        assert!(
+            pt_bundle::writer::VerificationSummary::from_artifacts(session, &plan, &legacy)
+                .unwrap()
+                .is_none()
+        );
+        let mut wrong_target = saved.clone();
+        wrong_target["action_outcomes"][0]["target"]["start_id"] =
+            serde_json::json!("boot:4567:4721");
+        assert!(pt_bundle::writer::VerificationSummary::from_artifacts(
+            session,
+            &plan,
+            &wrong_target
+        )
+        .is_err());
+        assert!(pt_bundle::writer::VerificationSummary::from_artifacts(
+            "other-session",
+            &plan,
+            &saved
+        )
+        .is_err());
+        for uid in [
+            serde_json::Value::Null,
+            serde_json::json!(999),
+            serde_json::json!("1000"),
+            serde_json::json!(u64::MAX),
+        ] {
+            let mut wrong_owner = saved.clone();
+            wrong_owner["action_outcomes"][0]["target"]["uid"] = uid;
+            assert!(pt_bundle::writer::VerificationSummary::from_artifacts(
+                session,
+                &plan,
+                &wrong_owner
+            )
+            .is_err());
+        }
+        let mut legacy_plan = plan.clone();
+        legacy_plan["actions"][0]["target"]["uid"] = serde_json::Value::Null;
+        assert!(pt_bundle::writer::VerificationSummary::from_artifacts(
+            session,
+            &legacy_plan,
+            &saved
+        )
+        .unwrap()
+        .is_none());
+        let mut reversed = saved;
+        reversed["verification"]["completed_at"] = serde_json::json!("2026-01-15T12:00:59Z");
+        assert!(
+            pt_bundle::writer::VerificationSummary::from_artifacts(session, &plan, &reversed)
+                .is_err()
+        );
+    }
+
+    fn archive_snapshot(
+        profile: pt_bundle::ExportProfile,
+        inference_birth: &str,
+    ) -> pt_bundle::BundleReader<std::io::Cursor<Vec<u8>>> {
+        let session = "pt-20260115-120000-abcd";
+        let host = "private-snapshot-host";
+        let mut writer = pt_bundle::BundleWriter::new(session, host, profile);
+        for (path, mut payload) in [
+            (
+                "scan/inventory.json",
+                serde_json::json!({
+                    "total_system_processes": 93, "protected_filtered": 21, "record_count": 1,
+                    "records": [{"pid": 4721, "start_id": "boot:1234:4721", "ppid": 1, "uid": 1000,
+                                 "cmd":"private-snapshot-command", "elapsed_secs": 3600}],
+                }),
+            ),
+            (
+                "inference/results.json",
+                serde_json::json!({
+                    "candidate_count": 1, "candidates": [{
+                        "pid": 4721, "start_id": inference_birth, "classification":"abandoned",
+                        "recommended_action":"review", "confidence":"high", "score":92,
+                        "posterior_useful":0.03, "posterior_useful_bad":0.07,
+                        "posterior_abandoned":0.89, "posterior_zombie":0.01,
+                        "evidence_ledger":{"log_bf":1.23456789012345},
+                    }],
+                }),
+            ),
+        ] {
+            payload.sort_all_objects();
+            let checksum =
+                pt_bundle::FileEntry::compute_checksum(&serde_json::to_vec(&payload).unwrap());
+            writer.add_json(path, &serde_json::json!({
+                "session_id":session, "host_id":host, "schema_version":"1.0.0",
+                "generated_at":"2026-01-15T12:00:00Z", "integrity_sha256":checksum, "payload":payload,
+            })).unwrap();
+        }
+        let (bytes, _) = writer.write_to_vec().unwrap();
+        pt_bundle::BundleReader::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn snapshot_only_archives_render_saved_census_candidates_and_evidence() {
+        use pt_bundle::ExportProfile;
+        for profile in [
+            ExportProfile::Safe,
+            ExportProfile::Forensic,
+            ExportProfile::Minimal,
+        ] {
+            let mut reader = archive_snapshot(profile, "boot:1234:4721");
+            assert!(!reader.has_file("plan.json"));
+            assert!(reader.verify_all().is_empty());
+            let mut config = ReportConfig::new().with_galaxy_brain(true);
+            config.redaction_profile = profile.to_string();
+            let report = ReportGenerator::new(config)
+                .prepare_from_bundle(&mut reader)
+                .unwrap();
+            let recorded = &report.recorded;
+            assert_eq!(recorded["overview"]["processes_scanned"], 93);
+            assert_eq!(recorded["overview"]["candidates_found"], 1);
+            assert!(recorded["overview"]["kills_attempted"].is_null());
+            let html = report.render_html().unwrap();
+            let text = report.render_summary(TextReportFormat::Prose, TextReportStyle::Technical);
+            assert!(text.contains("processes scanned: 93; candidates: 1"));
+            if profile != ExportProfile::Forensic {
+                assert!(!html.contains("private-snapshot"));
+            }
+            if profile == ExportProfile::Minimal {
+                assert!(recorded.get("plan").is_none());
+                assert!(!reader.has_file("scan/inventory.json"));
+                assert!(!reader.has_file("inference/results.json"));
+                continue;
+            }
+            assert_eq!(
+                recorded["plan"]["source"]["artifact_path"],
+                "inference/results.json"
+            );
+            assert_eq!(recorded["plan"]["summary"]["protected_filtered"], 21);
+            let candidate = &recorded["plan"]["candidates"][0];
+            assert_eq!(candidate["pid"], 4721);
+            assert_eq!(candidate["score"], 92);
+            assert_eq!(candidate["posterior"]["abandoned"], 0.89);
+            assert_eq!(candidate["evidence_ledger"]["log_bf"], 1.23456789012345);
+            assert!(recorded["plan"].get("actions").is_none());
+            assert!(html.contains("Recorded Evidence Ledger"));
+        }
+    }
+
+    #[test]
+    fn archived_inference_refuses_a_reused_pid_even_after_redaction() {
+        let mut reader = archive_snapshot(pt_bundle::ExportProfile::Safe, "boot:5678:4721");
+        assert!(
+            matches!(ReportGenerator::default_config().prepare_from_bundle(&mut reader),
+            Err(ReportError::MissingData(message)) if message.contains("birth identity"))
+        );
+    }
 
     #[test]
     fn bundle_reports_use_terminal_history_and_the_active_export_profile() {

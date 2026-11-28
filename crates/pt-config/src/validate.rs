@@ -112,6 +112,10 @@ fn validate_class_params(name: &str, params: &crate::priors::ClassParams) -> Val
         validate_beta_params(&format!("classes.{}.io_active_beta", name), beta)?;
     }
 
+    if let Some(ref beta) = params.queue_saturation_beta {
+        validate_beta_params(&format!("classes.{}.queue_saturation_beta", name), beta)?;
+    }
+
     // Validate Gamma parameters
     if let Some(ref gamma) = params.runtime_gamma {
         validate_gamma_params(&format!("classes.{}.runtime_gamma", name), gamma)?;
@@ -176,11 +180,23 @@ pub fn validate_policy(policy: &crate::policy::Policy) -> ValidationResult<()> {
     validate_loss_matrix(&policy.loss_matrix)?;
 
     // Validate FDR alpha is in valid range
-    if policy.fdr_control.alpha < 0.0 || policy.fdr_control.alpha > 1.0 {
+    if !policy.fdr_control.alpha.is_finite() || !(0.0..=1.0).contains(&policy.fdr_control.alpha) {
         return Err(ValidationError::InvalidValue {
             field: "fdr_control.alpha".to_string(),
             message: format!("Must be in [0, 1], got {}", policy.fdr_control.alpha),
         });
+    }
+
+    for class in &policy.fdr_control.lfdr_null {
+        if !matches!(
+            class.as_str(),
+            "useful" | "useful_bad" | "abandoned" | "zombie"
+        ) {
+            return Err(ValidationError::InvalidValue {
+                field: "fdr_control.lfdr_null".to_string(),
+                message: format!("Unknown posterior null class: {class}"),
+            });
+        }
     }
 
     // Validate robot mode settings
@@ -220,6 +236,30 @@ pub fn validate_policy(policy: &crate::policy::Policy) -> ValidationResult<()> {
     }
 
     validate_load_aware(&policy.load_aware)?;
+    crate::policy::validate_term_grace_ms(policy.signal.term_grace_ms).map_err(|message| {
+        ValidationError::InvalidValue {
+            field: "signal.term_grace_ms".to_string(),
+            message: message.to_string(),
+        }
+    })?;
+    crate::policy::validate_max_parallel_kills(policy.signal.max_parallel_kills).map_err(
+        |message| ValidationError::InvalidValue {
+            field: "signal.max_parallel_kills".to_string(),
+            message: message.to_string(),
+        },
+    )?;
+    crate::policy::validate_term_grace_ms(policy.signal.adaptive_term_grace.min_grace_ms).map_err(
+        |message| ValidationError::InvalidValue {
+            field: "signal.adaptive_term_grace.min_grace_ms".to_string(),
+            message: message.to_string(),
+        },
+    )?;
+    if !(8..=64).contains(&policy.signal.adaptive_term_grace.min_samples) {
+        return Err(ValidationError::InvalidValue {
+            field: "signal.adaptive_term_grace.min_samples".to_string(),
+            message: "Must be between 8 and 64 verified outcomes".to_string(),
+        });
+    }
 
     Ok(())
 }
@@ -227,6 +267,13 @@ pub fn validate_policy(policy: &crate::policy::Policy) -> ValidationResult<()> {
 fn validate_load_aware(load_aware: &crate::policy::LoadAwareDecision) -> ValidationResult<()> {
     if !load_aware.enabled {
         return Ok(());
+    }
+
+    if let Some((field, message)) = load_aware.pressure.validation_error() {
+        return Err(ValidationError::InvalidValue {
+            field: format!("load_aware.pressure.{field}"),
+            message: message.to_string(),
+        });
     }
 
     let weight_sum = load_aware.weights.queue
@@ -304,6 +351,15 @@ fn validate_loss_matrix(matrix: &crate::policy::LossMatrix) -> ValidationResult<
     ];
 
     for (name, row) in classes {
+        if row
+            .cap_memory
+            .is_some_and(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err(ValidationError::InvalidValue {
+                field: format!("loss_matrix.{name}.cap_memory"),
+                message: "Must be finite and non-negative".to_string(),
+            });
+        }
         if row.keep < 0.0 {
             return Err(ValidationError::InvalidValue {
                 field: format!("loss_matrix.{}.keep", name),
@@ -637,6 +693,25 @@ mod tests {
     }
 
     #[test]
+    fn priors_require_finite_positive_queue_saturation_parameters() {
+        use crate::priors::{BetaParams, Priors};
+
+        let mut priors = Priors::default();
+        priors.classes.abandoned.queue_saturation_beta = Some(BetaParams::new(2.0, 4.0));
+        assert!(validate_priors(&priors).is_ok());
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (alpha, beta, parameter) in [(invalid, 4.0, "alpha"), (2.0, invalid, "beta")] {
+                priors.classes.abandoned.queue_saturation_beta = Some(BetaParams::new(alpha, beta));
+                assert!(matches!(
+                    validate_priors(&priors),
+                    Err(ValidationError::InvalidValue { field, .. })
+                        if field == format!("classes.abandoned.queue_saturation_beta.{parameter}")
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn priors_wrong_schema_version() {
         let priors = crate::priors::Priors {
             schema_version: "0.0.0".into(),
@@ -655,6 +730,79 @@ mod tests {
     }
 
     #[test]
+    fn policy_signal_grace_requires_a_positive_bounded_cleanup_window() {
+        let mut policy = crate::policy::Policy::default();
+        for grace_ms in [1, 5_000, 12_500, crate::policy::MAX_TERM_GRACE_MS] {
+            policy.signal.term_grace_ms = grace_ms;
+            validate_policy(&policy).expect("valid explicit cleanup window");
+        }
+        for grace_ms in [0, crate::policy::MAX_TERM_GRACE_MS + 1, u64::MAX] {
+            policy.signal.term_grace_ms = grace_ms;
+            assert!(matches!(
+                validate_policy(&policy),
+                Err(ValidationError::InvalidValue { field, .. }) if field == "signal.term_grace_ms"
+            ));
+        }
+    }
+
+    #[test]
+    fn adaptive_term_grace_rejects_invalid_bounds_even_when_disabled() {
+        for enabled in [false, true] {
+            let mut policy = crate::policy::Policy::default();
+            policy.signal.adaptive_term_grace.enabled = enabled;
+            for invalid in [0, crate::policy::MAX_TERM_GRACE_MS + 1, u64::MAX] {
+                policy.signal.adaptive_term_grace.min_grace_ms = invalid;
+                assert!(matches!(
+                    validate_policy(&policy),
+                    Err(ValidationError::InvalidValue { field, .. })
+                        if field == "signal.adaptive_term_grace.min_grace_ms"
+                ));
+            }
+            policy.signal.adaptive_term_grace.min_grace_ms = 1_000;
+            for invalid in [0, 7, 65, usize::MAX] {
+                policy.signal.adaptive_term_grace.min_samples = invalid;
+                assert!(matches!(
+                    validate_policy(&policy),
+                    Err(ValidationError::InvalidValue { field, .. })
+                        if field == "signal.adaptive_term_grace.min_samples"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_term_grace_accepts_boundary_settings_and_a_lower_policy_cap() {
+        let mut policy = crate::policy::Policy::default();
+        policy.signal.adaptive_term_grace.enabled = true;
+        for minimum in [1, 1_000, crate::policy::MAX_TERM_GRACE_MS] {
+            for samples in [8, 64] {
+                policy.signal.adaptive_term_grace.min_grace_ms = minimum;
+                policy.signal.adaptive_term_grace.min_samples = samples;
+                validate_policy(&policy).expect("bounded adaptive settings");
+            }
+        }
+        policy.signal.term_grace_ms = 100;
+        validate_policy(&policy).expect("recommendation clamps its minimum to the upper cap");
+    }
+
+    #[test]
+    fn policy_parallel_kills_require_a_positive_bounded_worker_count() {
+        let mut policy = crate::policy::Policy::default();
+        for limit in [1, 4, crate::policy::MAX_PARALLEL_KILLS] {
+            policy.signal.max_parallel_kills = limit;
+            validate_policy(&policy).expect("valid bounded concurrency");
+        }
+        for limit in [0, crate::policy::MAX_PARALLEL_KILLS + 1, u32::MAX] {
+            policy.signal.max_parallel_kills = limit;
+            assert!(matches!(
+                validate_policy(&policy),
+                Err(ValidationError::InvalidValue { field, .. })
+                    if field == "signal.max_parallel_kills"
+            ));
+        }
+    }
+
+    #[test]
     fn policy_bad_fdr_alpha() {
         let mut policy = crate::policy::Policy::default();
         policy.fdr_control.alpha = -0.1;
@@ -669,6 +817,30 @@ mod tests {
         let mut policy = crate::policy::Policy::default();
         policy.fdr_control.alpha = 1.5;
         assert!(validate_policy(&policy).is_err());
+    }
+
+    #[test]
+    fn fdr_policy_rejects_nonfinite_alpha_and_unknown_null_classes() {
+        let mut policy = crate::policy::Policy::default();
+        for alpha in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            policy.fdr_control.alpha = alpha;
+            assert!(matches!(
+                validate_policy(&policy),
+                Err(ValidationError::InvalidValue { field, .. })
+                    if field == "fdr_control.alpha"
+            ));
+        }
+        policy.fdr_control.alpha = 0.05;
+        policy.fdr_control.lfdr_null = vec!["useful".into(), "usefull".into()];
+        assert!(matches!(
+            validate_policy(&policy),
+            Err(ValidationError::InvalidValue { field, .. })
+                if field == "fdr_control.lfdr_null"
+        ));
+        policy.fdr_control.lfdr_null = vec!["useful".into(), "useful_bad".into()];
+        validate_policy(&policy).expect("recognized null classes");
+        policy.fdr_control.alpha = 0.0;
+        validate_policy(&policy).expect("zero permits only zero modeled null risk");
     }
 
     #[test]
@@ -761,6 +933,66 @@ mod tests {
     fn load_aware_enabled_defaults_valid() {
         let mut policy = crate::policy::Policy::default();
         policy.load_aware.enabled = true;
+        assert!(validate_policy(&policy).is_ok());
+    }
+
+    #[test]
+    fn pressure_model_rejects_invalid_weights_and_relief_fractions() {
+        for value in [-0.1, f64::NAN, f64::INFINITY] {
+            let mut policy = crate::policy::Policy::default();
+            policy.load_aware.enabled = true;
+            policy.load_aware.pressure.kappa = value;
+            let error = validate_policy(&policy).unwrap_err().to_string();
+            assert!(error.contains("load_aware.pressure.kappa"));
+        }
+        for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            for action in ["renice", "pause", "throttle"] {
+                let mut policy = crate::policy::Policy::default();
+                policy.load_aware.enabled = true;
+                let pressure = &mut policy.load_aware.pressure;
+                match action {
+                    "renice" => pressure.renice_cpu_relief = value,
+                    "pause" => pressure.pause_cpu_relief = value,
+                    _ => pressure.throttle_cpu_relief = value,
+                }
+                let error = validate_policy(&policy).unwrap_err().to_string();
+                assert!(error.contains(&format!("load_aware.pressure.{action}_cpu_relief")));
+            }
+        }
+    }
+
+    #[test]
+    fn pressure_model_allows_zero_weight_and_endpoint_relief() {
+        let mut policy = crate::policy::Policy::default();
+        policy.load_aware.enabled = true;
+        policy.load_aware.pressure.kappa = 0.0;
+        policy.load_aware.pressure.renice_cpu_relief = 0.0;
+        policy.load_aware.pressure.pause_cpu_relief = 1.0;
+        assert!(validate_policy(&policy).is_ok());
+    }
+
+    #[test]
+    fn memory_cap_cost_and_relief_require_finite_safe_values() {
+        for value in [-0.1, f64::NAN, f64::INFINITY] {
+            let mut policy = crate::policy::Policy::default();
+            policy.loss_matrix.useful_bad.cap_memory = Some(value);
+            assert!(validate_policy(&policy)
+                .unwrap_err()
+                .to_string()
+                .contains("loss_matrix.useful_bad.cap_memory"));
+        }
+        for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let mut policy = crate::policy::Policy::default();
+            policy.load_aware.enabled = true;
+            policy.load_aware.pressure.cap_memory_relief = value;
+            assert!(validate_policy(&policy)
+                .unwrap_err()
+                .to_string()
+                .contains("load_aware.pressure.cap_memory_relief"));
+        }
+        let mut policy = crate::policy::Policy::default();
+        policy.load_aware.enabled = true;
+        policy.load_aware.pressure.cap_memory_relief = 0.0;
         assert!(validate_policy(&policy).is_ok());
     }
 

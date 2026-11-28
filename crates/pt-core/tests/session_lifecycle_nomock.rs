@@ -195,6 +195,8 @@ fn test_session_lifecycle_persistence_nomock() {
                 process_state: None,
                 parent_identity: None,
                 d_state_diagnostics: None,
+                memory_cap: None,
+                supervisor_restart: None,
             }],
             generated_at: Some(Utc::now().to_rfc3339()),
         };
@@ -241,6 +243,8 @@ fn test_verify_plan_with_real_process_nomock() {
             process_state: Some(record.state),
             parent_identity: None,
             d_state_diagnostics: None,
+            memory_cap: None,
+            supervisor_restart: None,
         }],
     };
     let plan = generate_plan(&bundle);
@@ -253,12 +257,14 @@ fn test_verify_plan_with_real_process_nomock() {
         status: "success".to_string(),
         action: Some(plan.actions[0].action),
         target: Some(plan.actions[0].target.clone()),
+        original_zombie_target: None,
         command: Some(record.cmd.clone()),
         parent_pid: Some(record.ppid.0),
         parent_identity: None,
         executed_at: Some(Utc::now()),
         execution_clock: capture_execution_clock(),
         time_ms: None,
+        supervisor_restart: None,
     };
     let report_running = verify_plan(
         &plan,

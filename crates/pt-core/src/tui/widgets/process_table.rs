@@ -149,8 +149,14 @@ impl<'a> ProcessTable<'a> {
             ViewMode::SuspicionFirst => "score",
             ViewMode::GoalFirst => "goal",
         };
+        let spare_count = state.get_explicitly_spared().len();
 
-        if selected_count > 0 {
+        if spare_count > 0 {
+            format!(
+                " Processes [{}/{} selected, {} spare decision(s)] [view: {}] [e: confirm actions/feedback, u: clear] ",
+                selected_count, total_count, spare_count, view_label
+            )
+        } else if selected_count > 0 {
             format!(
                 " Processes [{}/{} selected] [view: {}] [Space: toggle, a: rec, A: all, u: clear, x: invert, e: execute] ",
                 selected_count, total_count, view_label
@@ -169,14 +175,14 @@ impl<'a> ProcessTable<'a> {
             let sheet = theme.stylesheet();
             match classification.to_uppercase().as_str() {
                 "KILL" => sheet.get_or_default("classification.kill"),
-                "REVIEW" => sheet.get_or_default("classification.review"),
+                "REVIEW" | "RESTART" => sheet.get_or_default("classification.review"),
                 "SPARE" => sheet.get_or_default("classification.spare"),
                 _ => FtuiStyle::default(),
             }
         } else {
             match classification.to_uppercase().as_str() {
                 "KILL" => FtuiStyle::new().fg(PackedRgba::rgb(255, 0, 0)).bold(),
-                "REVIEW" => FtuiStyle::new().fg(PackedRgba::rgb(255, 255, 0)),
+                "REVIEW" | "RESTART" => FtuiStyle::new().fg(PackedRgba::rgb(255, 255, 0)),
                 "SPARE" => FtuiStyle::new().fg(PackedRgba::rgb(0, 255, 0)),
                 _ => FtuiStyle::default(),
             }
@@ -407,7 +413,7 @@ impl<'a> FtuiStatefulWidget for ProcessTable<'a> {
         let visible = state.visible_rows();
 
         if visible.is_empty() {
-            let msg = if state.filter.is_some() {
+            let msg = if state.filter.is_some() || state.member_filter.is_some() {
                 "No matching processes"
             } else {
                 "No process candidates found"
@@ -469,7 +475,7 @@ impl<'a> ProcessTable<'a> {
         let visible = state.visible_rows();
 
         if visible.is_empty() {
-            let msg = if state.filter.is_some() {
+            let msg = if state.filter.is_some() || state.member_filter.is_some() {
                 "No matching processes"
             } else {
                 "No process candidates found"
@@ -525,6 +531,12 @@ pub struct ProcessTableState {
     pub rows: Vec<ProcessRow>,
     /// Currently selected PIDs.
     pub selected: HashSet<u32>,
+    /// Positive selections made by toggling individual rows in this scan.
+    /// Bulk/default selections authorize execution but are not human labels.
+    explicitly_selected: HashSet<u32>,
+    /// Negative judgments made by individually unselecting rows in this scan.
+    /// These become spare labels only after the user confirms saving feedback.
+    explicitly_spared: HashSet<u32>,
     /// Current cursor position.
     pub cursor: usize,
     /// Scroll offset (first visible row).
@@ -535,9 +547,11 @@ pub struct ProcessTableState {
     pub sort_order: SortOrder,
     /// Current filter query (lowercase).
     pub filter: Option<String>,
+    /// Display-only workload membership from the same scan as `rows`.
+    member_filter: Option<HashSet<u32>>,
     /// Current view mode (score vs goal ordering).
     pub view_mode: ViewMode,
-    /// Optional goal-based ordering (pid -> rank).
+    /// Executable goal selection (pid -> rank); an empty map selects nothing.
     goal_rank: Option<HashMap<u32, usize>>,
     /// Last known visible height of the table area.
     pub last_visible_height: usize,
@@ -556,11 +570,14 @@ impl ProcessTableState {
             focused: false,
             rows: Vec::new(),
             selected: HashSet::new(),
+            explicitly_selected: HashSet::new(),
+            explicitly_spared: HashSet::new(),
             cursor: 0,
             scroll_offset: 0,
             sort_column: SortColumn::Score,
             sort_order: SortOrder::Descending,
             filter: None,
+            member_filter: None,
             view_mode: ViewMode::SuspicionFirst,
             goal_rank: None,
             last_visible_height: 20,
@@ -569,19 +586,26 @@ impl ProcessTableState {
 
     /// Set the rows.
     pub fn set_rows(&mut self, rows: Vec<ProcessRow>) {
+        self.deselect_all();
+        self.member_filter = None;
         self.rows = rows;
         self.cursor = 0;
         self.scroll_offset = 0;
         self.sort();
     }
 
-    /// Set goal ordering for goal-first view.
-    pub fn set_goal_order(&mut self, order: Option<HashMap<u32, usize>>) {
-        self.goal_rank = order;
+    /// Set the recommended goal selection and its order in goal-first view.
+    pub fn set_goal_selection(&mut self, selection: Option<HashMap<u32, usize>>) {
+        self.goal_rank = selection;
         if self.goal_rank.is_none() && self.view_mode == ViewMode::GoalFirst {
             self.view_mode = ViewMode::SuspicionFirst;
         }
         self.sort();
+    }
+
+    /// The goal selection belonging to the current scan, including an empty set.
+    pub fn goal_selection(&self) -> Option<&HashMap<u32, usize>> {
+        self.goal_rank.as_ref()
     }
 
     /// Toggle view mode (score vs goal).
@@ -614,21 +638,7 @@ impl ProcessTableState {
 
     /// Apply a generated plan preview to the rows.
     pub fn apply_plan_preview(&mut self, plan: &Plan) {
-        let mut by_pid: HashMap<u32, Vec<&PlanAction>> = HashMap::new();
-        for action in &plan.actions {
-            by_pid.entry(action.target.pid.0).or_default().push(action);
-        }
-        for list in by_pid.values_mut() {
-            list.sort_by_key(|a| a.stage);
-        }
-
-        for row in &mut self.rows {
-            if let Some(actions) = by_pid.get(&row.pid) {
-                row.plan_preview = build_plan_preview(actions);
-            } else {
-                row.plan_preview.clear();
-            }
-        }
+        apply_plan_preview_to_rows(&mut self.rows, plan);
     }
 
     /// Set the filter query.
@@ -638,20 +648,30 @@ impl ProcessTableState {
         self.scroll_offset = 0;
     }
 
+    /// Restrict visible rows to one workload without selecting any process.
+    /// `Some(empty)` intentionally shows no rows; only `None` clears the filter.
+    pub fn set_member_filter(&mut self, members: Option<HashSet<u32>>) {
+        self.deselect_all();
+        self.member_filter = members;
+        self.cursor = 0;
+        self.scroll_offset = 0;
+    }
+
     /// Get visible rows (after filtering).
     pub fn visible_rows(&self) -> Vec<&ProcessRow> {
-        if let Some(ref filter) = self.filter {
-            self.rows
-                .iter()
-                .filter(|r| {
-                    r.command.to_lowercase().contains(filter)
-                        || r.classification.to_lowercase().contains(filter)
-                        || r.pid.to_string().contains(filter)
-                })
-                .collect()
-        } else {
-            self.rows.iter().collect()
-        }
+        self.rows
+            .iter()
+            .filter(|row| {
+                self.member_filter
+                    .as_ref()
+                    .is_none_or(|members| members.contains(&row.pid))
+                    && self.filter.as_ref().is_none_or(|filter| {
+                        row.command.to_lowercase().contains(filter)
+                            || row.classification.to_lowercase().contains(filter)
+                            || row.pid.to_string().contains(filter)
+                    })
+            })
+            .collect()
     }
 
     /// Get the currently focused row (after filtering).
@@ -723,8 +743,12 @@ impl ProcessTableState {
             let pid = row.pid;
             if self.selected.contains(&pid) {
                 self.selected.remove(&pid);
+                self.explicitly_selected.remove(&pid);
+                self.explicitly_spared.insert(pid);
             } else {
                 self.selected.insert(pid);
+                self.explicitly_selected.insert(pid);
+                self.explicitly_spared.remove(&pid);
             }
         }
     }
@@ -734,19 +758,29 @@ impl ProcessTableState {
         let pids: Vec<u32> = self.visible_rows().iter().map(|row| row.pid).collect();
         for pid in pids {
             self.selected.insert(pid);
+            self.explicitly_spared.remove(&pid);
         }
     }
 
-    /// Select all recommended rows (defaults to KILL classification).
+    /// Select the executable goal set, or KILL/RESTART recommendations when
+    /// no resource goal is active. Goal errors and satisfied goals select none.
     pub fn select_recommended(&mut self) {
         let pids: Vec<u32> = self
             .visible_rows()
             .iter()
-            .filter(|row| row.classification.eq_ignore_ascii_case("KILL"))
+            .filter(|row| {
+                (row.classification.eq_ignore_ascii_case("KILL")
+                    || row.classification.eq_ignore_ascii_case("RESTART"))
+                    && self
+                        .goal_rank
+                        .as_ref()
+                        .is_none_or(|ranks| ranks.contains_key(&row.pid))
+            })
             .map(|row| row.pid)
             .collect();
         for pid in pids {
             self.selected.insert(pid);
+            self.explicitly_spared.remove(&pid);
         }
     }
 
@@ -754,6 +788,8 @@ impl ProcessTableState {
     pub fn invert_selection(&mut self) {
         let pids: Vec<u32> = self.visible_rows().iter().map(|row| row.pid).collect();
         for pid in pids {
+            self.explicitly_selected.remove(&pid);
+            self.explicitly_spared.remove(&pid);
             if self.selected.contains(&pid) {
                 self.selected.remove(&pid);
             } else {
@@ -765,11 +801,29 @@ impl ProcessTableState {
     /// Deselect all rows.
     pub fn deselect_all(&mut self) {
         self.selected.clear();
+        self.explicitly_selected.clear();
+        self.explicitly_spared.clear();
     }
 
     /// Get selected PIDs.
     pub fn get_selected(&self) -> Vec<u32> {
         self.selected.iter().copied().collect()
+    }
+
+    /// Explicit per-row positive judgments still present in the selection.
+    pub fn get_explicitly_selected(&self) -> Vec<u32> {
+        self.selected
+            .intersection(&self.explicitly_selected)
+            .copied()
+            .collect()
+    }
+
+    /// Explicit per-row spare judgments still excluded from the action selection.
+    pub fn get_explicitly_spared(&self) -> Vec<u32> {
+        self.explicitly_spared
+            .difference(&self.selected)
+            .copied()
+            .collect()
     }
 
     /// Get count of selected processes.
@@ -837,14 +891,37 @@ impl ProcessTableState {
 // Plan preview helpers
 // ---------------------------------------------------------------------------
 
+/// Display the canonical remedy beside the process that prompted it. A zombie's
+/// parent is the actual signal target, but the remedy belongs on the zombie row.
+pub fn apply_plan_preview_to_rows(rows: &mut [ProcessRow], plan: &Plan) {
+    let mut by_pid: HashMap<u32, Vec<&PlanAction>> = HashMap::new();
+    for action in &plan.actions {
+        let subject = action
+            .original_zombie_target
+            .as_ref()
+            .unwrap_or(&action.target);
+        by_pid.entry(subject.pid.0).or_default().push(action);
+    }
+    for actions in by_pid.values_mut() {
+        actions.sort_by_key(|action| (action.order, action.stage));
+    }
+    for row in rows {
+        row.plan_preview = by_pid
+            .get(&row.pid)
+            .map(|actions| build_plan_preview(actions))
+            .unwrap_or_default();
+    }
+}
+
 fn build_plan_preview(actions: &[&PlanAction]) -> Vec<String> {
     let mut lines = Vec::new();
     for action in actions {
         let stage_label = format!("Stage {}", action.stage);
         let mut summary = format!(
-            "{}: {} ({})",
+            "{}: {} PID {} ({})",
             stage_label,
             action_label(&action.action),
+            action.target.pid.0,
             confidence_label(action.confidence)
         );
         if action.blocked {
@@ -854,6 +931,15 @@ fn build_plan_preview(actions: &[&PlanAction]) -> Vec<String> {
             summary.push_str(&format!(" [{}]", routing_label(&action.routing)));
         }
         lines.push(summary);
+        if let Some(binding) = &action.supervisor_restart {
+            lines.push(binding.display_command());
+        }
+        if let Some(cap) = &action.memory_cap {
+            lines.push(format!(
+                "memory.high = {} bytes; soft limit, reclaimed memory is measured after applying",
+                cap.limit_bytes
+            ));
+        }
 
         if !action.pre_checks.is_empty() {
             lines.push(format!(
@@ -866,8 +952,8 @@ fn build_plan_preview(actions: &[&PlanAction]) -> Vec<String> {
     lines
 }
 
-fn action_label(action: &Action) -> String {
-    format!("{:?}", action).to_lowercase()
+fn action_label(action: &Action) -> &'static str {
+    action.as_str()
 }
 
 fn confidence_label(confidence: ActionConfidence) -> &'static str {
@@ -881,6 +967,7 @@ fn confidence_label(confidence: ActionConfidence) -> &'static str {
 fn routing_label(routing: &ActionRouting) -> &'static str {
     match routing {
         ActionRouting::Direct => "direct",
+        ActionRouting::Supervisor => "supervisor",
         ActionRouting::ZombieToParent => "zombie_to_parent",
         ActionRouting::ZombieToSupervisor => "zombie_to_supervisor",
         ActionRouting::ZombieInvestigateOnly => "zombie_investigate_only",
@@ -915,6 +1002,67 @@ fn precheck_label(check: &PreCheck) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plan::{ActionRationale, ActionTimeouts, GatesSummary};
+    use pt_common::{IdentityQuality, ProcessId, ProcessIdentity, StartId};
+
+    fn preview_action(pid: u32, action: Action, order: u32, stage: u8) -> PlanAction {
+        PlanAction {
+            action_id: format!("preview-{pid}-{}-{stage}", action.as_str()),
+            target: ProcessIdentity {
+                pid: ProcessId(pid),
+                start_id: StartId::from_linux("11111111-2222-4333-8444-555555555555", 100, pid),
+                uid: 1000,
+                pgid: Some(pid),
+                sid: Some(pid),
+                quality: IdentityQuality::Full,
+            },
+            action,
+            order,
+            stage,
+            timeouts: ActionTimeouts::default(),
+            pre_checks: vec![PreCheck::VerifyIdentity],
+            rationale: ActionRationale {
+                expected_loss: None,
+                expected_recovery: None,
+                expected_recovery_stddev: None,
+                posterior_odds_abandoned_vs_useful: None,
+                sprt_boundary: None,
+                posterior: None,
+                memory_mb: None,
+                has_known_signature: None,
+                category: None,
+            },
+            on_success: Vec::new(),
+            on_failure: Vec::new(),
+            blocked: false,
+            routing: ActionRouting::Direct,
+            confidence: ActionConfidence::Normal,
+            original_zombie_target: None,
+            d_state_diagnostics: None,
+            supervisor_restart: None,
+            memory_cap: None,
+        }
+    }
+
+    fn preview_plan(actions: Vec<PlanAction>) -> Plan {
+        Plan {
+            plan_id: "preview-plan".to_string(),
+            session_id: "pt-20260115-120000-abcd".to_string(),
+            generated_at: "2026-01-15T12:00:00Z".to_string(),
+            policy_id: None,
+            policy_version: "1.0.0".to_string(),
+            pre_toggled: actions
+                .iter()
+                .map(|action| action.action_id.clone())
+                .collect(),
+            gates_summary: GatesSummary {
+                total_candidates: actions.len(),
+                blocked_candidates: 0,
+                pre_toggled_actions: actions.len(),
+            },
+            actions,
+        }
+    }
 
     fn sample_rows() -> Vec<ProcessRow> {
         vec![
@@ -973,6 +1121,133 @@ mod tests {
                 blast_radius_risk: None,
             },
         ]
+    }
+
+    #[test]
+    fn plan_preview_keeps_zombie_remedy_on_its_subject_and_names_the_parent_target() {
+        let mut rows = sample_rows();
+        let mut reaping = preview_action(5678, Action::Restart, 1, 0);
+        reaping.original_zombie_target = Some(preview_action(1234, Action::Keep, 0, 0).target);
+        reaping.routing = ActionRouting::ZombieToParent;
+        reaping.pre_checks.push(PreCheck::CheckSupervisor);
+        let parent = preview_action(5678, Action::Throttle, 0, 0);
+
+        apply_plan_preview_to_rows(&mut rows, &preview_plan(vec![reaping, parent]));
+
+        assert_eq!(
+            rows[0].plan_preview,
+            [
+                "Stage 0: restart PID 5678 (normal) [zombie_to_parent]",
+                "Stage 0 prechecks: verify_identity, check_supervisor",
+            ]
+        );
+        assert_eq!(
+            rows[1].plan_preview,
+            [
+                "Stage 0: throttle PID 5678 (normal)",
+                "Stage 0 prechecks: verify_identity",
+            ]
+        );
+        assert!(rows[2].plan_preview.is_empty());
+    }
+
+    #[test]
+    fn plan_preview_renders_staged_actions_in_execution_order() {
+        let mut rows = sample_rows();
+        let pause = preview_action(1234, Action::Pause, 7, 0);
+        let mut kill = preview_action(1234, Action::Kill, 8, 1);
+        kill.pre_checks.push(PreCheck::CheckDataLossGate);
+        // Stored collection order must not change the sequence shown for review.
+        apply_plan_preview_to_rows(&mut rows, &preview_plan(vec![kill, pause]));
+
+        assert_eq!(
+            rows[0].plan_preview,
+            [
+                "Stage 0: pause PID 1234 (normal)",
+                "Stage 0 prechecks: verify_identity",
+                "Stage 1: kill PID 1234 (normal)",
+                "Stage 1 prechecks: verify_identity, check_data_loss_gate",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_preview_replacement_clears_hidden_stale_rows_without_changing_selection() {
+        let mut state = ProcessTableState::new();
+        state.set_rows(sample_rows());
+        state.toggle_selection();
+        state.set_filter(Some("node".to_string()));
+        state.apply_plan_preview(&preview_plan(vec![preview_action(
+            1234,
+            Action::Kill,
+            0,
+            0,
+        )]));
+        assert!(!state.rows[0].plan_preview.is_empty());
+        assert_eq!(state.visible_rows()[0].pid, 5678);
+
+        state.apply_plan_preview(&preview_plan(vec![preview_action(
+            5678,
+            Action::Renice,
+            0,
+            0,
+        )]));
+        assert!(state.rows[0].plan_preview.is_empty());
+        assert_eq!(
+            state.rows[1].plan_preview[0],
+            "Stage 0: renice PID 5678 (normal)"
+        );
+        assert_eq!(state.get_selected(), vec![1234]);
+        assert_eq!(state.get_explicitly_selected(), vec![1234]);
+
+        state.apply_plan_preview(&preview_plan(Vec::new()));
+        assert!(state.rows.iter().all(|row| row.plan_preview.is_empty()));
+        assert_eq!(state.get_selected(), vec![1234]);
+    }
+
+    #[test]
+    fn plan_preview_displays_the_exact_soft_memory_cap_and_review_status() {
+        use crate::action::{memory_cap::MemoryCapPlan, reversal::ReversalScope};
+
+        let mut rows = sample_rows();
+        let mut action = preview_action(1234, Action::CapMemory, 0, 0);
+        action.blocked = true;
+        action.confidence = ActionConfidence::VeryLow;
+        let cap = MemoryCapPlan {
+            target: action.target.clone(),
+            scope: ReversalScope {
+                cgroup_path: "/user.slice/owned/worker".to_string(),
+                device: 1,
+                inode: 2,
+                mount_id: 3,
+                boot_id: "11111111-2222-4333-8444-555555555555".to_string(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                cgroup_namespace_device: 6,
+                cgroup_namespace_inode: 7,
+            },
+            limit_bytes: 180 * 1024 * 1024 + 4096,
+            observed_high_bytes: Some(256 * 1024 * 1024),
+            observed_current_bytes: 200 * 1024 * 1024 + 4096,
+            observed_low_bytes: 64 * 1024 * 1024,
+            observed_min_bytes: 32 * 1024 * 1024,
+            page_size_bytes: 4096,
+        };
+        cap.validate(&action.target)
+            .expect("valid bound cap fixture");
+        action.memory_cap = Some(cap);
+
+        apply_plan_preview_to_rows(&mut rows, &preview_plan(vec![action]));
+
+        assert_eq!(
+            rows[0].plan_preview,
+            [
+                "Stage 0: cap_memory PID 1234 (very_low) [blocked]",
+                "memory.high = 188747776 bytes; soft limit, reclaimed memory is measured after applying",
+                "Stage 0 prechecks: verify_identity",
+            ]
+        );
+        assert!(rows[1..].iter().all(|row| row.plan_preview.is_empty()));
     }
 
     #[test]
@@ -1230,6 +1505,150 @@ mod tests {
         // Verify REVIEW and SPARE are not selected
         assert!(!state.selected.contains(&5678));
         assert!(!state.selected.contains(&9012));
+    }
+
+    #[test]
+    fn restart_recommendations_share_the_exact_goal_selection() {
+        let mut rows = sample_rows();
+        rows[1].classification = "RESTART".to_string();
+        let mut state = ProcessTableState::new();
+        state.set_rows(rows);
+        state.select_recommended();
+        assert_eq!(state.selected_count(), 2);
+        for selected_pid in [1234, 5678] {
+            state.deselect_all();
+            state.set_goal_selection(Some([(selected_pid, 0)].into()));
+            state.select_recommended();
+            assert_eq!(state.get_selected(), vec![selected_pid]);
+        }
+        state.deselect_all();
+        state.set_goal_selection(Some(HashMap::new()));
+        state.select_recommended();
+        assert!(state.get_selected().is_empty());
+    }
+
+    #[test]
+    fn goal_selection_limits_defaults_and_an_empty_goal_never_falls_back() {
+        let mut rows = sample_rows();
+        rows[1].classification = "KILL".to_string();
+        let mut state = ProcessTableState::new();
+        state.set_rows(rows);
+        state.set_goal_selection(Some([(5678, 0)].into()));
+        state.select_recommended();
+        assert_eq!(state.get_selected(), vec![5678]);
+        state.toggle_view_mode();
+        assert_eq!(state.rows[0].pid, 5678);
+        state.deselect_all();
+        state.set_goal_selection(Some(HashMap::new()));
+        state.select_recommended();
+        assert!(state.get_selected().is_empty());
+        // An explicit human selection remains possible; it is not a default.
+        state.select_all();
+        assert_eq!(state.selected_count(), 3);
+        state.deselect_all();
+        state.set_goal_selection(None);
+        state.select_recommended();
+        assert_eq!(state.selected_count(), 2);
+        assert_eq!(state.view_mode, ViewMode::SuspicionFirst);
+    }
+
+    #[test]
+    fn only_individual_positive_toggles_create_labels_for_the_current_scan() {
+        let mut state = ProcessTableState::new();
+        state.set_rows(sample_rows());
+        state.set_goal_selection(Some([(1234, 0)].into()));
+        state.select_recommended();
+        assert!(state.get_explicitly_selected().is_empty());
+        state.select_all();
+        assert!(state.get_explicitly_selected().is_empty());
+        state.invert_selection();
+        state.invert_selection();
+        assert!(state.get_explicitly_selected().is_empty());
+        state.toggle_selection(); // Remove a bulk-selected row.
+        state.toggle_selection(); // An individual positive judgment.
+        assert_eq!(state.get_explicitly_selected(), vec![1234]);
+        state.toggle_selection();
+        state.select_recommended();
+        assert!(state.get_explicitly_selected().is_empty());
+        state.deselect_all();
+        state.toggle_selection();
+        assert_eq!(state.get_explicitly_selected(), vec![1234]);
+        state.set_rows(sample_rows()); // Same PID must not inherit a prior label.
+        assert!(state.get_selected().is_empty());
+        assert!(state.get_explicitly_selected().is_empty());
+    }
+
+    #[test]
+    fn individual_spares_require_a_current_negative_choice() {
+        let mut state = ProcessTableState::new();
+        state.set_rows(sample_rows());
+        state.select_recommended();
+        assert!(state.get_explicitly_spared().is_empty());
+
+        state.toggle_selection(); // Decline the recommended action for PID 1234.
+        assert!(state.get_selected().is_empty());
+        assert_eq!(state.get_explicitly_spared(), vec![1234]);
+        assert!(state.get_explicitly_selected().is_empty());
+
+        state.toggle_selection(); // A later individual selection cancels the spare.
+        assert_eq!(state.get_explicitly_selected(), vec![1234]);
+        assert!(state.get_explicitly_spared().is_empty());
+        state.toggle_selection();
+        assert_eq!(state.get_explicitly_spared(), vec![1234]);
+
+        state.set_rows(sample_rows()); // Even the same PID is a new scan judgment.
+        assert!(state.get_selected().is_empty());
+        assert!(state.get_explicitly_selected().is_empty());
+        assert!(state.get_explicitly_spared().is_empty());
+    }
+
+    #[test]
+    fn bulk_choices_cancel_spares_without_creating_training_labels() {
+        for choose in [
+            ProcessTableState::select_all,
+            ProcessTableState::select_recommended,
+            ProcessTableState::invert_selection,
+            ProcessTableState::deselect_all,
+        ] {
+            let mut state = ProcessTableState::new();
+            state.set_rows(sample_rows());
+            state.select_recommended();
+            state.toggle_selection();
+            assert_eq!(state.get_explicitly_spared(), vec![1234]);
+            choose(&mut state);
+            assert!(state.get_explicitly_spared().is_empty());
+            assert!(state.get_explicitly_selected().is_empty());
+        }
+
+        let mut state = ProcessTableState::new();
+        state.set_rows(sample_rows());
+        state.select_all();
+        state.invert_selection();
+        assert!(state.get_selected().is_empty());
+        assert!(state.get_explicitly_spared().is_empty());
+        state.select_all();
+        state.deselect_all();
+        assert!(state.get_explicitly_spared().is_empty());
+    }
+
+    #[test]
+    fn filtered_bulk_choices_preserve_spares_outside_the_changed_rows() {
+        let mut state = ProcessTableState::new();
+        state.set_rows(sample_rows());
+        state.select_recommended();
+        state.toggle_selection();
+        assert_eq!(state.get_explicitly_spared(), vec![1234]);
+
+        state.set_filter(Some("5678".to_string()));
+        state.select_all();
+        assert_eq!(state.get_selected(), vec![5678]);
+        assert_eq!(state.get_explicitly_spared(), vec![1234]);
+        state.invert_selection();
+        assert!(state.get_selected().is_empty());
+        assert_eq!(state.get_explicitly_spared(), vec![1234]);
+
+        state.deselect_all(); // Explicitly clearing all choices also discards feedback.
+        assert!(state.get_explicitly_spared().is_empty());
     }
 
     // ── Sort edge cases ───────────────────────────────────────────────

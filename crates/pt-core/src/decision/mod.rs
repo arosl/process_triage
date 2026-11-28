@@ -34,6 +34,7 @@ pub mod pressure_regime;
 pub mod provenance_explanation;
 pub mod provenance_scoring;
 pub mod rate_limit;
+pub mod relief;
 pub mod respawn_loop;
 pub mod robot_constraints;
 pub mod sequential;
@@ -97,8 +98,8 @@ pub use expected_loss::{
     ExpectedLoss, SprtBoundary,
 };
 pub use fdr_selection::{
-    by_correction_factor, select_fdr, CandidateSelection, FdrCandidate, FdrError, FdrMethod,
-    FdrSelectionResult, TargetIdentity,
+    apply_plan_fdr_gate, by_correction_factor, select_fdr, CandidateSelection, FdrCandidate,
+    FdrError, FdrMethod, FdrSelectionResult, PlanFdrDecision, PlanFdrReport, TargetIdentity,
 };
 pub use indirect_impact::{
     compute_indirect_impact, HopBreakdown, IndirectImpactConfig, IndirectImpactResult,

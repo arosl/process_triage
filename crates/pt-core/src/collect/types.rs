@@ -169,6 +169,79 @@ pub struct ProcessRecord {
 }
 
 impl ProcessRecord {
+    /// Identity and provenance represented by this inventory row.
+    pub fn identity(&self) -> pt_common::ProcessIdentity {
+        let quality = if self.start_id.0.starts_with("unknown:")
+            || self.start_id.0.starts_with("synthetic:")
+        {
+            pt_common::IdentityQuality::NoBootId
+        } else {
+            pt_common::IdentityQuality::Full
+        };
+        pt_common::ProcessIdentity::full(
+            self.pid.0,
+            self.start_id.clone(),
+            self.uid,
+            self.pgid,
+            self.sid,
+            quality,
+        )
+    }
+
+    /// Match a fresh inventory row to a saved action. Old Darwin scans lacked
+    /// the boot UUID but recorded the same native birth in epoch microseconds.
+    pub fn matches_saved_identity(&self, target: &pt_common::ProcessIdentity) -> bool {
+        if self.pid != target.pid || self.uid != target.uid || !target.can_safely_revalidate() {
+            return false;
+        }
+        if target.quality == pt_common::IdentityQuality::NoBootId {
+            return self.matches_saved_start_id(&target.start_id);
+        }
+        self.start_id == target.start_id
+    }
+
+    /// Match an explicit selector to this observed PID, retaining the native
+    /// birth component for Darwin selectors copied from pre-UUID inventories.
+    pub fn matches_saved_start_id(&self, saved: &StartId) -> bool {
+        self.start_id == *saved || self.matches_legacy_darwin_start_id(saved)
+    }
+
+    /// Pre-UUID Darwin inventories recorded an `unknown:` boot component; their
+    /// native birth still identifies the same process.
+    #[cfg(target_os = "macos")]
+    fn matches_legacy_darwin_start_id(&self, saved: &StartId) -> bool {
+        saved.0.starts_with("unknown:")
+            && super::macos::legacy_birth_matches(
+                saved,
+                &self.start_id,
+                self.pid.0,
+                super::macos::boot_session_id().as_deref(),
+            )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn matches_legacy_darwin_start_id(&self, _saved: &StartId) -> bool {
+        false
+    }
+
+    /// Kernel state used for scoring and planning, with its observed D-state
+    /// channel when available. A later leader wait can tighten feasibility for
+    /// a nonterminal process. Terminal snapshots retain their existing routing.
+    pub fn decision_state<'a>(
+        &self,
+        activity: Option<&'a ProcessActivity>,
+    ) -> (ProcessState, Option<&'a str>) {
+        if !matches!(self.state, ProcessState::Zombie | ProcessState::Dead) {
+            if let Some(wait) = activity
+                .and_then(|sample| sample.leader_wait_for(self))
+                .filter(|wait| wait.state.is_disksleep())
+            {
+                return (wait.state, wait.wchan.as_deref());
+            }
+        }
+        (self.state, None)
+    }
+
     /// Check if process has a controlling terminal.
     pub fn has_tty(&self) -> bool {
         self.tty.is_some()
@@ -200,6 +273,303 @@ impl ProcessRecord {
     /// Get elapsed time in seconds.
     pub fn elapsed_seconds(&self) -> u64 {
         self.elapsed.as_secs()
+    }
+}
+
+/// Resident and swapped memory at the end of an activity window.
+///
+/// These are the kernel's inexpensive status counters, not proportional or
+/// uniquely reclaimable memory. Swap excludes shared-memory swap usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessMemoryUsage {
+    pub rss_bytes: u64,
+    pub rss_anon_bytes: u64,
+    pub rss_file_bytes: u64,
+    pub rss_shmem_bytes: u64,
+    pub swap_bytes: u64,
+    pub threads: u32,
+}
+
+/// Instantaneous Linux thread-group leader observation. Sleeping here says
+/// nothing about what the other threads are doing or how long this wait lasted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeaderWait {
+    pub state: ProcessState,
+    pub class: WaitClass,
+    pub wchan: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitClass {
+    Runnable,
+    WaitingForChild,
+    PipeRead,
+    UnixSocketRead,
+    Timer,
+    EventLoop,
+    Uninterruptible,
+    Other,
+}
+
+impl LeaderWait {
+    /// Classify only matching state observations bracketing the channel read.
+    /// A kernel 0 can mean a hidden symbol, so it never proves a runnable task.
+    pub(crate) fn from_sample(
+        before: ProcessState,
+        after: ProcessState,
+        channel: Option<&str>,
+    ) -> Option<Self> {
+        if before != after {
+            return None;
+        }
+        let wchan = channel.map(str::trim).filter(|symbol| {
+            !symbol.is_empty()
+                && *symbol != "0"
+                && symbol.len() <= 128
+                && symbol
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+        });
+        let class = match after {
+            ProcessState::Running if wchan.is_none() => WaitClass::Runnable,
+            ProcessState::DiskSleep => WaitClass::Uninterruptible,
+            ProcessState::Sleeping => match wchan? {
+                "do_wait" | "kernel_wait4" | "kernel_waitid" | "__do_wait" => {
+                    WaitClass::WaitingForChild
+                }
+                "pipe_read" | "anon_pipe_read" => WaitClass::PipeRead,
+                "unix_stream_read_generic" | "unix_stream_data_wait" => WaitClass::UnixSocketRead,
+                "hrtimer_nanosleep" | "do_nanosleep" => WaitClass::Timer,
+                "ep_poll"
+                | "do_epoll_wait"
+                | "do_select"
+                | "do_poll"
+                | "do_sys_poll"
+                | "poll_schedule_timeout"
+                | "poll_schedule_timeout.constprop.0" => WaitClass::EventLoop,
+                _ => WaitClass::Other,
+            },
+            _ => return None,
+        };
+        Some(Self {
+            state: after,
+            class,
+            wchan: wchan.map(str::to_owned),
+        })
+    }
+}
+
+/// Pressure diagnostics observed alongside CPU and storage-I/O activity.
+///
+/// Scheduler and block-I/O delay counters cover the thread-group leader only;
+/// they must not be interpreted as the sum of all threads. Unknown or disabled
+/// kernel accounting stays null with an explanation instead of looking idle.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessPressureActivity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_wait: Option<LeaderWait>,
+    pub major_faults: Option<u64>,
+    pub major_faults_per_second: Option<f64>,
+    pub stat_window_seconds: Option<f64>,
+    pub leader_run_queue_wait_percent: Option<f64>,
+    pub scheduler_window_seconds: Option<f64>,
+    pub leader_blkio_delay_percent: Option<f64>,
+    pub memory: Option<ProcessMemoryUsage>,
+    pub faults_error: Option<String>,
+    pub scheduler_error: Option<String>,
+    pub blkio_error: Option<String>,
+    pub memory_error: Option<String>,
+}
+
+impl ProcessPressureActivity {
+    pub(crate) fn unavailable(reason: &str) -> Self {
+        Self {
+            faults_error: Some(reason.to_string()),
+            scheduler_error: Some(reason.to_string()),
+            blkio_error: Some(reason.to_string()),
+            memory_error: Some(reason.to_string()),
+            ..Self::default()
+        }
+    }
+}
+
+/// CPU occupancy relative to the capacity observed for this thread group.
+///
+/// Raw CPU percentages retain the one-core = 100% convention. Inference uses
+/// this separately recorded observation so a busy quota-limited process is not
+/// mistaken for an idle one. Missing or changing capacity is not zero activity.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CpuOccupancy {
+    Observed {
+        occupancy: f64,
+        effective_cores: f64,
+        effective_parallelism: f64,
+        online_cores: u32,
+        affinity_cores: u32,
+        /// Maximum threads simultaneously placeable on distinct online CPUs
+        /// when their observed affinity masks differ.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        affinity_parallelism: Option<u32>,
+        quota_cores: Option<f64>,
+        threads: u32,
+    },
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Recent CPU, storage-I/O and pressure activity for one process incarnation.
+///
+/// Missing measurements remain null, with a reason; they never mean that the
+/// process was idle. CPU percentages use the same one-core = 100% convention as
+/// `ps`, so a multithreaded process may exceed 100%.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessActivity {
+    pub pid: u32,
+    pub start_id: StartId,
+    pub uid: u32,
+    /// `procfs_window`, or an explicitly identified native-ps fallback.
+    pub source: String,
+    pub requested_window_ms: u64,
+    pub cpu_percent: Option<f64>,
+    pub cpu_ticks: Option<u64>,
+    pub cpu_window_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_occupancy: Option<CpuOccupancy>,
+    pub io_window_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_write_bytes: Option<u64>,
+    pub read_bytes_per_second: Option<f64>,
+    pub write_bytes_per_second: Option<f64>,
+    /// Whether storage bytes moved during this window, not during the lifetime.
+    pub io_active: Option<bool>,
+    pub cpu_error: Option<String>,
+    pub io_error: Option<String>,
+    /// Diagnostic measurements; these do not independently authorize actions.
+    #[serde(default)]
+    pub pressure: Option<ProcessPressureActivity>,
+}
+
+impl ProcessActivity {
+    /// Read wait evidence only for its measured incarnation and sampling source.
+    pub fn leader_wait_for(&self, process: &ProcessRecord) -> Option<&LeaderWait> {
+        if self.source != "procfs_window"
+            || self.requested_window_ms == 0
+            || !self.matches_record(process)
+        {
+            return None;
+        }
+        let wait = self.pressure.as_ref()?.leader_wait.as_ref()?;
+        Some(wait).filter(|wait| {
+            LeaderWait::from_sample(wait.state, wait.state, wait.wchan.as_deref()).as_ref()
+                == Some(*wait)
+        })
+    }
+
+    /// CPU input used by scoring and explain/replay surfaces. A requested Linux
+    /// window requires recorded capacity; only the explicit native-ps fallback
+    /// retains the legacy one-core fraction on unsupported platforms.
+    pub fn cpu_occupancy_fraction(&self) -> Option<f64> {
+        match self.source.as_str() {
+            "procfs_window" => self.normalized_cpu_occupancy(),
+            "ps_lifetime_fallback" => self
+                .cpu_percent
+                .filter(|percent| percent.is_finite() && *percent >= 0.0)
+                .map(|percent| (percent / 100.0).clamp(0.0, 1.0)),
+            _ => None,
+        }
+    }
+
+    /// Validate the recorded denominator before admitting it to inference.
+    /// Replay never fills missing capacity from the machine running the replay.
+    pub(crate) fn normalized_cpu_occupancy(&self) -> Option<f64> {
+        if self.source != "procfs_window"
+            || self.requested_window_ms == 0
+            || self.cpu_error.is_some()
+            || !self.cpu_window_seconds.is_some_and(|seconds| {
+                seconds.is_finite()
+                    && seconds > 0.0
+                    && seconds >= self.requested_window_ms as f64 / 1000.0
+            })
+        {
+            return None;
+        }
+        let CpuOccupancy::Observed {
+            occupancy,
+            effective_cores,
+            effective_parallelism,
+            online_cores,
+            affinity_cores,
+            affinity_parallelism,
+            quota_cores,
+            threads,
+        } = self.cpu_occupancy.as_ref()?
+        else {
+            return None;
+        };
+        if *online_cores == 0
+            || *affinity_cores == 0
+            || *threads == 0
+            || affinity_parallelism.is_some_and(|count| {
+                count == 0 || count > *threads || count > *affinity_cores || count > *online_cores
+            })
+            || quota_cores.is_some_and(|cores| !cores.is_finite() || cores <= 0.0)
+        {
+            return None;
+        }
+        let capacity = f64::from((*online_cores).min(*affinity_cores))
+            .min(quota_cores.unwrap_or(f64::INFINITY));
+        let parallelism = capacity.min(f64::from(affinity_parallelism.unwrap_or(*threads)));
+        let percent = self
+            .cpu_percent
+            .filter(|percent| percent.is_finite() && *percent >= 0.0)?;
+        let normalized = (percent / 100.0 / parallelism).clamp(0.0, 1.0);
+        (*effective_cores == capacity
+            && *effective_parallelism == parallelism
+            && occupancy.is_finite()
+            && (*occupancy - normalized).abs() <= 1e-12)
+            .then_some(normalized)
+    }
+
+    pub(crate) fn unavailable(
+        process: &ProcessRecord,
+        window: Duration,
+        reason: impl Into<String>,
+    ) -> Self {
+        let reason = reason.into();
+        Self {
+            pid: process.pid.0,
+            start_id: process.start_id.clone(),
+            uid: process.uid,
+            source: if cfg!(target_os = "linux") {
+                "procfs_window"
+            } else {
+                "ps_lifetime_fallback"
+            }
+            .to_string(),
+            requested_window_ms: u64::try_from(window.as_millis()).unwrap_or(u64::MAX),
+            cpu_percent: None,
+            cpu_ticks: None,
+            cpu_window_seconds: None,
+            cpu_occupancy: None,
+            io_window_seconds: None,
+            io_read_bytes: None,
+            io_write_bytes: None,
+            read_bytes_per_second: None,
+            write_bytes_per_second: None,
+            io_active: None,
+            cpu_error: Some(reason.clone()),
+            io_error: Some(reason.clone()),
+            pressure: Some(ProcessPressureActivity::unavailable(&reason)),
+        }
+    }
+
+    pub(crate) fn matches_record(&self, process: &ProcessRecord) -> bool {
+        self.pid == process.pid.0 && self.start_id == process.start_id && self.uid == process.uid
     }
 }
 
@@ -265,6 +635,57 @@ mod tests {
             source: "test".to_string(),
             container_info: None,
         }
+    }
+
+    #[test]
+    fn leader_wait_distinguishes_known_symbols_hidden_channels_and_state_changes() {
+        use ProcessState::{DiskSleep, Running, Sleeping};
+        for (symbol, class) in [
+            ("do_wait", WaitClass::WaitingForChild),
+            ("anon_pipe_read", WaitClass::PipeRead),
+            ("unix_stream_data_wait", WaitClass::UnixSocketRead),
+            ("hrtimer_nanosleep", WaitClass::Timer),
+            ("ep_poll", WaitClass::EventLoop),
+            ("futex_wait_queue", WaitClass::Other),
+        ] {
+            let sample = LeaderWait::from_sample(Sleeping, Sleeping, Some(symbol)).unwrap();
+            assert_eq!(sample.class, class);
+            assert_eq!(sample.wchan.as_deref(), Some(symbol));
+        }
+        for channel in [None, Some("0"), Some(""), Some("invalid symbol")] {
+            assert!(LeaderWait::from_sample(Sleeping, Sleeping, channel).is_none());
+            let blocked = LeaderWait::from_sample(DiskSleep, DiskSleep, channel).unwrap();
+            assert_eq!(blocked.class, WaitClass::Uninterruptible);
+            assert!(blocked.wchan.is_none());
+        }
+        assert!(LeaderWait::from_sample(Sleeping, DiskSleep, Some("io_schedule")).is_none());
+        assert!(LeaderWait::from_sample(Running, Running, Some("pipe_read")).is_none());
+        assert_eq!(
+            LeaderWait::from_sample(Running, Running, None)
+                .unwrap()
+                .class,
+            WaitClass::Runnable
+        );
+    }
+
+    #[test]
+    fn wait_evidence_is_bound_to_the_incarnation_and_sampling_source() {
+        let process = record(120, 1, Some(1));
+        let mut sample = ProcessActivity::unavailable(&process, Duration::from_secs(1), "fixture");
+        sample.source = "procfs_window".into();
+        sample.pressure.as_mut().unwrap().leader_wait = LeaderWait::from_sample(
+            ProcessState::DiskSleep,
+            ProcessState::DiskSleep,
+            Some("io_schedule"),
+        );
+        assert!(sample.leader_wait_for(&process).is_some());
+        let mut reused = process.clone();
+        reused.start_id = StartId::from_linux("b", 2, 120);
+        assert!(sample.leader_wait_for(&reused).is_none());
+        sample.source = "ps_lifetime_fallback".into();
+        assert!(sample.leader_wait_for(&process).is_none());
+        let legacy: ProcessPressureActivity = serde_json::from_str("{}").unwrap();
+        assert!(legacy.leader_wait.is_none());
     }
 
     #[test]

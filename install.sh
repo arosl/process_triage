@@ -151,7 +151,7 @@ draw_box() {
     local max_width=0
     local line stripped len pad
 
-    for line in "${lines[@]}"; do
+    for line in ${lines[@]+"${lines[@]}"}; do
         stripped=$(printf '%b' "$line" | strip_ansi)
         len=${#stripped}
         [[ "$len" -gt "$max_width" ]] && max_width="$len"
@@ -165,7 +165,7 @@ draw_box() {
     done
 
     printf "\033[%sm╔%s╗\033[0m\n" "$color" "$border"
-    for line in "${lines[@]}"; do
+    for line in ${lines[@]+"${lines[@]}"}; do
         stripped=$(printf '%b' "$line" | strip_ansi)
         len=${#stripped}
         pad=$((max_width - len))
@@ -215,9 +215,9 @@ Options:
   --dest <dir>         Install directory (default: ~/.local/bin)
   --system             Install to /usr/local/bin
   --easy-mode          Update shell PATH files automatically
-  --verify             Require checksum + signature verification
+  --verify             Install signed release artifacts, including on a same-version reinstall
   --verify-self        Run post-install diagnostics
-  --from-source        Build pt-core from source
+  --from-source        Build pt-core from source (incompatible with --verify or --offline)
   --offline <file>     Install pt-core from a local tarball
                        Version inferred from bundle name or local VERSION file
   --force              Reinstall even if already at target version
@@ -344,7 +344,7 @@ setup_proxy() {
 fetch_stdout() {
     local url="$1"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "${PROXY_ARGS[@]}" --connect-timeout 10 --max-time 120 "$url"
+        curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} --connect-timeout 10 --max-time 120 "$url"
     elif command -v wget >/dev/null 2>&1; then
         wget -q -O - "$url"
     else
@@ -357,7 +357,7 @@ download() {
     local url="$1"
     local output="$2"
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "${PROXY_ARGS[@]}" --connect-timeout 10 --max-time 120 "$url" -o "$output"
+        curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} --connect-timeout 10 --max-time 120 "$url" -o "$output"
     elif command -v wget >/dev/null 2>&1; then
         wget -q -O "$output" "$url"
     else
@@ -499,7 +499,7 @@ create_temp_dir() {
 }
 
 maybe_self_refresh() {
-    if [[ -p /dev/stdin && -z "${PT_REFRESHED:-}" && -z "$OFFLINE_BUNDLE" ]]; then
+    if [[ "$VERIFY" -eq 0 && -p /dev/stdin && -z "${PT_REFRESHED:-}" && -z "$OFFLINE_BUNDLE" ]]; then
         export PT_REFRESHED=1
         exec bash <(fetch_stdout "$(append_cache_buster "${RAW_URL}/install.sh")") "$@"
     fi
@@ -571,7 +571,7 @@ resolve_version() {
     latest="${latest#v}"
     if [[ -z "$latest" ]]; then
         latest="$(
-            curl -fsSL "${PROXY_ARGS[@]}" --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' \
+            curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' \
                 "${RELEASES_URL}/latest" 2>/dev/null \
                 | sed -nE 's|.*/tag/v?([0-9]+\.[0-9]+\.[0-9]+)$|\1|p' \
                 || true
@@ -670,7 +670,7 @@ check_network() {
     fi
     local url
     url="${RELEASES_URL}/download/v${VERSION}/pt"
-    if ! curl -fsSL "${PROXY_ARGS[@]}" --connect-timeout 3 --max-time 5 -o /dev/null "$url"; then
+    if ! curl -fsSL ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} --connect-timeout 3 --max-time 5 -o /dev/null "$url"; then
         warn "Network preflight failed for $url"
     fi
 }
@@ -698,7 +698,11 @@ preflight_checks() {
     info "Running preflight checks"
     check_disk_space
     check_write_permissions
-    check_existing_install
+    # A version probe executes the existing installation. Verified installs acquire
+    # and authenticate fresh release artifacts before running any installed code.
+    if [[ "$VERIFY" -eq 0 ]]; then
+        check_existing_install
+    fi
     check_network
 }
 
@@ -787,7 +791,7 @@ resolve_expected_key_fingerprints() {
         err "No release key fingerprints in ${origin}"
         return 1
     fi
-    for entry in "${entries[@]}"; do
+    for entry in ${entries[@]+"${entries[@]}"}; do
         normalized="$(normalize_fingerprint "$entry")" || {
             err "Invalid release key fingerprint in ${origin}: ${entry}"
             return 1
@@ -1158,7 +1162,7 @@ maybe_build_from_source() {
 }
 
 verify_existing_install_short_circuit() {
-    if [[ "$FORCE_INSTALL" -eq 1 ]]; then
+    if [[ "$FORCE_INSTALL" -eq 1 || "$VERIFY" -eq 1 ]]; then
         return 1
     fi
     if [[ "${INSTALLED_WRAPPER_VERSION:-}" == "$VERSION" && "${INSTALLED_CORE_VERSION:-}" == "$CORE_VERSION" ]]; then
@@ -1222,9 +1226,10 @@ prepare_offline_verification() {
 
 download_wrapper() {
     local output="$1"
-    local urls=()
-    mapfile -t urls < <(wrapper_urls)
-    download_first_available "$output" "${urls[@]}" || {
+    local urls=() url
+    # Not mapfile: it is bash 4+, and stock macOS runs this under /bin/bash 3.2.
+    while IFS= read -r url; do urls+=("$url"); done < <(wrapper_urls)
+    download_first_available "$output" ${urls[@]+"${urls[@]}"} || {
         err "Failed to download pt wrapper"
         exit 1
     }
@@ -1232,9 +1237,10 @@ download_wrapper() {
 
 download_core_archive() {
     local output="$1"
-    local urls=()
-    mapfile -t urls < <(core_urls)
-    download_first_available "$output" "${urls[@]}" || return 1
+    local urls=() url
+    # Not mapfile: it is bash 4+, and stock macOS runs this under /bin/bash 3.2.
+    while IFS= read -r url; do urls+=("$url"); done < <(core_urls)
+    download_first_available "$output" ${urls[@]+"${urls[@]}"} || return 1
     return 0
 }
 
@@ -1273,8 +1279,8 @@ show_final_summary() {
     [[ "$CLAUDE_SKILL_STATUS" != "skipped" ]] && AGENT_LINES+=("Claude skill: ${CLAUDE_SKILL_STATUS}")
     [[ "$CODEX_SKILL_STATUS" != "skipped" ]] && AGENT_LINES+=("Codex skill: ${CODEX_SKILL_STATUS}")
 
-    lines+=("${AGENT_LINES[@]}")
-    lines+=("${BACKUP_LINES[@]}")
+    lines+=(${AGENT_LINES[@]+"${AGENT_LINES[@]}"})
+    lines+=(${BACKUP_LINES[@]+"${BACKUP_LINES[@]}"})
     lines+=("Run: pt --help")
     lines+=("Managed paths:")
     lines+=("  wrapper: $(status_path "${DEST}/pt")")
@@ -1283,9 +1289,9 @@ show_final_summary() {
 
     echo ""
     if [[ "$HAS_GUM" -eq 1 && "$QUIET" -eq 0 ]]; then
-        gum style --border double --border-foreground 42 --padding "1 2" "${lines[@]}"
+        gum style --border double --border-foreground 42 --padding "1 2" ${lines[@]+"${lines[@]}"}
     else
-        draw_box "0;32" "${lines[@]}"
+        draw_box "0;32" ${lines[@]+"${lines[@]}"}
     fi
 }
 
@@ -1294,6 +1300,14 @@ main() {
     if [[ "$EMIT_SKILL_PAYLOAD" -eq 1 ]]; then
         skill_payload
         return 0
+    fi
+    if [[ "$FROM_SOURCE" -eq 1 && -n "$OFFLINE_BUNDLE" ]]; then
+        err "--from-source and --offline select different installation sources"
+        return 1
+    fi
+    if [[ "$FROM_SOURCE" -eq 1 && "$VERIFY" -eq 1 ]]; then
+        err "--verify requires signed release artifacts and cannot verify a source build"
+        return 1
     fi
     setup_proxy
     detect_gum
@@ -1355,6 +1369,10 @@ main() {
     else
         run_with_spinner "Downloading pt wrapper" download_wrapper "$wrapper_file"
         if ! run_with_spinner "Downloading pt-core archive" download_core_archive "$core_archive"; then
+            if [[ "$VERIFY" -eq 1 ]]; then
+                err "Verified installation requires the signed pt-core archive for ${PLATFORM} v${CORE_VERSION}"
+                return 1
+            fi
             warn "Prebuilt pt-core download failed; falling back to source build"
             FROM_SOURCE=1
             maybe_build_from_source

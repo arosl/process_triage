@@ -172,21 +172,25 @@ impl CombinedResult {
 /// Returns true if supervision should require human confirmation.
 ///
 /// We treat AI agents, IDEs, CI, and terminal multiplexers as human-supervised
-/// contexts that should never be auto-acted on in robot mode.
+/// contexts that should never be auto-acted on in robot mode. The primary
+/// supervisor is only a diagnostic ranking: a stronger or equal-confidence
+/// orchestrator cannot cancel independent evidence requiring confirmation.
 pub fn is_human_supervised(result: &CombinedResult) -> bool {
-    if !result.is_supervised {
-        return false;
-    }
-
-    match result.supervisor_type {
-        Some(SupervisorCategory::Agent)
-        | Some(SupervisorCategory::Ide)
-        | Some(SupervisorCategory::Ci)
-        | Some(SupervisorCategory::Terminal)
-        | Some(SupervisorCategory::Other)
-        | None => true,
-        Some(SupervisorCategory::Orchestrator) => false,
-    }
+    let requires_confirmation = |supervised: bool, category: Option<SupervisorCategory>| {
+        supervised && category.is_none_or(SupervisorCategory::requires_human_confirmation)
+    };
+    requires_confirmation(result.is_supervised, result.supervisor_type)
+        || result.ancestry.as_ref().is_some_and(|ancestry| {
+            ancestry.human_supervised
+                || requires_confirmation(ancestry.is_supervised, ancestry.supervisor_type)
+        })
+        || result.environ.as_ref().is_some_and(|environ| {
+            environ.human_supervised
+                || requires_confirmation(environ.is_supervised, environ.category)
+        })
+        || result.ipc.as_ref().is_some_and(|ipc| {
+            ipc.human_supervised || requires_confirmation(ipc.is_supervised, ipc.category)
+        })
 }
 
 /// Combined supervision detector using all available methods.
@@ -205,6 +209,18 @@ impl SupervisionDetector {
             ancestry: AncestryAnalyzer::new(),
             environ: EnvironAnalyzer::new(),
             ipc: IpcAnalyzer::new(),
+        }
+    }
+
+    /// Share strict IPC table observations within one read-only scan. Required
+    /// per-process and namespace evidence stays live. Action-time authorization
+    /// must use `new()` so negative IPC evidence is refreshed before acting.
+    /// Construct a new detector for every scan or watch refresh; views do not expire.
+    pub fn for_scan() -> Self {
+        Self {
+            ancestry: AncestryAnalyzer::new(),
+            environ: EnvironAnalyzer::new(),
+            ipc: IpcAnalyzer::for_scan(),
         }
     }
 
@@ -295,24 +311,31 @@ impl SupervisionDetector {
 
     /// Detect supervision where ancestry and IPC evidence (/proc) do not exist.
     ///
-    /// As in v2.2.1, detection rests on the environment there and an unreadable
-    /// environment leaves `environ` as `None` for callers to judge. Treating the
-    /// missing Linux-only probes as an error refused every action on macOS.
+    /// These platforms use the supported environment probe. Its failure is not
+    /// evidence of an unsupervised process: propagate it to every planning and
+    /// execution caller. Missing Linux-only probes remain outside this probe's
+    /// scope, so readable environment evidence still succeeds on macOS.
     #[cfg(not(target_os = "linux"))]
     pub fn detect(&mut self, pid: u32) -> Result<CombinedResult, DetectionError> {
-        let mut result = CombinedResult::not_supervised();
-        if let Ok(environ_result) = self.environ.analyze(pid) {
-            if environ_result.is_supervised {
-                result.evidence.extend(environ_result.evidence.clone());
-                result.is_supervised = environ_result.confidence > 0.0;
-                result.confidence = environ_result.confidence;
-                result.supervisor_name = environ_result.supervisor_name.clone();
-                result.supervisor_type = environ_result.category;
-            }
-            result.environ = Some(environ_result);
-        }
-        Ok(result)
+        environment_only_supervision(self.environ.analyze(pid))
     }
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn environment_only_supervision(
+    observation: Result<EnvironResult, EnvironError>,
+) -> Result<CombinedResult, DetectionError> {
+    let environ = observation?;
+    let mut result = CombinedResult::not_supervised();
+    if environ.is_supervised {
+        result.evidence.extend(environ.evidence.clone());
+        result.is_supervised = true;
+        result.confidence = environ.confidence;
+        result.supervisor_name = environ.supervisor_name.clone();
+        result.supervisor_type = environ.category;
+    }
+    result.environ = Some(environ);
+    Ok(result)
 }
 
 impl Default for SupervisionDetector {
@@ -371,6 +394,116 @@ mod tests {
         assert!(result.evidence.is_empty());
     }
 
+    fn combined_orchestrator() -> CombinedResult {
+        let mut result = CombinedResult::not_supervised();
+        result.is_supervised = true;
+        result.supervisor_name = Some("systemd".to_string());
+        result.supervisor_type = Some(SupervisorCategory::Orchestrator);
+        result.confidence = 0.95;
+        result.ancestry = Some(SupervisionResult::supervised_by_ancestry(
+            SupervisorCategory::Orchestrator,
+            "systemd".to_string(),
+            pt_common::ProcessId(1),
+            1,
+            0.95,
+            Vec::new(),
+            Vec::new(),
+        ));
+        result
+    }
+
+    #[test]
+    fn human_signals_survive_stronger_and_equal_orchestrator_evidence() {
+        for (name, value) in [
+            ("CLAUDECODE", "1"),
+            ("CODEX_SESSION_ID", "owned-session"),
+            ("VSCODE_PID", "42"),
+            ("CI", "true"),
+            ("TMUX", "/tmp/tmux-1000/default,42,0"),
+        ] {
+            let environment =
+                std::collections::HashMap::from([(name.to_string(), value.to_string())]);
+            let mut result = combined_orchestrator();
+            result.environ = Some(EnvironAnalyzer::new().analyze_env(&environment));
+            assert!(
+                is_human_supervised(&result),
+                "independent {name} evidence cannot be canceled: {result:?}"
+            );
+            assert_eq!(
+                result.supervisor_type,
+                Some(SupervisorCategory::Orchestrator)
+            );
+            assert_eq!(result.confidence, 0.95);
+        }
+    }
+
+    #[test]
+    fn human_ipc_survives_an_orchestrator_environment() {
+        let mut result = combined_orchestrator();
+        let environment = std::collections::HashMap::from([(
+            "XPC_SERVICE_NAME".to_string(),
+            "com.example.service".to_string(),
+        )]);
+        result.environ = Some(EnvironAnalyzer::new().analyze_env(&environment));
+        result.ipc = Some(IpcAnalyzer::new().analyze_sockets(&[
+            "/run/user/1000/systemd/private".to_string(),
+            "/tmp/tmux-1000/default".to_string(),
+        ]));
+        assert!(is_human_supervised(&result));
+        assert_eq!(
+            result.ipc.as_ref().unwrap().category,
+            Some(SupervisorCategory::Orchestrator)
+        );
+        assert_eq!(
+            result.supervisor_type,
+            Some(SupervisorCategory::Orchestrator)
+        );
+    }
+
+    #[test]
+    fn legacy_ancestry_human_categories_remain_protected() {
+        let ancestry = SupervisionResult::supervised_by_ancestry(
+            SupervisorCategory::Agent,
+            "claude".to_string(),
+            pt_common::ProcessId(42),
+            1,
+            0.95,
+            Vec::new(),
+            vec![AncestryEntry {
+                pid: pt_common::ProcessId(42),
+                comm: "claude".to_string(),
+                cmdline: None,
+            }],
+        );
+        let mut encoded = serde_json::to_value(ancestry).unwrap();
+        encoded.as_object_mut().unwrap().remove("human_supervised");
+        let decoded: SupervisionResult = serde_json::from_value(encoded).unwrap();
+        assert!(!decoded.human_supervised);
+        let mut result = combined_orchestrator();
+        result.ancestry = Some(decoded);
+        assert!(is_human_supervised(&result));
+    }
+
+    #[test]
+    fn pure_orchestrators_preserve_supervisor_aware_routing() {
+        let mut result = combined_orchestrator();
+        let environment = std::collections::HashMap::from([(
+            "XPC_SERVICE_NAME".to_string(),
+            "com.example.service".to_string(),
+        )]);
+        result.environ = Some(EnvironAnalyzer::new().analyze_env(&environment));
+        result.ipc = Some(
+            IpcAnalyzer::new().analyze_sockets(&["/run/user/1000/systemd/private".to_string()]),
+        );
+        assert!(!is_human_supervised(&result));
+        assert!(!is_human_supervised(&CombinedResult::not_supervised()));
+
+        // A positive supervision result with no classified category still needs
+        // confirmation; aggregation must not turn incomplete evidence into permission.
+        result.supervisor_type = None;
+        assert!(is_human_supervised(&result));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_supervision_current_process() {
@@ -378,7 +511,7 @@ mod tests {
         let result = detect_supervision(pid);
 
         // Should succeed for current process
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
 
         let result = result.unwrap();
         assert!(result.ancestry.is_some());
@@ -390,8 +523,63 @@ mod tests {
         assert!(result.confidence <= 1.0);
     }
 
-    /// Without /proc ancestry or IPC evidence, detection still answers from the
-    /// environment instead of failing (which refused every macOS action).
+    #[test]
+    fn environment_only_detection_preserves_probe_failures() {
+        for error in [
+            EnvironError::ProcessNotFound(1234),
+            EnvironError::Unsupported(1234),
+            EnvironError::Parse {
+                pid: 1234,
+                reason: "truncated evidence".to_string(),
+            },
+            EnvironError::IoError {
+                pid: 1234,
+                source: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            },
+        ] {
+            let expected = error.to_string();
+            let observed = environment_only_supervision(Err(error)).unwrap_err();
+            assert!(matches!(observed, DetectionError::Environment(_)));
+            assert!(observed.to_string().contains(&expected));
+        }
+    }
+
+    #[test]
+    fn environment_only_detection_keeps_readable_negative_and_human_evidence() {
+        let analyzer = EnvironAnalyzer::new();
+        let negative = environment_only_supervision(Ok(
+            analyzer.analyze_env(&std::collections::HashMap::new())
+        ))
+        .expect("an observed environment needs no Linux-only probes");
+        assert!(!negative.is_supervised);
+        assert!(!is_human_supervised(&negative));
+        assert!(negative.environ.is_some());
+        assert!(negative.ancestry.is_none());
+        assert!(negative.ipc.is_none());
+
+        for (marker, value) in [
+            ("CLAUDECODE", "1"),
+            ("CODEX_SESSION_ID", "present"),
+            ("VSCODE_PID", "present"),
+            ("TMUX", "present"),
+        ] {
+            let environment = std::collections::HashMap::from([
+                (
+                    "XPC_SERVICE_NAME".to_string(),
+                    "com.example.service".to_string(),
+                ),
+                (marker.to_string(), value.to_string()),
+            ]);
+            let observed = environment_only_supervision(Ok(analyzer.analyze_env(&environment)))
+                .expect("readable supervision evidence");
+            assert!(observed.is_supervised, "{marker}: {observed:?}");
+            assert!(is_human_supervised(&observed), "{marker}: {observed:?}");
+            assert!(observed.environ.is_some());
+        }
+    }
+
+    /// Missing Linux-only evidence is not an error when the supported macOS
+    /// environment probe succeeds.
     #[cfg(target_os = "macos")]
     #[test]
     fn test_detect_supervision_current_process_macos() {
@@ -402,13 +590,44 @@ mod tests {
         assert!(result.confidence >= 0.0 && result.confidence <= 1.0);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_missing_process_is_not_observed_unsupervised() {
+        assert!(matches!(
+            detect_supervision(u32::MAX),
+            Err(DetectionError::Environment(_))
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_owned_agent_child_retains_human_supervision() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .env("CODEX_SESSION_ID", "pt-macos-supervision-regression")
+            .spawn()
+            .expect("spawn an owned process with known supervision evidence");
+        let observed = detect_supervision(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let observed = observed.expect("read the owned child's environment");
+        assert!(is_human_supervised(&observed), "{observed:?}");
+        assert!(observed
+            .environ
+            .as_ref()
+            .unwrap()
+            .matched_vars
+            .iter()
+            .any(|(key, _)| key == "CODEX_SESSION_ID"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn test_detect_supervision_batch() {
         let pid = std::process::id();
         let results = detect_supervision_batch(&[pid]);
 
-        assert!(results.is_ok());
+        assert!(results.is_ok(), "{results:?}");
         let results = results.unwrap();
         assert!(!results.is_empty());
     }

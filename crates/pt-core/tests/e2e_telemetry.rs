@@ -37,8 +37,8 @@ fn create_fake_parquet(path: &Path, size_bytes: usize, age_days: u64) -> std::io
     file.sync_all()?;
 
     let mtime = SystemTime::now() - Duration::from_secs(age_days * 86400);
-    let atime = filetime::FileTime::from_system_time(mtime);
-    filetime::set_file_times(path, atime, atime)?;
+    let times = fs::FileTimes::new().set_accessed(mtime).set_modified(mtime);
+    file.set_times(times)?;
     Ok(())
 }
 
@@ -558,4 +558,360 @@ fn test_telemetry_prune_with_aggressive_config() {
         "10-day file should be pruned with 5-day TTL"
     );
     assert!(!file.exists(), "file should be deleted");
+}
+
+// Query/export tests use actual Parquet produced by the existing recorder.
+fn seed_queryable_telemetry(root: &Path) {
+    let config = pt_telemetry::WriterConfig::new(
+        root.to_path_buf(),
+        "query-session".into(),
+        "query-host".into(),
+    );
+    let recorder = pt_telemetry::recorder::TelemetryRecorder::new(16, config);
+    recorder.record_event(
+        pt_telemetry::EventType::StateChange,
+        4242,
+        "known audit event",
+    );
+    drop(recorder);
+}
+
+#[test]
+fn query_telemetry_reads_actual_rows_and_honors_session_filter() {
+    let temp = tempdir().unwrap();
+    let lake = temp.path().join("lake");
+    seed_queryable_telemetry(&lake);
+
+    let output = pt_core()
+        .args(["--format", "json", "query", "telemetry", "--telemetry-dir"])
+        .arg(&lake)
+        .args(["--table", "audit", "--range", "1d", "--limit", "1"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(result["query"], "telemetry");
+    assert_eq!(result["table"], "audit");
+    assert_eq!(result["summary"]["rows_matched"], 1);
+    assert_eq!(result["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(result["rows"][0]["target_pid"], 4242);
+    assert_eq!(result["rows"][0]["message"], "known audit event");
+    assert_eq!(result["rows"][0]["session_id"], "query-session");
+    assert_eq!(result["truncated"], false);
+
+    let output = pt_core()
+        .args(["--format", "jsonl", "query", "telemetry", "--telemetry-dir"])
+        .arg(&lake)
+        .args(["--session", "other-session"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8_lossy(&output).lines().count(), 1);
+    let result: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(result["summary"]["rows_matched"], 0);
+    assert!(result["rows"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn telemetry_export_cli_writes_all_formats_without_overwriting_outputs() {
+    let temp = tempdir().unwrap();
+    let lake = temp.path().join("lake");
+    seed_queryable_telemetry(&lake);
+
+    for format in ["parquet", "csv", "json", "jsonl"] {
+        let output = temp.path().join(format!("export.{format}"));
+        let result = pt_core()
+            .args(["--format", "json", "telemetry", "--telemetry-dir"])
+            .arg(&lake)
+            .args([
+                "export",
+                "--table",
+                "audit",
+                "--session",
+                "query-session",
+                "--range",
+                "1d",
+                "--export-format",
+                format,
+                "--output",
+            ])
+            .arg(&output)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let result: Value = serde_json::from_slice(&result).unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["summary"]["rows_matched"], 1);
+        let bytes = fs::read(&output).unwrap();
+        assert!(!bytes.is_empty());
+        match format {
+            "json" => {
+                let rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["message"], "known audit event");
+            }
+            "jsonl" => {
+                let text = String::from_utf8(bytes.clone()).unwrap();
+                assert_eq!(text.lines().count(), 1);
+                let row: Value = serde_json::from_str(text.trim()).unwrap();
+                assert_eq!(row["message"], "known audit event");
+            }
+            "csv" => {
+                let text = String::from_utf8(bytes.clone()).unwrap();
+                assert!(text.starts_with("audit_ts,session_id,"));
+                assert!(text.contains("known audit event"));
+            }
+            "parquet" => {
+                let readback = temp.path().join("readback");
+                fs::create_dir_all(readback.join("audit")).unwrap();
+                fs::copy(&output, readback.join("audit/export.parquet")).unwrap();
+                let result = pt_core()
+                    .args(["--format", "json", "query", "telemetry", "--telemetry-dir"])
+                    .arg(&readback)
+                    .assert()
+                    .success()
+                    .get_output()
+                    .stdout
+                    .clone();
+                let result: Value = serde_json::from_slice(&result).unwrap();
+                assert_eq!(result["rows"][0]["message"], "known audit event");
+            }
+            _ => unreachable!(),
+        }
+
+        pt_core()
+            .args(["telemetry", "--telemetry-dir"])
+            .arg(&lake)
+            .args(["export", "--export-format", format, "--output"])
+            .arg(&output)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("exists"));
+        assert_eq!(fs::read(&output).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn telemetry_query_and_export_reject_invalid_arguments_without_creating_data() {
+    let temp = tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    for range in ["0d", "nonsense", "9223372036854775807d"] {
+        pt_core()
+            .args(["query", "telemetry", "--telemetry-dir"])
+            .arg(&missing)
+            .args(["--range", range])
+            .assert()
+            .code(10)
+            .stderr(predicate::str::contains("range"));
+        let output = temp.path().join(format!("invalid-{range}.json"));
+        pt_core()
+            .args(["telemetry", "--telemetry-dir"])
+            .arg(&missing)
+            .args(["export", "--range", range, "--output"])
+            .arg(&output)
+            .assert()
+            .code(10);
+        assert!(!output.exists());
+    }
+    for args in [
+        ["--limit", "0"],
+        ["--limit", "10001"],
+        ["--table", "../outside"],
+    ] {
+        pt_core()
+            .args(["query", "telemetry", "--telemetry-dir"])
+            .arg(&missing)
+            .args(args)
+            .assert()
+            .code(10);
+    }
+    assert!(!missing.exists());
+}
+
+#[test]
+fn corrupt_telemetry_returns_failure_and_does_not_publish_an_export() {
+    let temp = tempdir().unwrap();
+    let lake = temp.path().join("lake");
+    seed_queryable_telemetry(&lake);
+    create_fake_parquet(&lake.join("audit/zz-corrupt.parquet"), 64, 0).unwrap();
+    pt_core()
+        .args(["query", "telemetry", "--telemetry-dir"])
+        .arg(&lake)
+        .args(["--limit", "1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Parquet"));
+    let output = temp.path().join("partial.json");
+    pt_core()
+        .args(["telemetry", "--telemetry-dir"])
+        .arg(&lake)
+        .args(["export", "--export-format", "json", "--output"])
+        .arg(&output)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Parquet"));
+    assert!(!output.exists());
+}
+
+#[test]
+fn telemetry_redact_cli_creates_queryable_private_copy_without_changing_source() {
+    let temp = tempdir().unwrap();
+    let lake = temp.path().join("lake");
+    let recorder = pt_telemetry::recorder::TelemetryRecorder::new(
+        16,
+        pt_telemetry::WriterConfig::new(
+            lake.clone(),
+            "private-review-session".into(),
+            "private-workstation".into(),
+        ),
+    );
+    let secret = "password=do-not-export-this-credential";
+    recorder.record_event(pt_telemetry::EventType::StateChange, 4242, secret);
+    drop(recorder);
+    let options = pt_telemetry::query::QueryOptions::new(pt_telemetry::TableName::Audit);
+    let original = pt_telemetry::query::query_rows(&lake, &options, 10)
+        .unwrap()
+        .rows;
+    assert_eq!(original[0]["message"], secret);
+
+    for profile in ["safe", "minimal"] {
+        let destination = temp.path().join(profile);
+        let output = pt_core()
+            .args(["--format", "json", "telemetry", "--telemetry-dir"])
+            .arg(&lake)
+            .args(["redact", "--all", "--profile", profile, "--output"])
+            .arg(&destination)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let report: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(report["command"], "telemetry redact");
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["profile"], profile);
+        assert_eq!(report["source_modified"], false);
+        assert_eq!(report["pseudonym_scope"], "this_export");
+        assert_eq!(report["summary"]["rows_scanned"], 1);
+        assert_eq!(report["summary"]["files_written"], 7);
+        assert!(report["summary"]["values_redacted"].as_u64().unwrap() > 0);
+
+        // A real CLI consumer must read the sanitized table without adapting
+        // its schema or interpreting a replacement manifest as telemetry.
+        let output = pt_core()
+            .args(["--format", "json", "query", "telemetry", "--telemetry-dir"])
+            .arg(&destination)
+            .args(["--table", "audit", "--range", "1d"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let sanitized: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(sanitized["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(sanitized["rows"][0]["target_pid"], 4242);
+        assert_eq!(sanitized["rows"][0]["audit_ts"], original[0]["audit_ts"]);
+        assert!(sanitized["rows"][0]["target_start_id"].is_null());
+        let text = serde_json::to_string(&sanitized).unwrap();
+        for sensitive in [
+            "do-not-export-this-credential",
+            "private-workstation",
+            "private-review-session",
+        ] {
+            assert!(!text.contains(sensitive), "{profile} leaked {sensitive}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&destination).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        assert_eq!(
+            pt_telemetry::query::query_rows(&lake, &options, 10)
+                .unwrap()
+                .rows,
+            original
+        );
+    }
+}
+
+#[test]
+fn telemetry_redact_cli_requires_explicit_copy_and_refuses_unsafe_destinations() {
+    let temp = tempdir().unwrap();
+    let lake = temp.path().join("lake");
+    seed_queryable_telemetry(&lake);
+    let destination = temp.path().join("redacted");
+    for flags in [
+        vec!["redact"],
+        vec!["redact", "--all"],
+        vec!["redact", "--output", destination.to_str().unwrap()],
+        vec![
+            "redact",
+            "--all",
+            "--profile",
+            "forensic",
+            "--output",
+            destination.to_str().unwrap(),
+        ],
+    ] {
+        pt_core()
+            .args(["telemetry", "--telemetry-dir"])
+            .arg(&lake)
+            .args(flags)
+            .assert()
+            .code(10);
+        assert!(!destination.exists());
+    }
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("preserve.txt"), b"existing output").unwrap();
+    for refused in [&destination, &lake, &lake.join("redacted")] {
+        pt_core()
+            .args(["telemetry", "--telemetry-dir"])
+            .arg(&lake)
+            .args(["redact", "--all", "--output"])
+            .arg(refused)
+            .assert()
+            .failure();
+    }
+    assert_eq!(
+        fs::read(destination.join("preserve.txt")).unwrap(),
+        b"existing output"
+    );
+    assert!(!lake.join("redacted").exists());
+}
+
+#[test]
+fn telemetry_redact_cli_never_publishes_a_partial_copy() {
+    let temp = tempdir().unwrap();
+    let lake = temp.path().join("lake");
+    seed_queryable_telemetry(&lake);
+    let corrupt = lake.join("signature_matches/last.parquet");
+    create_fake_parquet(&corrupt, 64, 0).unwrap();
+    let original = fs::read(&corrupt).unwrap();
+    let destination = temp.path().join("redacted");
+    pt_core()
+        .args(["--format", "json", "telemetry", "--telemetry-dir"])
+        .arg(&lake)
+        .args(["redact", "--all", "--output"])
+        .arg(&destination)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Parquet"));
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&corrupt).unwrap(), original);
+    let options = pt_telemetry::query::QueryOptions::new(pt_telemetry::TableName::Audit);
+    assert_eq!(
+        pt_telemetry::query::query_rows(&lake, &options, 1)
+            .unwrap()
+            .rows[0]["message"],
+        "known audit event"
+    );
 }

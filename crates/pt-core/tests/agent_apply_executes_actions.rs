@@ -36,6 +36,337 @@ const SIGNAL_PATH: &str = "pidfd";
 #[cfg(target_os = "macos")]
 const SIGNAL_PATH: &str = "kill";
 
+/// This opt-in acceptance case needs an actual unprivileged user manager. It
+/// creates exactly one disposable, explicitly isolated service and retains the
+/// real CLI plan/apply/verify artifacts. Run through the existing E2E runner on
+/// a systemd user host; absence of that host is not a passing acceptance result.
+#[cfg(target_os = "linux")]
+mod systemd_user_restart_acceptance {
+    use super::*;
+    use pt_core::collect::tool_runner::{ToolConfig, ToolOutput, ToolRunner};
+    use std::io::Write;
+
+    fn manager_command(program: &str, args: &[&str]) -> Result<ToolOutput, String> {
+        // SAFETY: geteuid only reads the fixture caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let mut command = vec![
+            format!("XDG_RUNTIME_DIR=/run/user/{uid}"),
+            format!("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus"),
+            program.to_string(),
+            "--user".to_string(),
+            "--no-ask-password".to_string(),
+        ];
+        command.extend(args.iter().map(|argument| (*argument).to_string()));
+        ToolRunner::new(ToolConfig {
+            use_nice: false,
+            use_ionice: false,
+            budget_ms: 15_000,
+            ..ToolConfig::default()
+        })
+        .run_tool(
+            "/usr/bin/env",
+            &command.iter().map(String::as_str).collect::<Vec<_>>(),
+            Some(Duration::from_secs(10)),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    struct OwnedService(String);
+    impl Drop for OwnedService {
+        fn drop(&mut self) {
+            match manager_command("/usr/bin/systemctl", &["stop", "--", &self.0]) {
+                Ok(output) if output.success() => {}
+                output => eprintln!("owned service cleanup {}: {output:?}", self.0),
+            }
+        }
+    }
+
+    fn run_cli(log_dir: &Path, step: &str, data: &Path, config: &Path, args: &[&str]) -> Value {
+        let started = std::time::Instant::now();
+        let output = cargo_bin_cmd!("pt-core")
+            .timeout(Duration::from_secs(120))
+            .env("PT_SKIP_GLOBAL_LOCK", "1")
+            .env("PROCESS_TRIAGE_DATA", data)
+            .env("PROCESS_TRIAGE_CONFIG", config)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args(args)
+            .output()
+            .expect("run actual supervisor CLI step");
+        fs::write(log_dir.join(format!("{step}.stdout.json")), &output.stdout).unwrap();
+        fs::write(log_dir.join(format!("{step}.stderr.jsonl")), &output.stderr).unwrap();
+        let record = serde_json::json!({
+            "step": step, "command": "pt-core", "args": args,
+            "exit_code": output.status.code(), "elapsed_ms": started.elapsed().as_millis(),
+            "stdout_sha256": pt_bundle::FileEntry::compute_checksum(&output.stdout),
+            "stderr_sha256": pt_bundle::FileEntry::compute_checksum(&output.stderr),
+        });
+        let mut log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("steps.jsonl"))
+            .unwrap();
+        writeln!(log, "{record}").unwrap();
+        eprintln!("{record}");
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{step}: {error}; stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+
+    #[test]
+    #[ignore = "requires a live unprivileged systemd --user manager; execute explicitly on a user-systemd E2E host"]
+    fn isolated_user_service_plan_apply_verify_and_stale_binding_refusal() {
+        // SAFETY: geteuid only reads the fixture caller's credentials.
+        let uid = unsafe { libc::geteuid() };
+        assert_ne!(
+            uid, 0,
+            "run this fixture as the owner of an unprivileged user manager"
+        );
+        assert!(
+            Path::new(&format!("/run/user/{uid}/bus")).exists(),
+            "no user manager bus; acceptance is unavailable"
+        );
+        let data = TempDir::new().unwrap().keep();
+        let config = TempDir::new().unwrap().keep();
+        let unit = format!("pt-restart-e2e-{}.service", uuid::Uuid::new_v4().simple());
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/e2e/supervisor_restart")
+            .join(&unit);
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(
+            log_dir.join("environment.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "host": fs::read_to_string("/proc/sys/kernel/hostname").unwrap(),
+                "pt_version": env!("CARGO_PKG_VERSION"),
+                "git_sha": option_env!("VERGEN_GIT_SHA").unwrap_or("unavailable"),
+                "uid": uid, "unit": unit, "data_dir": data, "config_dir": config,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Explicit fixture economics exercise routing, not model calibration.
+        // Built-in protection and actual session/data-loss checks stay enabled.
+        let mut policy = Policy::default();
+        policy.robot_mode.enabled = true;
+        policy.robot_mode.min_posterior = 0.0;
+        policy.robot_mode.require_human_for_supervised = false;
+        policy.guardrails.min_process_age_seconds = 0;
+        policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
+        policy.fdr_control.enabled = false;
+        for row in [
+            &mut policy.loss_matrix.useful,
+            &mut policy.loss_matrix.useful_bad,
+            &mut policy.loss_matrix.abandoned,
+            &mut policy.loss_matrix.zombie,
+        ] {
+            row.keep = 1000.0;
+            row.kill = 1000.0;
+            row.pause = Some(1000.0);
+            row.throttle = Some(1000.0);
+            row.renice = Some(1000.0);
+            row.restart = Some(0.0);
+        }
+        fs::write(
+            config.join("policy.json"),
+            serde_json::to_vec_pretty(&policy).unwrap(),
+        )
+        .unwrap();
+        let launched = manager_command(
+            "/usr/bin/systemd-run",
+            &[
+                "--unit",
+                &unit,
+                "--collect",
+                "--slice=-.slice",
+                "--property=Type=exec",
+                "--property=DefaultDependencies=no",
+                "--property=KillMode=control-group",
+                "--property=TimeoutStopSec=2s",
+                "--property=StandardOutput=null",
+                "--property=StandardError=null",
+                "--",
+                "/bin/sleep",
+                "300",
+            ],
+        )
+        .expect("launch isolated disposable service");
+        fs::write(
+            log_dir.join("systemd-run.json"),
+            serde_json::to_vec_pretty(&launched).unwrap(),
+        )
+        .unwrap();
+        assert!(launched.success(), "{}", launched.stderr_str());
+        let _owned_service = OwnedService(unit.clone());
+        let main = manager_command(
+            "/usr/bin/systemctl",
+            &["show", "--property=MainPID", "--value", "--", &unit],
+        )
+        .unwrap();
+        assert!(main.success(), "{}", main.stderr_str());
+        let pid: u32 = main.stdout_str().trim().parse().unwrap();
+        let original = live_identity(pid);
+        let binding = pt_core::action::discover_systemd_user_restart(&original)
+            .unwrap()
+            .expect("eligible isolated service");
+        fs::write(
+            log_dir.join("before.json"),
+            serde_json::to_vec_pretty(&binding).unwrap(),
+        )
+        .unwrap();
+        let document = run_cli(
+            &log_dir,
+            "plan",
+            &data,
+            &config,
+            &[
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--pids",
+                &pid.to_string(),
+                "--min-age",
+                "0",
+                "--max-candidates",
+                "1",
+            ],
+        );
+        let plan: Plan = serde_json::from_value(document.clone()).expect("actual canonical plan");
+        assert_eq!(plan.actions.len(), 1, "{document}");
+        assert_eq!(plan.actions[0].action, Action::Restart);
+        assert_eq!(plan.actions[0].routing, ActionRouting::Supervisor);
+        assert_eq!(plan.actions[0].supervisor_restart, Some(binding.clone()));
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "pt_explain", "arguments": {"pid": pid, "window_ms": 0}},
+        });
+        let output = cargo_bin_cmd!("pt-core")
+            .arg("--config")
+            .arg(&config)
+            .arg("mcp")
+            .env("PROCESS_TRIAGE_DATA", &data)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .write_stdin(format!("{request}\n"))
+            .timeout(Duration::from_secs(120))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let observed: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(observed["protected"], Value::Null, "{observed}");
+        assert_eq!(
+            observed["supervisor_restart"],
+            serde_json::to_value(&binding).unwrap()
+        );
+        assert_eq!(
+            live_identity(pid),
+            original,
+            "inspection changed the service"
+        );
+        let session = plan.session_id.as_str();
+        let target = format!("{pid}:{}", original.start_id.0);
+        let handle = SessionStore::at_data_dir(&data)
+            .open(&SessionId::parse(session).unwrap())
+            .unwrap();
+        let plan_path = handle.dir.join("decision/plan.json");
+        let saved_plan = fs::read(&plan_path).unwrap();
+        let mut changed: Value = serde_json::from_slice(&saved_plan).unwrap();
+        changed["actions"][0]["supervisor_restart"]["invocation_id"] =
+            Value::String("abcdef0123456789abcdef0123456789".into());
+        fs::write(&plan_path, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        let (status, refused) = apply(&data, &config, session, &target);
+        fs::write(
+            log_dir.join("stale-binding-apply.json"),
+            serde_json::to_vec_pretty(&refused).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(status, "success");
+        assert_eq!(
+            pt_core::action::discover_systemd_user_restart(&original).unwrap(),
+            Some(binding.clone())
+        );
+        fs::write(&plan_path, saved_plan).unwrap();
+
+        let (status, applied) = apply(&data, &config, session, &target);
+        fs::write(
+            log_dir.join("apply.json"),
+            serde_json::to_vec_pretty(&applied).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(status, "success", "{applied}");
+        assert_eq!(
+            applied["outcomes"][0]["supervisor_restart"],
+            serde_json::to_value(&binding).unwrap()
+        );
+        let main = manager_command(
+            "/usr/bin/systemctl",
+            &["show", "--property=MainPID", "--value", "--", &unit],
+        )
+        .unwrap();
+        let replacement = live_identity(main.stdout_str().trim().parse().unwrap());
+        assert_ne!(replacement.pid, original.pid);
+        assert_ne!(replacement.start_id, original.start_id);
+        let after = pt_core::action::discover_systemd_user_restart(&replacement)
+            .unwrap()
+            .unwrap();
+        assert_ne!(after.invocation_id, binding.invocation_id);
+        assert_eq!(after.unit, binding.unit);
+        let verified = run_cli(
+            &log_dir,
+            "verify",
+            &data,
+            &config,
+            &["--format", "json", "agent", "verify", "--session", session],
+        );
+        assert_eq!(
+            verified["action_outcomes"][0]["outcome"], "confirmed_effect",
+            "{verified}"
+        );
+        assert_eq!(
+            verified["action_outcomes"][0]["actual"],
+            "supervisor_restart_verified"
+        );
+        assert_eq!(verified["action_outcomes"][0]["verified"], true);
+        assert!(verified["action_outcomes"][0]["expected_resources_freed"].is_null());
+        assert_eq!(
+            pt_core::action::discover_systemd_user_restart(&replacement).unwrap(),
+            Some(after)
+        );
+
+        let ordinary = ForeignTarget::spawn("sleep 301");
+        let unsupervised = run_cli(
+            &log_dir,
+            "unsupervised_plan",
+            &data,
+            &config,
+            &[
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--pids",
+                &ordinary.pid.to_string(),
+                "--min-age",
+                "0",
+                "--max-candidates",
+                "1",
+            ],
+        );
+        let unsupervised_plan: Plan = serde_json::from_value(unsupervised).unwrap();
+        assert!(unsupervised_plan
+            .actions
+            .iter()
+            .all(|action| action.action != Action::Restart));
+        fs::write(log_dir.join("result.txt"), "PASS: live plan, stale-binding refusal, restart, replacement verification, and unsupported ordinary process\n").unwrap();
+    }
+}
+
 /// A target process in a foreign session and not its leader: how a process left
 /// behind by a terminal looks. (pt's own session and session leaders are protected by
 /// the session-safety pre-check, which apply always runs.) `sh` leads the new session,
@@ -97,18 +428,20 @@ impl ForeignTarget {
         use std::os::unix::process::CommandExt;
         let tty_slave = terminal.as_ref().map(|(_, slave)| slave.as_raw_fd());
         let mut cmd = ProcessCommand::new("sh");
+        // This fixture represents an independent login's workload. Inherited
+        // agent or SSH session markers would correctly make it supervised or
+        // session-protected instead of the foreign target under test.
+        cmd.env_clear().env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        );
         // stdio on /dev/null: an inherited log file open for writing would (rightly)
         // trip the data-loss gate.
         cmd.args([
             "-c",
             &format!("{script} </dev/null >/dev/null 2>&1 & echo $!; wait"),
         ])
-        .stdout(std::process::Stdio::piped())
-        // From another login: session safety protects whatever shares pt's own SSH
-        // connection (the test may itself run over ssh).
-        .env_remove("SSH_CONNECTION")
-        .env_remove("SSH_CLIENT")
-        .env_remove("SSH_TTY");
+        .stdout(std::process::Stdio::piped());
         // SAFETY: these calls only configure the child before exec. The borrowed
         // slave stays alive in the parent until spawn has completed.
         unsafe {
@@ -303,6 +636,8 @@ fn plan_action(action: Action, identity: &ProcessIdentity) -> PlanAction {
         confidence: ActionConfidence::Normal,
         original_zombie_target: None,
         d_state_diagnostics: None,
+        memory_cap: None,
+        supervisor_restart: None,
     }
 }
 
@@ -355,6 +690,20 @@ fn session_with_actions(data_dir: &Path, actions: Vec<PlanAction>) -> String {
     session_id.0
 }
 
+/// Existing action fixtures choose a zero-duration resource window so their
+/// declared safety and action timing windows stay unchanged. Log the real args.
+fn apply_fixture_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = args.to_vec();
+    if args.windows(2).any(|pair| pair == ["agent", "apply"])
+        && !args
+            .iter()
+            .any(|arg| *arg == "--settle" || arg.starts_with("--settle="))
+    {
+        args.extend(["--settle", "0"]);
+    }
+    args
+}
+
 /// Run a real (non-dry-run) `agent apply` and return the single outcome status.
 fn apply(data_dir: &Path, config_dir: &Path, session: &str, target: &str) -> (String, Value) {
     apply_with_args(data_dir, config_dir, session, target, &[])
@@ -369,24 +718,26 @@ fn apply_with_args(
     extra: &[&str],
 ) -> (String, Value) {
     let started = std::time::Instant::now();
+    let mut args = vec![
+        "--format",
+        "json",
+        "agent",
+        "apply",
+        "--session",
+        session,
+        "--targets",
+        target,
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    let args = apply_fixture_args(&args);
     let out = cargo_bin_cmd!("pt-core")
         .timeout(Duration::from_secs(240))
         .env("PT_SKIP_GLOBAL_LOCK", "1")
         .env("PROCESS_TRIAGE_DATA", data_dir)
         .env("PROCESS_TRIAGE_CONFIG", config_dir)
         .env("PROCESS_TRIAGE_RETENTION", "off")
-        .args([
-            "--format",
-            "json",
-            "agent",
-            "apply",
-            "--session",
-            session,
-            "--targets",
-            target,
-            "--yes",
-        ])
-        .args(extra)
+        .args(&args)
         .output()
         .expect("run agent apply");
     let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -402,8 +753,7 @@ fn apply_with_args(
             "{}\n",
             serde_json::json!({
                 "command": "pt-core", "session_id": session,
-                "args": ["--format", "json", "agent", "apply", "--session", session,
-                         "--targets", target, "--yes"], "extra_args": extra,
+                "args": args, "extra_args": extra,
                 "exit_code": out.status.code(), "elapsed_ms": started.elapsed().as_millis(),
                 "stdout_sha256": pt_bundle::FileEntry::compute_checksum(&out.stdout),
                 "stderr_sha256": pt_bundle::FileEntry::compute_checksum(&out.stderr),
@@ -423,6 +773,309 @@ fn apply_with_args(
         .unwrap_or("missing")
         .to_string();
     (status, json)
+}
+
+/// A durable admission and its terminal result must describe the same attempt.
+/// Comparing both typed and raw records also keeps internal admission records
+/// distinct from the terminal-only outcomes returned to callers.
+fn assert_execution_pair(started: &impl serde::Serialize, terminal: &impl serde::Serialize) {
+    let started = serde_json::to_value(started).unwrap();
+    let terminal = serde_json::to_value(terminal).unwrap();
+    assert_eq!(started["status"], "execution_started", "{started}");
+    assert!(
+        matches!(terminal["status"].as_str(), Some("success" | "failed")),
+        "an admitted attempt needs an explicit terminal result: {terminal}"
+    );
+    assert!(!started["action"].is_null(), "{started}");
+    assert!(!started["target"].is_null(), "{started}");
+    assert!(!started["executed_at"].is_null(), "{started}");
+    for field in [
+        "action_id",
+        "pid",
+        "action",
+        "target",
+        "supervisor_restart",
+        "command",
+        "parent_pid",
+        "parent_identity",
+        "executed_at",
+        "execution_clock",
+        "resource_run_id",
+    ] {
+        assert_eq!(
+            started[field], terminal[field],
+            "admission and terminal {field} must match: {started}; {terminal}",
+        );
+    }
+}
+
+fn assert_recovery_is_persisted(
+    data_dir: &Path,
+    session: &str,
+    result: &Value,
+    expected_category: &str,
+) {
+    let outcome = &result["outcomes"][0];
+    assert_eq!(outcome["failure_type"], expected_category, "{result}");
+    assert_eq!(outcome["automatic_retry"], false, "{result}");
+    assert!(
+        !outcome["diagnosis"].as_str().unwrap().is_empty(),
+        "{result}"
+    );
+    assert!(
+        !outcome["recovery_hint"]["agent_next_step"]
+            .as_str()
+            .unwrap()
+            .is_empty(),
+        "{result}"
+    );
+    let handle = SessionStore::at_data_dir(data_dir)
+        .open(&SessionId::parse(session).unwrap())
+        .unwrap();
+    let saved = fs::read_to_string(handle.dir.join("action/outcomes.jsonl")).unwrap();
+    let persisted: Value = saved
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|saved| saved["action_id"] == outcome["action_id"])
+        .expect("the actual failure was durably checkpointed");
+    for key in [
+        "failure_type",
+        "diagnosis",
+        "recovery_hint",
+        "automatic_retry",
+        "error",
+        "reason",
+    ] {
+        assert_eq!(
+            persisted[key], outcome[key],
+            "saved {key} differs from CLI output: {result}"
+        );
+    }
+}
+
+fn recorded_action_command(
+    data_dir: &Path,
+    config_dir: &Path,
+    session: &str,
+    step: &str,
+    args: &[&str],
+) -> (Option<i32>, Value) {
+    let started = std::time::Instant::now();
+    let output = cargo_bin_cmd!("pt-core")
+        .timeout(Duration::from_secs(120))
+        .env("PT_SKIP_GLOBAL_LOCK", "1")
+        .env("PROCESS_TRIAGE_DATA", data_dir)
+        .env("PROCESS_TRIAGE_CONFIG", config_dir)
+        .env("PROCESS_TRIAGE_RETENTION", "off")
+        .args(args)
+        .output()
+        .expect("run actual action history command");
+    let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/test-logs/e2e/agent_apply")
+        .join(session)
+        .join(step);
+    fs::create_dir_all(&log_dir).unwrap();
+    fs::write(log_dir.join("stdout.json"), &output.stdout).unwrap();
+    fs::write(log_dir.join("stderr.jsonl"), &output.stderr).unwrap();
+    fs::write(
+        log_dir.join("step.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "command": "pt-core", "session_id": session, "args": args,
+                "exit_code": output.status.code(), "elapsed_ms": started.elapsed().as_millis(),
+                "stdout_sha256": pt_bundle::FileEntry::compute_checksum(&output.stdout),
+                "stderr_sha256": pt_bundle::FileEntry::compute_checksum(&output.stderr),
+            })
+        ),
+    )
+    .unwrap();
+    let document = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "{step}: {error}; stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+    });
+    (output.status.code(), document)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_rejects_unbound_memory_caps_before_prechecks_or_actions() {
+    use pt_core::action::memory_cap::MemoryCapPlan;
+    use pt_core::action::reversal::ReversalScope;
+
+    let data_dir = TempDir::new().expect("data dir");
+    let config_dir = TempDir::new().expect("config dir");
+    write_test_policy(config_dir.path());
+    let victim = ForeignTarget::spawn("sleep 356");
+    let identity = live_identity(victim.pid);
+    let original_nice = nice_of(victim.pid).unwrap();
+    let original_cgroup = fs::read_to_string(format!("/proc/{}/cgroup", victim.pid)).unwrap();
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    // This is a structurally valid observation, not permission to touch a live
+    // controller. Only its deliberately invalid neighbors are sent to apply.
+    let binding = MemoryCapPlan {
+        target: identity.clone(),
+        scope: ReversalScope {
+            cgroup_path: "/pt-memory-cap-parser-fixture".to_string(),
+            device: 1,
+            inode: 2,
+            mount_id: 3,
+            boot_id: identity.start_id.0.split(':').next().unwrap().to_string(),
+            mount_namespace_device: 4,
+            mount_namespace_inode: 5,
+            cgroup_namespace_device: 6,
+            cgroup_namespace_inode: 7,
+        },
+        limit_bytes: 144 * 1024 * 1024,
+        observed_high_bytes: None,
+        observed_current_bytes: 160 * 1024 * 1024,
+        observed_low_bytes: 16 * 1024 * 1024,
+        observed_min_bytes: 8 * 1024 * 1024,
+        page_size_bytes: 4096,
+    };
+    binding
+        .validate(&identity)
+        .expect("valid immutable cap binding");
+    let mut valid = plan_action(Action::CapMemory, &identity);
+    valid.memory_cap = Some(binding);
+    let valid_session = session_with_plan(data_dir.path(), valid.clone());
+    let valid_document = fs::read_to_string(
+        data_dir
+            .path()
+            .join("sessions")
+            .join(&valid_session)
+            .join("decision/plan.json"),
+    )
+    .unwrap();
+    pt_core::verify::parse_agent_plan(&valid_document).expect("valid cap parses without executing");
+
+    for defect in [
+        "missing",
+        "target",
+        "scope",
+        "zero_limit",
+        "raised_limit",
+        "wrong_action",
+        "routed",
+    ] {
+        let mut action = valid.clone();
+        match defect {
+            "missing" => action.memory_cap = None,
+            "target" => action.memory_cap.as_mut().unwrap().target.uid ^= 1,
+            "scope" => action.memory_cap.as_mut().unwrap().scope.inode = 0,
+            "zero_limit" => action.memory_cap.as_mut().unwrap().limit_bytes = 0,
+            "raised_limit" => action.memory_cap.as_mut().unwrap().limit_bytes = 256 * 1024 * 1024,
+            "wrong_action" => action.action = Action::Renice,
+            "routed" => action.routing = ActionRouting::ZombieToParent,
+            _ => unreachable!(),
+        }
+        let session = session_with_plan(data_dir.path(), action);
+        let output = cargo_bin_cmd!("pt-core")
+            .timeout(Duration::from_secs(60))
+            .env("PT_SKIP_GLOBAL_LOCK", "1")
+            .env("PROCESS_TRIAGE_DATA", data_dir.path())
+            .env("PROCESS_TRIAGE_CONFIG", config_dir.path())
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "apply",
+                "--session",
+                &session,
+                "--targets",
+                &target,
+                "--yes",
+                "--settle",
+                "0",
+            ])
+            .output()
+            .expect("run actual apply with invalid memory cap");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(pt_core::exit_codes::ExitCode::InternalError.as_i32()),
+            "{defect}: stdout={} stderr={stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(stderr.contains("invalid plan.json"), "{defect}: {stderr}");
+        assert!(stderr.contains("memory cap"), "{defect}: {stderr}");
+        let session_dir = data_dir.path().join("sessions").join(&session);
+        assert!(
+            !session_dir.join("action/outcomes.jsonl").exists(),
+            "{defect}: no execution attempt"
+        );
+        assert!(
+            !session_dir.join("action/reversals").exists(),
+            "{defect}: no controller intent"
+        );
+        assert!(
+            !data_dir.path().join("rate_limit.json").exists(),
+            "{defect}: no action budget spent"
+        );
+        assert!(victim.alive(), "{defect}: owned target must survive");
+        assert_eq!(live_identity(victim.pid), identity, "{defect}");
+        assert_eq!(nice_of(victim.pid).unwrap(), original_nice, "{defect}");
+        assert_eq!(
+            fs::read_to_string(format!("/proc/{}/cgroup", victim.pid)).unwrap(),
+            original_cgroup,
+            "{defect}"
+        );
+    }
+}
+
+#[test]
+fn agent_apply_recovery_replans_stale_identities_and_leaves_success_unmodified() {
+    let data_dir = TempDir::new().expect("data dir");
+    let config_dir = TempDir::new().expect("config dir");
+    write_test_policy(config_dir.path());
+    let victim = ForeignTarget::spawn("sleep 386");
+    let identity = live_identity(victim.pid);
+    let original_nice = nice_of(victim.pid).unwrap();
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    let mut stale = identity.clone();
+    stale.uid = stale.uid.wrapping_add(1);
+    let session = session_with_plan(data_dir.path(), plan_action(Action::Renice, &stale));
+
+    // Preview and execution use different admission paths. Both must retain the
+    // original identity refusal and persist the same safe, actionable response.
+    for extra in [&["--dry-run"][..], &[][..]] {
+        let (_, result) =
+            apply_with_args(data_dir.path(), config_dir.path(), &session, &target, extra);
+        assert_recovery_is_persisted(data_dir.path(), &session, &result, "identity_mismatch");
+        let outcome = &result["outcomes"][0];
+        assert_eq!(outcome["recovery_hint"]["recommended_action"], "replan");
+        assert_eq!(
+            outcome["recovery_hint"]["agent_next_step"],
+            "pt --format json agent plan"
+        );
+        assert!(
+            outcome.get("action").is_none(),
+            "refusal is not execution: {result}"
+        );
+        assert!(outcome.get("executed_at").is_none(), "{result}");
+        assert!(victim.alive());
+        assert_eq!(live_identity(victim.pid), identity);
+        assert_eq!(nice_of(victim.pid), Ok(original_nice));
+        assert!(!data_dir.path().join("rate_limit.json").exists());
+    }
+
+    let fresh = session_with_plan(data_dir.path(), plan_action(Action::Renice, &identity));
+    let (status, result) = apply(data_dir.path(), config_dir.path(), &fresh, &target);
+    assert_eq!(status, "success", "{result}");
+    assert!(
+        result["outcomes"][0].get("failure_type").is_none(),
+        "{result}"
+    );
+    assert!(
+        result["outcomes"][0].get("recovery_hint").is_none(),
+        "{result}"
+    );
+    assert!(victim.alive());
 }
 
 #[test]
@@ -456,6 +1109,43 @@ fn agent_apply_refuses_the_live_protected_group_without_spending_budget() {
     assert_eq!(
         json["outcomes"][0]["violation"]["rule"], "guardrails.protected_groups",
         "{json}"
+    );
+    assert_recovery_is_persisted(
+        data_dir.path(),
+        &blocked_session,
+        &json,
+        "process_protected",
+    );
+    assert_eq!(
+        json["outcomes"][0]["recovery_hint"]["agent_next_step"],
+        format!(
+            "pt --format json agent sessions --session '{}' --detail",
+            blocked_session
+        )
+    );
+    // Exercise the suggested command through the real CLI. Session inspection
+    // needs no target selector and reads the saved failure without resolving a
+    // possibly reused numeric PID.
+    let (inspection_code, inspection) = recorded_action_command(
+        data_dir.path(),
+        config_dir.path(),
+        &blocked_session,
+        "inspect-protected-recovery",
+        &[
+            "--format",
+            "json",
+            "agent",
+            "sessions",
+            "--session",
+            &blocked_session,
+            "--detail",
+        ],
+    );
+    assert_eq!(inspection_code, Some(0), "{inspection}");
+    assert_eq!(inspection["session_id"], blocked_session);
+    assert_eq!(
+        inspection["outcomes"][0]["recovery_hint"], json["outcomes"][0]["recovery_hint"],
+        "the suggested inspection command must expose the saved failure"
     );
     assert!(victim.alive(), "the protected exact target must survive");
     assert_eq!(live_identity(victim.pid), identity);
@@ -496,7 +1186,9 @@ fn default_robot_policy_preserves_the_actual_useful_spare_target() {
         serde_json::to_vec_pretty(&policy).unwrap(),
     )
     .unwrap();
-    let victim = ForeignTarget::spawn_with_tty("sleep 355");
+    let victim = ForeignTarget::spawn_with_tty(
+        "exec python3 -c 'import time\nwhile True:\n t=time.monotonic()+0.02\n while time.monotonic()<t: pass\n time.sleep(0.08)'",
+    );
     let identity = live_identity(victim.pid);
     let observation = quick_scan(&QuickScanOptions {
         pids: vec![victim.pid],
@@ -603,7 +1295,7 @@ fn agent_apply_persists_the_kill_budget_across_runs() {
             .env("PROCESS_TRIAGE_DATA", data_dir.path())
             .env("PROCESS_TRIAGE_CONFIG", config_dir.path())
             .env("PROCESS_TRIAGE_RETENTION", "off")
-            .args([
+            .args(apply_fixture_args(&[
                 "--format",
                 "json",
                 "agent",
@@ -612,7 +1304,7 @@ fn agent_apply_persists_the_kill_budget_across_runs() {
                 session,
                 "--recommended",
                 "--yes",
-            ])
+            ]))
             .output()
             .unwrap();
         let observed_at = chrono::Utc::now();
@@ -789,13 +1481,14 @@ fn actual_agent_plan_applies_and_verifies_its_saved_live_identity() {
         timeout_seconds: u64,
     ) -> std::process::Output {
         let started = std::time::Instant::now();
+        let args = apply_fixture_args(args);
         let output = cargo_bin_cmd!("pt-core")
             .timeout(Duration::from_secs(timeout_seconds))
             .env("PT_SKIP_GLOBAL_LOCK", "1")
             .env("PROCESS_TRIAGE_DATA", data_dir)
             .env("PROCESS_TRIAGE_CONFIG", config_dir)
             .env("PROCESS_TRIAGE_RETENTION", "off")
-            .args(args)
+            .args(&args)
             .output()
             .expect("run actual agent step");
         static STEP_NUMBER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1259,6 +1952,22 @@ finally:
     assert_eq!(action.target.start_id, identity.start_id);
     assert_eq!(action.target.uid, identity.uid);
     assert_eq!(action.target.sid, identity.sid);
+    let io_baseline = document["recent_io_baselines"]
+        .as_array()
+        .expect("planner retains recent-I/O observations")
+        .iter()
+        .find(|baseline| baseline["target"]["pid"] == pid)
+        .expect("actual executable target has a saved I/O baseline");
+    assert_eq!(io_baseline["target"]["start_id"], identity.start_id.0);
+    assert_eq!(io_baseline["target"]["uid"], identity.uid);
+    assert!(io_baseline["wchar"].is_u64());
+    assert!(io_baseline["write_bytes"].is_u64());
+    assert!(
+        io_baseline["started_boot_ns"].as_u64().unwrap()
+            <= io_baseline["finished_boot_ns"].as_u64().unwrap()
+    );
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    assert_eq!(io_baseline["scope"]["boot_id"], boot_id.trim());
     assert_eq!(document["candidates"][0]["ppid"], reaper.0.id());
     assert_eq!(
         document["candidates"][0]["inference"]["prior_source"],
@@ -1570,7 +2279,7 @@ finally:
         assert_eq!(live_identity(resume_survivor.pid.0), resume_survivor);
         assert!(state_of(pid).is_none_or(|state| state == 'Z'));
     };
-    let resume_args = [
+    let resume_args = apply_fixture_args(&[
         "--format",
         "json",
         "agent",
@@ -1580,7 +2289,7 @@ finally:
         "--resume",
         "--yes",
         "--recommended",
-    ];
+    ]);
     let resumed = run_step(
         &log_dir,
         "resume_actual_success",
@@ -1598,7 +2307,17 @@ finally:
     assert_eq!(resume_result["session_id"], session);
     assert_eq!(resume_result["note"], "nothing_to_do");
     assert_eq!(resume_result["summary"]["attempted"], 0);
+    assert_eq!(resume_result["summary"]["resumed_skipped"], 1);
+    assert_eq!(resume_result["resumed"], true);
+    assert_eq!(
+        resume_result["resume_evidence_scope"],
+        "historical_execution_completion_not_current_postcondition"
+    );
     assert!(resume_result["outcomes"].as_array().unwrap().is_empty());
+    let resumed_outcomes = resume_result["resumed_outcomes"].as_array().unwrap();
+    assert_eq!(resumed_outcomes.len(), 1);
+    let resume_validated_at: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(resume_result["resume_validated_at"].clone()).unwrap();
     assert_resume_unchanged(&persisted, &original_outcomes);
 
     let saved_outcomes: Vec<Value> = std::str::from_utf8(&original_outcomes)
@@ -1615,6 +2334,59 @@ finally:
         saved_outcomes[successful_index]["target"],
         serde_json::to_value(&identity).unwrap()
     );
+    let historical: pt_core::verify::SavedActionOutcome =
+        serde_json::from_value(saved_outcomes[successful_index].clone()).unwrap();
+    assert_eq!(
+        resumed_outcomes[0],
+        serde_json::to_value(&historical).unwrap()
+    );
+    assert!(historical.executed_at.unwrap() <= resume_validated_at);
+    assert_eq!(
+        resumed_outcomes[0]["executed_at"],
+        saved_outcomes[successful_index]["executed_at"]
+    );
+    assert_eq!(
+        resumed_outcomes[0]["execution_clock"],
+        saved_outcomes[successful_index]["execution_clock"]
+    );
+
+    // An exact-target retry must retain the receipt even when the live age
+    // filter removes the completed process (or it has left the table entirely).
+    let exact_target = format!("{pid}:{}", identity.start_id.0);
+    let filtered_resume_args = apply_fixture_args(&[
+        "--format",
+        "json",
+        "agent",
+        "apply",
+        "--session",
+        session,
+        "--resume",
+        "--yes",
+        "--min-age",
+        "86400",
+        "--targets",
+        &exact_target,
+    ]);
+    let filtered_resume = run_step(
+        &log_dir,
+        "resume_completed_exact_target_after_age_filter",
+        &filtered_resume_args,
+        &data_dir,
+        &config_dir,
+        30,
+    );
+    assert_eq!(
+        filtered_resume.status.code(),
+        Some(pt_core::exit_codes::ExitCode::Clean.as_i32()),
+        "{filtered_resume:?}"
+    );
+    let filtered_result: Value = serde_json::from_slice(&filtered_resume.stdout).unwrap();
+    assert_eq!(filtered_result["summary"]["attempted"], 0);
+    assert_eq!(filtered_result["summary"]["resumed_skipped"], 1);
+    assert!(filtered_result["outcomes"].as_array().unwrap().is_empty());
+    assert_eq!(filtered_result["resumed_outcomes"][0], resumed_outcomes[0]);
+    assert_resume_unchanged(&persisted, &original_outcomes);
+
     let mut start_parts = identity.start_id.0.rsplitn(3, ':');
     assert_eq!(start_parts.next().unwrap().parse::<u32>().unwrap(), pid);
     let wrong_birth = start_parts
@@ -1627,24 +2399,31 @@ finally:
     let wrong_start_id = format!("{}:{wrong_birth}:{pid}", start_parts.next().unwrap());
     for field in ["pid", "start_id", "uid", "executed_at"] {
         let mut altered = saved_outcomes.clone();
-        let saved_success = &mut altered[successful_index];
-        match field {
-            "pid" => {
-                saved_success["pid"] = serde_json::json!(resume_survivor.pid.0);
-                saved_success["target"]["pid"] = serde_json::json!(resume_survivor.pid.0);
+        let future_execution = chrono::Utc::now() + chrono::Duration::days(1);
+        // Keep admission/terminal evidence paired so these cases continue to
+        // exercise canonical target and timestamp validation independently.
+        for saved in altered.iter_mut().filter(|saved| {
+            saved["action_id"] == action.action_id
+                && matches!(
+                    saved["status"].as_str(),
+                    Some("execution_started" | "success")
+                )
+        }) {
+            match field {
+                "pid" => {
+                    saved["pid"] = serde_json::json!(resume_survivor.pid.0);
+                    saved["target"]["pid"] = serde_json::json!(resume_survivor.pid.0);
+                }
+                "start_id" => saved["target"]["start_id"] = serde_json::json!(wrong_start_id),
+                "uid" => {
+                    saved["target"]["uid"] = serde_json::json!(identity.uid.wrapping_add(1));
+                }
+                "executed_at" => saved["executed_at"] = serde_json::json!(future_execution),
+                _ => unreachable!("fixed identity mutation cases"),
             }
-            "start_id" => saved_success["target"]["start_id"] = serde_json::json!(wrong_start_id),
-            "uid" => {
-                saved_success["target"]["uid"] = serde_json::json!(identity.uid.wrapping_add(1));
-            }
-            "executed_at" => {
-                saved_success["executed_at"] =
-                    serde_json::json!(chrono::Utc::now() + chrono::Duration::days(1));
-            }
-            _ => unreachable!("fixed identity mutation cases"),
         }
-        assert_eq!(saved_success["action_id"], action.action_id);
-        assert_eq!(saved_success["status"], "success");
+        assert_eq!(altered[successful_index]["action_id"], action.action_id);
+        assert_eq!(altered[successful_index]["status"], "success");
         let altered_bytes = altered
             .iter()
             .map(|saved| serde_json::to_string(saved).unwrap())
@@ -1672,8 +2451,13 @@ finally:
         );
         let error = String::from_utf8_lossy(&refused.stderr);
         assert!(
-            error.contains("saved execution evidence is invalid for this Plan; refusing --resume")
+            error.contains("refusing uncertain execution replay"),
+            "{error}"
         );
+        let refusal: Value = serde_json::from_slice(&refused.stdout).unwrap();
+        assert_eq!(refusal["error"], "incomplete_execution");
+        assert_eq!(refusal["summary"]["attempted"], 0);
+        assert!(refusal["outcomes"].as_array().unwrap().is_empty());
         if field == "executed_at" {
             assert!(error.contains("invalid execution timestamp"));
             assert!(error.contains(&format!(
@@ -1713,8 +2497,15 @@ finally:
         "{refused:?}"
     );
     let error = String::from_utf8_lossy(&refused.stderr);
-    assert!(error.contains("saved execution evidence is invalid for this Plan; refusing --resume"));
+    assert!(
+        error.contains("refusing uncertain execution replay"),
+        "{error}"
+    );
     assert!(error.contains("invalid saved action outcomes: line "));
+    let refusal: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(refusal["error"], "incomplete_execution");
+    assert_eq!(refusal["summary"]["attempted"], 0);
+    assert!(refusal["outcomes"].as_array().unwrap().is_empty());
     assert_resume_unchanged(&persisted, &malformed_outcomes);
     fs::write(&outcomes_path, &original_outcomes).unwrap();
     assert_resume_unchanged(&persisted, &original_outcomes);
@@ -2019,7 +2810,11 @@ finally:
         before_budget["kill_timestamps"]
     );
     assert_eq!(after_budget["pending_kill_intent"], false);
-    eprintln!("saved hourly cap1/current caps100/100/100/1000; actual post-delivery elapsed={}ms; retained={}", delivered_at.elapsed().as_millis(), drift_log.display());
+    eprintln!(
+        "saved hourly cap1/current caps100/100/100/1000; actual post-delivery elapsed={}ms; retained={}",
+        delivered_at.elapsed().as_millis(),
+        drift_log.display()
+    );
     for (reaper, target_log) in [
         (&mut first_reaper, &first_log),
         (&mut second_reaper, &second_log),
@@ -2821,16 +3616,20 @@ finally:
             assert_eq!(outcomes.len(), 1);
             assert_eq!(outcomes[0]["pid"], supervision_pid);
             assert_eq!(outcomes[0]["action_id"], action_id);
-            assert_eq!(outcomes[0]["status"], "precheck_blocked");
             if dry_run {
-                assert_eq!(outcomes[0]["check"], "check_agent_supervision");
-                assert_eq!(outcomes[0]["reason"], mandatory_reason);
+                assert_eq!(outcomes[0]["status"], "blocked_by_policy");
+                assert_eq!(outcomes[0]["reason"], "policy_evidence_unavailable");
+                assert_eq!(
+                    outcomes[0]["error"],
+                    "cannot inspect FUSE device descriptors; refusing without complete infrastructure evidence"
+                );
             } else {
-                // The default live file gate runs before supervision detection.
-                assert_eq!(outcomes[0]["check"], "check_data_loss_gate");
+                // The FUSE infrastructure check runs before data-loss and supervision gates.
+                assert_eq!(outcomes[0]["status"], "precheck_blocked");
+                assert_eq!(outcomes[0]["check"], "check_not_protected");
                 assert_eq!(
                     outcomes[0]["reason"],
-                    "cannot inspect open files; refusing without complete data-loss evidence"
+                    "cannot inspect FUSE device descriptors; refusing without complete infrastructure evidence"
                 );
             }
             assert!(state_of(supervision_pid).is_some_and(|state| state != 'Z'));
@@ -3038,6 +3837,194 @@ fn agent_apply_subset_and_failed_child_do_not_kill_a_live_parent() {
 }
 
 #[test]
+fn agent_apply_resume_preserves_the_confirmed_selection_across_pid_reuse() {
+    let data = TempDir::new().unwrap();
+    let config = TempDir::new().unwrap();
+    write_test_policy(config.path());
+    let first = ForeignTarget::spawn("sleep 354");
+    let other = ForeignTarget::spawn("sleep 355");
+    let first_id = live_identity(first.pid);
+    let other_id = live_identity(other.pid);
+    let other_nice = nice_of(other.pid).unwrap();
+    let mut previous = other_id.clone();
+    let (head, _) = previous.start_id.0.rsplit_once(':').unwrap();
+    let (boot, ticks) = head.rsplit_once(':').unwrap();
+    previous.start_id.0 = format!("{boot}:{}:{}", ticks.parse::<u64>().unwrap() + 7, other.pid);
+
+    let mut completed = plan_action(Action::Renice, &first_id);
+    completed.action_id = "approved-completed".into();
+    let mut pending = plan_action(Action::Renice, &previous);
+    pending.action_id = "approved-stale".into();
+    let mut outside = plan_action(Action::Renice, &other_id);
+    outside.action_id = "outside".into();
+    let session = session_with_actions(data.path(), vec![completed, pending, outside]);
+    let handle = SessionStore::at_data_dir(data.path())
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let scope = handle.dir.join("action/apply_scope.json");
+    let selected = format!(
+        "{}:{},{}:{}",
+        first.pid, first_id.start_id.0, other.pid, previous.start_id.0
+    );
+    let other_target = format!("{}:{}", other.pid, other_id.start_id.0);
+    let run = |label: &str, preview: bool, flags: &[&str]| {
+        let mut args = vec!["--format", "json"];
+        if preview {
+            args.push("--dry-run");
+        }
+        args.extend(["agent", "apply", "--session", &session, "--settle", "0"]);
+        args.extend_from_slice(flags);
+        recorded_action_command(data.path(), config.path(), &session, label, &args).1
+    };
+
+    run("preview", true, &["--targets", &selected]);
+    assert!(
+        !scope.exists(),
+        "a preview must not grant authority to resume"
+    );
+    let result = run(
+        "confirm",
+        false,
+        &["--targets", &selected, "--yes", "--max-kills", "2"],
+    );
+    assert!(
+        result["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action_id"] == "approved-completed" && row["status"] == "success"),
+        "{result}"
+    );
+    let bytes = fs::read(&scope).unwrap();
+    let approval: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        approval["action_ids"],
+        serde_json::json!(["approved-completed", "approved-stale"])
+    );
+    assert_eq!(approval["limits"]["max_kills"], 2);
+    let status_args = [
+        "--format",
+        "json",
+        "agent",
+        "sessions",
+        "--session",
+        &session,
+    ];
+    let (_, status) =
+        recorded_action_command(data.path(), config.path(), &session, "status", &status_args);
+    assert_eq!(status["progress"]["pending_actions"], 2, "{status}");
+    assert_eq!(
+        status["progress"]["approved_pending_actions"], 1,
+        "{status}"
+    );
+    assert!(
+        status["resume_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("--resume"),
+        "{status}"
+    );
+    for flags in [vec!["--resume"], vec!["--resume", "--recommended"]] {
+        let pending = run("resume-preview", true, &flags);
+        let rows = pending["outcomes"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{pending}");
+        assert_eq!(rows[0]["action_id"], "approved-stale", "{pending}");
+    }
+    assert_eq!(
+        run("widen", true, &["--resume", "--targets", &other_target])["error"],
+        "apply_scope_refused"
+    );
+    assert_eq!(
+        run(
+            "ambiguous",
+            true,
+            &["--resume", "--pids", &other.pid.to_string()]
+        )["error"],
+        "apply_scope_refused"
+    );
+    assert_eq!(fs::read(&scope).unwrap(), bytes);
+    assert_eq!(nice_of(other.pid).unwrap(), other_nice);
+
+    // A changed canonical identity cannot inherit even an existing action ID.
+    let path = handle.dir.join("decision/plan.json");
+    let original = fs::read(&path).unwrap();
+    let mut altered: Value = serde_json::from_slice(&original).unwrap();
+    altered["actions"][2]["target"]["start_id"] = serde_json::json!(previous.start_id.0);
+    fs::write(&path, serde_json::to_vec(&altered).unwrap()).unwrap();
+    assert_eq!(
+        run("changed-plan", true, &["--resume"])["error"],
+        "apply_scope_refused"
+    );
+    fs::write(path, original).unwrap();
+
+    // Older sessions may have valid terminal outcomes but no record of whether
+    // untouched actions were selected. They need an explicit identity approval.
+    fs::remove_file(&scope).unwrap();
+    for flags in [vec!["--resume"], vec!["--resume", "--recommended"]] {
+        assert_eq!(run("legacy", true, &flags)["error"], "apply_scope_refused");
+    }
+    let exact = run(
+        "legacy-exact",
+        true,
+        &["--resume", "--targets", &other_target],
+    );
+    assert_eq!(exact["outcomes"][0]["action_id"], "outside", "{exact}");
+    assert!(!scope.exists());
+
+    // A deliberate fresh approval can select a full plan. Its following bare
+    // resume skips successful rows and keeps the unfinished identity in scope.
+    let full = run("fresh-full", false, &["--recommended", "--yes"]);
+    assert!(
+        full["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action_id"] == "outside" && row["status"] == "success"),
+        "{full}"
+    );
+    let full_scope: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    assert_eq!(full_scope["action_ids"].as_array().unwrap().len(), 3);
+    let remaining = run("full-resume", true, &["--resume"]);
+    let rows = remaining["outcomes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{remaining}");
+    assert_eq!(rows[0]["action_id"], "approved-stale", "{remaining}");
+    let previous_ids: Vec<_> = remaining["resumed_outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|outcome| outcome["action_id"].as_str().unwrap())
+        .collect();
+    assert!(previous_ids.contains(&"approved-completed"), "{remaining}");
+    assert!(previous_ids.contains(&"outside"), "{remaining}");
+
+    // Confirm a narrower approval through the actual producer. A later bare
+    // resume must not report successful history outside that saved action scope,
+    // even when one of those successes shares the stale target's numeric PID.
+    let stale_target = format!("{}:{}", other.pid, previous.start_id.0);
+    let priority_after_full = nice_of(other.pid).unwrap();
+    run(
+        "fresh-narrow",
+        false,
+        &["--targets", &stale_target, "--yes"],
+    );
+    let narrowed: Value = serde_json::from_slice(&fs::read(&scope).unwrap()).unwrap();
+    assert_eq!(
+        narrowed["action_ids"],
+        serde_json::json!(["approved-stale"])
+    );
+    let scoped = run("narrow-history-resume", true, &["--resume"]);
+    assert!(
+        scoped["resumed_outcomes"].as_array().unwrap().is_empty(),
+        "{scoped}"
+    );
+    assert_eq!(scoped["summary"]["resumed_skipped"], 0);
+    let rows = scoped["outcomes"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{scoped}");
+    assert_eq!(rows[0]["action_id"], "approved-stale", "{scoped}");
+    assert_eq!(nice_of(other.pid).unwrap(), priority_after_full);
+}
+
+#[test]
 fn agent_apply_executes_renice_then_kill_on_live_process() {
     let data_dir = TempDir::new().expect("data dir").keep();
     let config_dir = TempDir::new().expect("config dir").keep();
@@ -3101,6 +4088,782 @@ fn agent_apply_executes_renice_then_kill_on_live_process() {
         false
     });
     assert!(exited, "target {pid} still running after apply kill");
+
+    // The public history command must consume the actual execution journal,
+    // including the identity and method used, without replaying the action.
+    let output = cargo_bin_cmd!("pt-core")
+        .timeout(Duration::from_secs(15))
+        .env("PROCESS_TRIAGE_DATA", &data_dir)
+        .args(["--format", "json", "query", "actions", "--session", &s2])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let history: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(history["total_count"], 1);
+    assert_eq!(history["actions"][0]["session_id"], s2);
+    let mut expected_journal_outcome = json["outcomes"][0].clone();
+    if let Some(obj) = expected_journal_outcome.as_object_mut() {
+        obj.remove("respawn_detected");
+        obj.remove("goal_progress");
+    }
+    assert_eq!(history["actions"][0]["outcome"], expected_journal_outcome);
+}
+
+/// Exercise the real apply -> receipt -> undo -> verify commands. Unchanged
+/// priorities can be restored without CAP_SYS_NICE; raising a lowered priority
+/// must either restore the saved value or report the actual kernel denial.
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_undo_renice_uses_saved_priorities_and_reports_restoration_truthfully() {
+    use pt_core::action::ReniceActionRunner;
+
+    for script in ["sleep 362", "nice -n 19 sleep 363"] {
+        let data_dir = TempDir::new().expect("data dir");
+        let config_dir = TempDir::new().expect("config dir");
+        write_test_policy(config_dir.path());
+        let victim = ForeignTarget::spawn(script);
+        if script.starts_with("nice ") {
+            let started = std::time::Instant::now();
+            while nice_of(victim.pid).unwrap() != 19 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "nice fixture did not become ready"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let identity = live_identity(victim.pid);
+        let target = format!("{}:{}", victim.pid, identity.start_id.0);
+        let before = ReniceActionRunner::with_defaults()
+            .capture_reversal_metadata(victim.pid)
+            .expect("complete original thread priorities");
+        let action = plan_action(Action::Renice, &identity);
+        let action_id = action.action_id.clone();
+        let session = session_with_plan(data_dir.path(), action);
+        let (status, applied) = apply(data_dir.path(), config_dir.path(), &session, &target);
+        assert_eq!(status, "success", "{applied}");
+        let applied_nice = nice_of(victim.pid).expect("applied priority");
+        let store = SessionStore::at_data_dir(data_dir.path());
+        let handle = store
+            .open(&SessionId::parse(&session).unwrap())
+            .expect("saved session");
+        let plan_bytes = fs::read(handle.dir.join("decision/plan.json")).unwrap();
+        let outcomes_bytes = fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap();
+
+        let run = |step: &str, args: &[&str]| {
+            let started = std::time::Instant::now();
+            let output = cargo_bin_cmd!("pt-core")
+                .timeout(Duration::from_secs(120))
+                .env("PT_SKIP_GLOBAL_LOCK", "1")
+                .env("PROCESS_TRIAGE_DATA", data_dir.path())
+                .env("PROCESS_TRIAGE_CONFIG", config_dir.path())
+                .env("PROCESS_TRIAGE_RETENTION", "off")
+                .args(args)
+                .output()
+                .expect("run actual undo/verify command");
+            let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/e2e/agent_apply")
+                .join(&session)
+                .join(step);
+            fs::create_dir_all(&log_dir).unwrap();
+            fs::write(log_dir.join("stdout.json"), &output.stdout).unwrap();
+            fs::write(log_dir.join("stderr.jsonl"), &output.stderr).unwrap();
+            fs::write(
+                log_dir.join("step.jsonl"),
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "command": "pt-core", "session_id": session, "args": args,
+                        "exit_code": output.status.code(), "elapsed_ms": started.elapsed().as_millis(),
+                        "stdout_sha256": pt_bundle::FileEntry::compute_checksum(&output.stdout),
+                        "stderr_sha256": pt_bundle::FileEntry::compute_checksum(&output.stderr),
+                    })
+                ),
+            )
+            .unwrap();
+            let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "{step}: {error}; stdout={}, stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                )
+            });
+            (output.status.code(), document)
+        };
+
+        let undo_args = [
+            "--format",
+            "json",
+            "agent",
+            "undo",
+            "--session",
+            &session,
+            "--action-id",
+            &action_id,
+        ];
+        for (step, flags) in [
+            ("undo-preview", vec![]),
+            ("undo-robot-preview", vec!["--robot"]),
+            ("undo-dry-preview", vec!["--confirm", "--dry-run"]),
+            ("undo-shadow-preview", vec!["--confirm", "--shadow"]),
+        ] {
+            let mut args = undo_args.to_vec();
+            args.extend(flags);
+            let (code, preview) = run(step, &args);
+            assert_eq!(
+                code,
+                Some(pt_core::exit_codes::ExitCode::Clean.as_i32()),
+                "{preview}"
+            );
+            assert_eq!(preview["status"], "preview", "{preview}");
+            assert_eq!(preview["records"].as_array().unwrap().len(), 1);
+            let receipt = &preview["records"][0];
+            assert_eq!(receipt["action"], "renice");
+            assert_eq!(receipt["target"], serde_json::to_value(&identity).unwrap());
+            assert_eq!(receipt["operation"]["kind"], "renice");
+            assert_eq!(
+                receipt["operation"]["metadata"]["threads"],
+                serde_json::to_value(&before.threads).unwrap(),
+                "the receipt must preserve every original priority"
+            );
+            assert!(receipt["restorations"].as_array().unwrap().is_empty());
+            assert_eq!(nice_of(victim.pid).unwrap(), applied_nice);
+        }
+
+        let mut restore_args = undo_args.to_vec();
+        restore_args.push("--confirm");
+        let (code, restored) = run("undo-confirmed", &restore_args);
+        let restoration_succeeded = restored["status"] == "restored";
+        if restoration_succeeded {
+            assert_eq!(
+                code,
+                Some(pt_core::exit_codes::ExitCode::ActionsOk.as_i32()),
+                "{restored}"
+            );
+            assert_eq!(
+                nice_of(victim.pid).unwrap(),
+                i64::from(before.previous_nice)
+            );
+            let (repeat_code, repeated) = run("undo-repeated", &restore_args);
+            assert_eq!(repeat_code, code, "{repeated}");
+            assert_eq!(repeated["status"], "restored");
+            assert_eq!(repeated["restoration"]["changed"], false);
+        } else {
+            assert_ne!(
+                before.previous_nice, applied_nice as i32,
+                "an unchanged original priority must be verifiable without special privilege: {restored}"
+            );
+            assert_eq!(
+                code,
+                Some(pt_core::exit_codes::ExitCode::PartialFail.as_i32()),
+                "{restored}"
+            );
+            assert_eq!(restored["status"], "failed");
+            let reason = restored.to_string().to_lowercase();
+            assert!(
+                reason.contains("permission"),
+                "only the actual kernel permission failure is accepted here: {restored}"
+            );
+            assert_eq!(nice_of(victim.pid).unwrap(), applied_nice);
+        }
+
+        let (_, verified) = run(
+            "verify-after-undo",
+            &["--format", "json", "agent", "verify", "--session", &session],
+        );
+        assert_eq!(
+            verified["action_outcomes"][0]["outcome"],
+            if restoration_succeeded {
+                "confirmed_restored"
+            } else {
+                "restoration_unverified"
+            },
+            "{verified}",
+        );
+        assert_eq!(
+            verified["restoration_summary"]["confirmed_restored"],
+            usize::from(restoration_succeeded),
+        );
+        assert!(verified["action_outcomes"][0]
+            .get("expected_resources_freed")
+            .is_none());
+        assert_eq!(
+            fs::read(handle.dir.join("decision/plan.json")).unwrap(),
+            plan_bytes
+        );
+        assert_eq!(
+            fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap(),
+            outcomes_bytes
+        );
+        assert!(victim.alive(), "undo and verify must not signal the target");
+    }
+}
+
+/// Verification observes the planned incarnation without signaling a different
+/// process that happens to have the same numeric PID and job-control state.
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_verification_requires_original_identity_and_live_resume() {
+    use pt_core::action::{ActionError, ActionRunner, SignalActionRunner};
+
+    let mut victim = ForeignTarget::spawn("sleep 369");
+    let identity = live_identity(victim.pid);
+    let mut pause = plan_action(Action::Pause, &identity);
+    pause.timeouts.verify_ms = 1_000;
+    let actor = SignalActionRunner::with_defaults();
+    let observer = SignalActionRunner::with_defaults();
+    actor.execute(&pause).expect("stop the owned target");
+    observer.verify(&pause).expect("original target is stopped");
+
+    let (birth, embedded_pid) = identity.start_id.0.rsplit_once(':').unwrap();
+    let (boot, ticks) = birth.rsplit_once(':').unwrap();
+    let ticks: u64 = ticks.parse().unwrap();
+    assert_eq!(embedded_pid.parse::<u32>().unwrap(), victim.pid);
+    let different_birth = pt_common::StartId::from_linux(boot, ticks + 1, victim.pid);
+    for changed in ["birth", "boot", "embedded_pid", "uid", "pgid", "sid"] {
+        let mut stale = pause.clone();
+        match changed {
+            "birth" => stale.target.start_id = different_birth.clone(),
+            "boot" => {
+                stale.target.start_id =
+                    pt_common::StartId::from_linux("different-boot", ticks, victim.pid);
+            }
+            "embedded_pid" => {
+                stale.target.start_id = pt_common::StartId::from_linux(boot, ticks, victim.pid + 1);
+            }
+            "uid" => stale.target.uid ^= 1,
+            "pgid" => stale.target.pgid = Some(identity.pgid.unwrap() + 1),
+            "sid" => stale.target.sid = Some(identity.sid.unwrap() + 1),
+            _ => unreachable!(),
+        }
+        assert!(
+            matches!(observer.verify(&stale), Err(ActionError::IdentityMismatch)),
+            "{changed}: a stopped numeric PID cannot verify another identity"
+        );
+    }
+
+    let mut replaced = plan_action(Action::Kill, &identity);
+    replaced.target.start_id = different_birth;
+    observer
+        .verify(&replaced)
+        .expect("a different birth proves the recorded target is gone");
+    let mut live_kill = plan_action(Action::Kill, &identity);
+    live_kill.timeouts.verify_ms = 100;
+    assert!(matches!(
+        observer.verify(&live_kill),
+        Err(ActionError::Timeout)
+    ));
+    let mut reap = plan_action(Action::Restart, &identity);
+    reap.routing = ActionRouting::ZombieToParent;
+    reap.original_zombie_target = Some(identity.clone());
+    reap.timeouts.verify_ms = 100;
+    assert!(
+        observer.verify_zombie_reaped(&reap).is_err(),
+        "a live original process has not been reaped"
+    );
+    assert_eq!(state_of(victim.pid), Some('T'));
+    assert_eq!(live_identity(victim.pid), identity);
+
+    let mut resume = plan_action(Action::Resume, &identity);
+    resume.timeouts.verify_ms = 1_000;
+    actor.execute(&resume).expect("resume the owned target");
+    observer
+        .verify(&resume)
+        .expect("the original target resumed");
+    let mut wrong_owner = resume.clone();
+    wrong_owner.target.uid ^= 1;
+    assert!(matches!(
+        observer.verify(&wrong_owner),
+        Err(ActionError::IdentityMismatch)
+    ));
+
+    let kill = plan_action(Action::Kill, &identity);
+    actor.execute(&kill).expect("terminate the owned target");
+    observer.verify(&kill).expect("the original target exited");
+    victim.leader.wait().expect("reap the owned session leader");
+    for action in [&pause, &resume] {
+        assert!(
+            matches!(
+                observer.verify(action),
+                Err(ActionError::ProcessNotFound | ActionError::IdentityMismatch)
+            ),
+            "exit must not confirm a live pause or resume"
+        );
+    }
+    assert!(!observer.take_kill_signal_delivered());
+    assert!(observer.take_signal_path().is_none());
+}
+
+/// A new CLI invocation can restore a SIGSTOP after the applying process exits.
+/// An existing stop belongs to its original operator and must never be resumed.
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_undo_all_restores_a_live_batch_and_does_not_reclaim_settled_controls() {
+    use pt_core::action::{ActionRunner, SignalActionRunner};
+    use pt_core::exit_codes::ExitCode;
+
+    let data_dir = TempDir::new().unwrap().keep();
+    let config_dir = TempDir::new().unwrap().keep();
+    write_test_policy(&config_dir);
+    let first = ForeignTarget::spawn("sleep 367");
+    let second = ForeignTarget::spawn("sleep 368");
+    let first_identity = live_identity(first.pid);
+    let second_identity = live_identity(second.pid);
+    let mut first_action = plan_action(Action::Pause, &first_identity);
+    first_action.action_id = "pause-first".into();
+    let mut second_action = plan_action(Action::Pause, &second_identity);
+    second_action.action_id = "pause-second".into();
+    second_action.order = 1;
+
+    // The second process was already stopped by its owner. Undo must preserve
+    // that state while resuming the first process, which pt actually stopped.
+    let external = SignalActionRunner::with_defaults();
+    external.execute(&second_action).unwrap();
+    external.verify(&second_action).unwrap();
+    let session =
+        session_with_actions(&data_dir, vec![first_action.clone(), second_action.clone()]);
+    let targets = format!(
+        "{}:{},{}:{}",
+        first.pid, first_identity.start_id.0, second.pid, second_identity.start_id.0
+    );
+    let (status, applied) = apply(&data_dir, &config_dir, &session, &targets);
+    assert_eq!(status, "success", "{applied}");
+    assert_eq!(applied["outcomes"].as_array().unwrap().len(), 2);
+    assert!(applied["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|outcome| outcome["status"] == "success"));
+    assert_eq!(state_of(first.pid), Some('T'));
+    assert_eq!(state_of(second.pid), Some('T'));
+    let handle = SessionStore::at_data_dir(&data_dir)
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let plan_bytes = fs::read(handle.dir.join("decision/plan.json")).unwrap();
+    let outcome_bytes = fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap();
+    let args = [
+        "--format",
+        "json",
+        "agent",
+        "undo",
+        "--session",
+        &session,
+        "--all",
+    ];
+    for (step, flags) in [
+        ("batch-undo-preview", vec![]),
+        ("batch-undo-robot-preview", vec!["--robot"]),
+        ("batch-undo-dry-preview", vec!["--confirm", "--dry-run"]),
+        ("batch-undo-shadow-preview", vec!["--confirm", "--shadow"]),
+    ] {
+        let mut selected = args.to_vec();
+        selected.extend(flags);
+        let (code, preview) =
+            recorded_action_command(&data_dir, &config_dir, &session, step, &selected);
+        assert_eq!(code, Some(ExitCode::Clean.as_i32()), "{preview}");
+        assert_eq!(preview["status"], "preview");
+        assert_eq!(
+            preview["batch"]["pending_attempt_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(preview["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|record| record["restorations"].as_array().unwrap().is_empty()));
+        assert_eq!(state_of(first.pid), Some('T'));
+        assert_eq!(state_of(second.pid), Some('T'));
+    }
+
+    let mut selected = args.to_vec();
+    selected.push("--confirm");
+    let (code, restored) = recorded_action_command(
+        &data_dir,
+        &config_dir,
+        &session,
+        "batch-undo-confirmed",
+        &selected,
+    );
+    assert_eq!(code, Some(ExitCode::ActionsOk.as_i32()), "{restored}");
+    assert_eq!(restored["restored_count"], 2);
+    assert_eq!(
+        restored["restorations"][0]["action_id"],
+        second_action.action_id
+    );
+    assert_eq!(restored["restorations"][0]["changed"], false);
+    assert_eq!(
+        restored["restorations"][1]["action_id"],
+        first_action.action_id
+    );
+    assert_eq!(restored["restorations"][1]["changed"], true);
+    assert!(restored["remaining_attempt_ids"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_ne!(state_of(first.pid), Some('T'));
+    assert_eq!(state_of(second.pid), Some('T'));
+    assert!(first.alive() && second.alive());
+
+    external.execute(&first_action).unwrap();
+    external.verify(&first_action).unwrap();
+    let (code, repeated) = recorded_action_command(
+        &data_dir,
+        &config_dir,
+        &session,
+        "batch-undo-after-owner-stop",
+        &selected,
+    );
+    assert_eq!(code, Some(ExitCode::Clean.as_i32()), "{repeated}");
+    assert_eq!(repeated["status"], "no_pending_restorations");
+    assert!(repeated["restorations"].as_array().unwrap().is_empty());
+    assert_eq!(state_of(first.pid), Some('T'));
+    assert_eq!(state_of(second.pid), Some('T'));
+    assert_eq!(
+        fs::read(handle.dir.join("decision/plan.json")).unwrap(),
+        plan_bytes
+    );
+    assert_eq!(
+        fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap(),
+        outcome_bytes
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_undo_pause_preserves_original_job_control_and_execution_history() {
+    use pt_core::action::{ActionRunner, SignalActionRunner};
+    use pt_core::exit_codes::ExitCode;
+
+    for originally_stopped in [false, true] {
+        let data_dir = TempDir::new().unwrap().keep();
+        let config_dir = TempDir::new().unwrap().keep();
+        write_test_policy(&config_dir);
+        let victim = ForeignTarget::spawn("sleep 366");
+        let identity = live_identity(victim.pid);
+        let action = plan_action(Action::Pause, &identity);
+        let action_id = action.action_id.clone();
+        let target = format!("{}:{}", victim.pid, identity.start_id.0);
+        let external = SignalActionRunner::with_defaults();
+        if originally_stopped {
+            external.execute(&action).unwrap();
+            external.verify(&action).unwrap();
+        }
+        let session = session_with_plan(&data_dir, action.clone());
+        let (status, applied) = apply(&data_dir, &config_dir, &session, &target);
+        assert_eq!(status, "success", "{applied}");
+        assert_eq!(state_of(victim.pid), Some('T'));
+        let handle = SessionStore::at_data_dir(&data_dir)
+            .open(&SessionId::parse(&session).unwrap())
+            .unwrap();
+        let plan_bytes = fs::read(handle.dir.join("decision/plan.json")).unwrap();
+        let outcomes_bytes = fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap();
+        let run = |step: &str, args: &[&str]| {
+            recorded_action_command(&data_dir, &config_dir, &session, step, args)
+        };
+        let undo_args = [
+            "--format",
+            "json",
+            "agent",
+            "undo",
+            "--session",
+            &session,
+            "--action-id",
+            &action_id,
+        ];
+        for (step, flags) in [
+            ("pause-undo-preview", vec![]),
+            ("pause-undo-dry-run", vec!["--confirm", "--dry-run"]),
+            ("pause-undo-shadow", vec!["--confirm", "--shadow"]),
+        ] {
+            let mut args = undo_args.to_vec();
+            args.extend(flags);
+            let (code, preview) = run(step, &args);
+            assert_eq!(code, Some(ExitCode::Clean.as_i32()), "{preview}");
+            assert_eq!(preview["status"], "preview", "{preview}");
+            assert_eq!(preview["records"].as_array().unwrap().len(), 1);
+            let receipt = &preview["records"][0];
+            assert_eq!(receipt["action"], "pause");
+            assert_eq!(receipt["target"], serde_json::to_value(&identity).unwrap());
+            assert_eq!(receipt["operation"]["kind"], "signal_stop");
+            assert_eq!(receipt["operation"]["was_stopped"], originally_stopped);
+            assert!(receipt["restorations"].as_array().unwrap().is_empty());
+            assert_eq!(state_of(victim.pid), Some('T'));
+        }
+
+        let mut restore_args = undo_args.to_vec();
+        restore_args.push("--confirm");
+        let (code, restored) = run("pause-undo-confirmed", &restore_args);
+        assert_eq!(code, Some(ExitCode::ActionsOk.as_i32()), "{restored}");
+        assert_eq!(restored["status"], "restored", "{restored}");
+        assert_eq!(restored["restoration"]["changed"], !originally_stopped);
+        assert_eq!(state_of(victim.pid) == Some('T'), originally_stopped);
+        assert!(victim.alive());
+        assert!(live_identity(victim.pid).matches(&identity));
+        let (code, repeated) = run("pause-undo-repeated", &restore_args);
+        assert_eq!(code, Some(ExitCode::ActionsOk.as_i32()), "{repeated}");
+        assert_eq!(repeated["restoration"]["changed"], false);
+
+        let (_, verified) = run(
+            "pause-verify-restored",
+            &["--format", "json", "agent", "verify", "--session", &session],
+        );
+        assert_eq!(
+            verified["action_outcomes"][0]["outcome"], "confirmed_restored",
+            "{verified}"
+        );
+        assert_eq!(
+            verified["action_outcomes"][0]["restoration"]["original_value"]["control"],
+            "job_control"
+        );
+        assert_eq!(
+            verified["action_outcomes"][0]["restoration"]["original_value"]["stopped"],
+            originally_stopped
+        );
+        assert_eq!(verified["restoration_summary"]["confirmed_restored"], 1);
+        assert!(verified["action_outcomes"][0]
+            .get("expected_resources_freed")
+            .is_none());
+
+        if !originally_stopped {
+            // Another actor's later stop must not inherit our old undo authority.
+            external.execute(&action).unwrap();
+            external.verify(&action).unwrap();
+            let (code, refused) = run("pause-undo-after-external-stop", &restore_args);
+            assert_eq!(code, Some(ExitCode::PartialFail.as_i32()), "{refused}");
+            assert_eq!(refused["status"], "failed", "{refused}");
+            assert_eq!(state_of(victim.pid), Some('T'));
+            let (_, verified) = run(
+                "pause-verify-changed-original",
+                &["--format", "json", "agent", "verify", "--session", &session],
+            );
+            assert_eq!(
+                verified["action_outcomes"][0]["outcome"], "restoration_unverified",
+                "{verified}"
+            );
+            assert_eq!(state_of(victim.pid), Some('T'));
+        }
+        assert_eq!(
+            fs::read(handle.dir.join("decision/plan.json")).unwrap(),
+            plan_bytes
+        );
+        assert_eq!(
+            fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap(),
+            outcomes_bytes
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_records_and_replays_bound_resource_windows_without_inventing_rates() {
+    use sha2::Digest;
+
+    let data_dir = TempDir::new().expect("data dir").keep();
+    let config_dir = TempDir::new().expect("config dir").keep();
+    write_test_policy(&config_dir);
+    let victim = ForeignTarget::spawn("sleep 359");
+    let identity = live_identity(victim.pid);
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    let action = plan_action(Action::Renice, &identity);
+    let session = session_with_plan(&data_dir, action.clone());
+    let handle = SessionStore::at_data_dir(&data_dir)
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let plan_path = handle.dir.join("decision/plan.json");
+    let original_plan = fs::read(&plan_path).expect("canonical saved plan");
+    let plan_sha256 = hex::encode(sha2::Sha256::digest(&original_plan));
+
+    // This is a real, identity-bound reversible action on our owned child. Zero
+    // settle time requests points, which cannot establish CPU or PSI rates.
+    let (status, applied) = apply_with_args(
+        &data_dir,
+        &config_dir,
+        &session,
+        &target,
+        &["--settle", "0"],
+    );
+    assert_eq!(status, "success", "{applied}");
+    assert!(victim.alive());
+    assert_eq!(live_identity(victim.pid), identity);
+    assert!(nice_of(victim.pid).unwrap() >= i64::from(pt_core::action::renice::DEFAULT_NICE_VALUE));
+    assert_eq!(applied["resource_observation"]["settle_seconds"], 0);
+    let run_id = applied["resource_observation"]["run_id"]
+        .as_str()
+        .expect("actual apply run ID");
+    assert_eq!(applied["outcomes"][0]["resource_run_id"], run_id);
+    let delta = &applied["resource_delta"];
+    assert!(delta.is_object(), "{applied}");
+    assert_eq!(delta["comparable"], true, "{delta}");
+    assert_eq!(delta["scope"], "host");
+    assert_eq!(
+        delta["attribution"],
+        "observed_host_change_not_per_action_recovery"
+    );
+    assert_eq!(delta["binding"]["run_id"], run_id);
+    assert_eq!(
+        delta["binding"]["action_ids"],
+        serde_json::json!([action.action_id])
+    );
+    for phase in ["before_window", "after_window"] {
+        assert_eq!(delta[phase]["requested_duration_ms"], 0);
+        assert_eq!(delta[phase]["sample_count"], 1);
+        assert_eq!(delta[phase]["complete"], true);
+        assert!(delta[phase]["cpu_usage"].is_null());
+    }
+    for observation in ["before", "after", "delta"] {
+        assert!(delta["cpu"]["busy_percent"][observation].is_null());
+        for resource in ["cpu_pressure", "memory_pressure", "io_pressure"] {
+            assert!(delta[resource]["some_window_percent"][observation].is_null());
+            assert!(delta[resource]["full_window_percent"][observation].is_null());
+        }
+    }
+    let cpu_goal = &applied["goal_progress"]["metrics"]["cpu"];
+    assert!(cpu_goal["expected_progress"].is_null());
+    assert!(cpu_goal["observed_progress"].is_null());
+    assert!(cpu_goal["discrepancy"].is_null());
+    assert_eq!(cpu_goal["classification"], "Unavailable");
+    assert!(!delta["unavailable"].as_array().unwrap().is_empty());
+
+    let action_dir = handle.dir.join("action");
+    let artifact_path = action_dir.join(format!("resource_delta-{run_id}.json"));
+    assert_eq!(
+        applied["resource_observation"]["artifact_path"],
+        artifact_path.to_str().unwrap()
+    );
+    let artifact_bytes = fs::read(&artifact_path).expect("persisted observation artifact");
+    let artifact: Value = serde_json::from_slice(&artifact_bytes).unwrap();
+    assert_eq!(artifact["schema_version"], 1);
+    assert_eq!(artifact["run_id"], run_id);
+    assert_eq!(artifact["session_id"], session);
+    assert_eq!(artifact["plan_sha256"], plan_sha256);
+    assert_eq!(artifact["actions"].as_array().unwrap().len(), 1);
+    let binding = &artifact["actions"][0];
+    assert_eq!(binding["action_id"], action.action_id);
+    assert_eq!(binding["target"], serde_json::to_value(&identity).unwrap());
+    assert_eq!(binding["status"], "success");
+    assert_eq!(
+        binding["executed_at"],
+        applied["outcomes"][0]["executed_at"]
+    );
+    assert_eq!(
+        binding["execution_clock"],
+        applied["outcomes"][0]["execution_clock"]
+    );
+
+    let journal_path = action_dir.join("outcomes.jsonl");
+    let journal_bytes = fs::read(&journal_path).expect("original execution journal");
+    let journal: Vec<Value> = std::str::from_utf8(&journal_bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(journal.len(), 2, "one admission and one terminal result");
+    assert_execution_pair(&journal[0], &journal[1]);
+    assert_eq!(journal[1]["status"], "success");
+    for record in &journal {
+        assert_eq!(record["resource_run_id"], run_id);
+        assert_eq!(record["target"], binding["target"]);
+        assert_eq!(record["execution_clock"], binding["execution_clock"]);
+    }
+
+    let raw_path = action_dir.join("resource_samples.jsonl");
+    let raw_bytes = fs::read(&raw_path).expect("raw before/after samples");
+    let raw: Vec<Value> = std::str::from_utf8(&raw_bytes)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(raw.len(), 2, "zero-duration windows contain one point each");
+    for (sample, phase) in raw.iter().zip(["before", "after"]) {
+        assert_eq!(sample["phase"], phase);
+        assert_eq!(sample["run_id"], run_id);
+        assert_eq!(sample["session_id"], session);
+        assert_eq!(sample["plan_sha256"], plan_sha256);
+        assert_eq!(sample["observation"], artifact[phase]["samples"][0]);
+        assert_eq!(artifact[phase]["samples"].as_array().unwrap().len(), 1);
+    }
+
+    let verify_expecting = |step: &str, expected_code: i32| -> Value {
+        let output = cargo_bin_cmd!("pt-core")
+            .timeout(Duration::from_secs(60))
+            .env("PT_SKIP_GLOBAL_LOCK", "1")
+            .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env("PROCESS_TRIAGE_CONFIG", &config_dir)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args(["--format", "json", "agent", "verify", "--session", &session])
+            .output()
+            .expect("run actual agent verify");
+        fs::write(data_dir.join(format!("{step}.stdout.json")), &output.stdout).unwrap();
+        fs::write(
+            data_dir.join(format!("{step}.stderr.jsonl")),
+            &output.stderr,
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(expected_code), "{output:?}");
+        serde_json::from_slice(&output.stdout).expect("verify JSON")
+    };
+    let verify = |step: &str| verify_expecting(step, 0);
+    let verified = verify("resource-replay");
+    assert_eq!(
+        verified["resource_observation_source"],
+        "saved_apply_windows"
+    );
+    assert_eq!(
+        verified["resource_runs"]["reports"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(verified["resource_runs"]["rejected"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(verified["resource_delta"], *delta);
+    assert_eq!(verified["resource_runs"]["reports"][0], *delta);
+    assert_eq!(verified["action_outcomes"][0]["verified"], true);
+    assert_eq!(fs::read(&raw_path).unwrap(), raw_bytes);
+    assert_eq!(fs::read(&artifact_path).unwrap(), artifact_bytes);
+    assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes);
+
+    // Even a byte-only change to a still-valid canonical plan must reject old
+    // resource evidence and flag the durable renice undo receipt binding as
+    // unverified (PartialFail / exit 3).
+    let mut changed_plan = original_plan.clone();
+    changed_plan.push(b'\n');
+    fs::write(&plan_path, changed_plan).unwrap();
+    let stale = verify_expecting("stale-resource-binding", 3);
+    assert_eq!(
+        stale["action_outcomes"][0]["outcome"],
+        "restoration_unverified"
+    );
+    assert!(stale["resource_delta"].is_null());
+    assert!(stale["resource_runs"]["reports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let rejected = stale["resource_runs"]["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 1, "{stale}");
+    assert!(rejected[0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("complete canonical plan"));
+    assert_eq!(fs::read(&raw_path).unwrap(), raw_bytes);
+    assert_eq!(fs::read(&artifact_path).unwrap(), artifact_bytes);
+    assert_eq!(fs::read(&journal_path).unwrap(), journal_bytes);
+
+    fs::write(&plan_path, &original_plan).unwrap();
+    assert_eq!(
+        verify("restored-resource-binding")["resource_delta"],
+        *delta
+    );
+    assert!(victim.alive());
+    assert_eq!(live_identity(victim.pid), identity);
 }
 
 /// First letter of the process state from ps ('T' = stopped).
@@ -3110,6 +4873,639 @@ fn state_of(pid: u32) -> Option<char> {
         .output()
         .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().chars().next()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_checkpoints_outcomes_and_stops_on_persistence_failure() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+
+    for failure in [
+        "none", "flush", "sync", "refusal", "hardlink", "fifo", "partial",
+    ] {
+        let data_dir = TempDir::new().unwrap().keep();
+        let config_dir = TempDir::new().unwrap().keep();
+        write_test_policy(&config_dir);
+        let first = ForeignTarget::spawn("sleep 371");
+        let later = ForeignTarget::spawn("sleep 372");
+        let first_identity = live_identity(first.pid);
+        let later_identity = live_identity(later.pid);
+        let mut first_action = plan_action(Action::Pause, &first_identity);
+        first_action.action_id = "checkpoint-first".to_string();
+        first_action.blocked = failure == "refusal";
+        let mut later_action = plan_action(Action::Pause, &later_identity);
+        later_action.action_id = "checkpoint-later".to_string();
+        let session = session_with_actions(&data_dir, vec![first_action, later_action]);
+        let handle = SessionStore::at_data_dir(&data_dir)
+            .open(&SessionId::parse(&session).unwrap())
+            .unwrap();
+        let journal = handle.dir.join("action/outcomes.jsonl");
+        let outside = data_dir.join("outside.jsonl");
+        let sentinel = b"{\"untouched\":true}\n";
+        let manifest_before = fs::read(handle.dir.join("manifest.json")).unwrap();
+        match failure {
+            "flush" => symlink("/dev/full", &journal).unwrap(),
+            "sync" => symlink("/dev/null", &journal).unwrap(),
+            "refusal" => fs::create_dir(&journal).unwrap(),
+            "hardlink" => {
+                fs::write(&outside, sentinel).unwrap();
+                fs::hard_link(&outside, &journal).unwrap();
+            }
+            "fifo" => {
+                let name = std::ffi::CString::new(journal.as_os_str().as_bytes()).unwrap();
+                // SAFETY: this is a new FIFO in the owned test session.
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            }
+            "partial" => fs::write(&journal, b"{\"action_id\":").unwrap(),
+            _ => {}
+        }
+        let targets = format!(
+            "{}:{},{}:{}",
+            first.pid, first_identity.start_id.0, later.pid, later_identity.start_id.0
+        );
+        let args = [
+            "--format",
+            "json",
+            "agent",
+            "apply",
+            "--session",
+            &session,
+            "--targets",
+            &targets,
+            "--yes",
+            "--settle",
+            "0",
+        ];
+        let started = std::time::Instant::now();
+        let output = cargo_bin_cmd!("pt-core")
+            .timeout(Duration::from_secs(120))
+            .env("PT_SKIP_GLOBAL_LOCK", "1")
+            .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env("PROCESS_TRIAGE_CONFIG", &config_dir)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args(args)
+            .output()
+            .unwrap();
+        fs::write(data_dir.join("checkpoint.stdout.json"), &output.stdout).unwrap();
+        fs::write(data_dir.join("checkpoint.stderr.jsonl"), &output.stderr).unwrap();
+        fs::write(
+            data_dir.join("checkpoint.step.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "case": failure, "command": "pt-core", "args": args,
+                    "exit_code": output.status.code(), "elapsed_ms": started.elapsed().as_millis(),
+                })
+            ),
+        )
+        .unwrap();
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{failure}: {error}; stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        assert_eq!(document["summary"]["selected"], 2, "{document}");
+        let outcomes = document["outcomes"].as_array().unwrap();
+        assert!(first.alive());
+        assert!(later.alive());
+        if failure == "none" {
+            assert_eq!(outcomes.len(), 2, "admissions are not response outcomes");
+            assert!(outcomes
+                .iter()
+                .all(|outcome| outcome["status"] == "success"));
+            assert_eq!(outcomes[0]["action_id"], "checkpoint-first", "{document}");
+            assert_eq!(output.status.code(), Some(2), "{document}");
+            assert_eq!(document["summary"]["attempted"], 2);
+            assert_eq!(document["summary"]["not_attempted"], 0);
+            assert!(document["persistence_error"].is_null());
+            assert_eq!(state_of(first.pid), Some('T'));
+            assert_eq!(state_of(later.pid), Some('T'));
+            let saved =
+                pt_core::verify::parse_action_outcomes(&fs::read_to_string(&journal).unwrap())
+                    .unwrap();
+            assert_eq!(
+                saved.len(),
+                4,
+                "each action needs one admission and one terminal checkpoint"
+            );
+            for (pair, action_id) in saved
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(["checkpoint-first", "checkpoint-later"])
+            {
+                assert_execution_pair(&pair[0], &pair[1]);
+                assert_eq!(pair[0].action_id, action_id);
+                assert_eq!(pair[1].status, "success");
+                assert_eq!(pair[1].action, Some(Action::Pause));
+            }
+        } else {
+            assert_eq!(output.status.code(), Some(21), "{document}");
+            assert!(
+                outcomes.is_empty(),
+                "no action may precede journal preflight: {document}"
+            );
+            assert_eq!(document["summary"]["attempted"], 0);
+            assert_eq!(document["summary"]["not_attempted"], 2);
+            assert_eq!(document["summary"]["succeeded"], 0);
+            assert_ne!(state_of(first.pid), Some('T'), "first target was mutated");
+            assert_ne!(state_of(later.pid), Some('T'), "later target was mutated");
+            let error = document["persistence_error"].as_str().unwrap();
+            if failure == "partial" {
+                assert!(error.contains("incomplete final record"), "{error}");
+            } else {
+                assert!(error.contains("read action outcomes"), "{error}");
+            }
+            assert_eq!(
+                fs::read(handle.dir.join("manifest.json")).unwrap(),
+                manifest_before,
+                "journal refusal must not begin execution or rewrite session state",
+            );
+            if failure == "hardlink" {
+                assert_eq!(fs::read(&outside).unwrap(), sentinel);
+            }
+            if failure == "partial" {
+                assert_eq!(fs::read(&journal).unwrap(), b"{\"action_id\":");
+            } else {
+                // Both readers run before ordinary append preflight. A FIFO
+                // must be rejected here too, never waited on as a text file.
+                for command in ["resume", "verify"] {
+                    let mut reader = cargo_bin_cmd!("pt-core");
+                    reader
+                        .timeout(Duration::from_secs(30))
+                        .env("PT_SKIP_GLOBAL_LOCK", "1")
+                        .env("PROCESS_TRIAGE_DATA", &data_dir)
+                        .env("PROCESS_TRIAGE_CONFIG", &config_dir)
+                        .env("PROCESS_TRIAGE_RETENTION", "off")
+                        .args(["--format", "json", "agent"]);
+                    if command == "resume" {
+                        reader.args(["apply", "--session", &session, "--resume", "--yes"]);
+                    } else {
+                        reader.args(["verify", "--session", &session]);
+                    }
+                    let refused = reader.output().unwrap();
+                    assert_eq!(
+                        refused.status.code(),
+                        Some(21),
+                        "{failure}/{command}: {refused:?}"
+                    );
+                    assert_ne!(state_of(first.pid), Some('T'));
+                    assert_ne!(state_of(later.pid), Some('T'));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn agent_apply_keep_does_not_admit_or_poison_execution_history() {
+    let data_dir = TempDir::new().unwrap().keep();
+    let config_dir = TempDir::new().unwrap().keep();
+    write_test_policy(&config_dir);
+    let victim = ForeignTarget::spawn("sleep 375");
+    let identity = live_identity(victim.pid);
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    let nice_before = nice_of(victim.pid).unwrap();
+    let session = session_with_plan(&data_dir, plan_action(Action::Keep, &identity));
+    let handle = SessionStore::at_data_dir(&data_dir)
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let journal = handle.dir.join("action/outcomes.jsonl");
+
+    for resume in [false, true] {
+        let mut args = vec![
+            "--format",
+            "json",
+            "agent",
+            "apply",
+            "--session",
+            &session,
+            "--targets",
+            &target,
+            "--yes",
+            "--settle",
+            "0",
+        ];
+        if resume {
+            args.push("--resume");
+        }
+        let (code, result) = recorded_action_command(
+            &data_dir,
+            &config_dir,
+            &session,
+            &format!("keep-resume-{resume}"),
+            &args,
+        );
+        assert_eq!(
+            code,
+            Some(pt_core::exit_codes::ExitCode::ActionsOk.as_i32()),
+            "{result}"
+        );
+        assert_eq!(result["outcomes"].as_array().unwrap().len(), 1);
+        assert_eq!(result["outcomes"][0]["status"], "success");
+        assert_eq!(result["outcomes"][0]["action"], "keep");
+        let saved =
+            pt_core::verify::parse_action_outcomes(&fs::read_to_string(&journal).unwrap()).unwrap();
+        assert_eq!(saved.len(), if resume { 2 } else { 1 });
+        assert!(
+            saved
+                .iter()
+                .all(|record| record.status == "success" && record.action == Some(Action::Keep)),
+            "{saved:?}"
+        );
+        assert!(victim.alive());
+        assert_eq!(live_identity(victim.pid), identity);
+        assert_ne!(state_of(victim.pid), Some('T'));
+        assert_eq!(nice_of(victim.pid).unwrap(), nice_before);
+    }
+
+    let before_verify = fs::read(&journal).unwrap();
+    let (code, verified) = recorded_action_command(
+        &data_dir,
+        &config_dir,
+        &session,
+        "keep-verify",
+        &["--format", "json", "agent", "verify", "--session", &session],
+    );
+    assert_eq!(
+        code,
+        Some(pt_core::exit_codes::ExitCode::Clean.as_i32()),
+        "{verified}"
+    );
+    assert!(verified["action_outcomes"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read(&journal).unwrap(), before_verify);
+    assert!(victim.alive());
+    assert_eq!(live_identity(victim.pid), identity);
+    assert_ne!(state_of(victim.pid), Some('T'));
+    assert_eq!(nice_of(victim.pid).unwrap(), nice_before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_interruption_preserves_admissions_and_refuses_uncertain_replay() {
+    use std::process::Stdio;
+
+    struct OwnedApply(Child);
+    impl Drop for OwnedApply {
+        fn drop(&mut self) {
+            if matches!(self.0.try_wait(), Ok(None)) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    let data_dir = TempDir::new().unwrap().keep();
+    let config_dir = TempDir::new().unwrap().keep();
+    write_test_policy(&config_dir);
+    let policy_path = config_dir.join("policy.json");
+    let mut policy: Policy = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+    policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+    let ready = data_dir.join("target.ready");
+    let term_received = data_dir.join("target.term");
+    let script = data_dir.join("owned-term-observer.py");
+    fs::write(
+        &script,
+        r#"import signal, sys, time
+from pathlib import Path
+def observe_term(*unused):
+    Path(sys.argv[2]).write_text("TERM")
+signal.signal(signal.SIGTERM, observe_term)
+Path(sys.argv[1]).write_text("READY")
+while True:
+    time.sleep(1)
+"#,
+    )
+    .unwrap();
+    let shell_quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let first = ForeignTarget::spawn("sleep 373");
+    let later = ForeignTarget::spawn(&format!(
+        "python3 {} {} {}",
+        shell_quote(&script),
+        shell_quote(&ready),
+        shell_quote(&term_received),
+    ));
+    let readiness = std::time::Instant::now();
+    while !ready.exists() {
+        assert!(
+            readiness.elapsed() < Duration::from_secs(10),
+            "owned target did not initialize"
+        );
+        assert!(later.alive(), "owned target exited before readiness");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let first_identity = live_identity(first.pid);
+    let later_identity = live_identity(later.pid);
+    let mut first_action = plan_action(Action::Pause, &first_identity);
+    first_action.action_id = "checkpoint-completed".to_string();
+    let mut later_action = plan_action(Action::Kill, &later_identity);
+    later_action.action_id = "checkpoint-interrupted".to_string();
+    let session = session_with_actions(&data_dir, vec![first_action, later_action]);
+    let handle = SessionStore::at_data_dir(&data_dir)
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let targets = format!(
+        "{}:{},{}:{}",
+        first.pid, first_identity.start_id.0, later.pid, later_identity.start_id.0,
+    );
+    let args = [
+        "--format",
+        "json",
+        "agent",
+        "apply",
+        "--session",
+        &session,
+        "--targets",
+        &targets,
+        "--yes",
+        "--settle",
+        "0",
+    ];
+    let stderr_path = data_dir.join("interrupted.stderr.jsonl");
+    let started = std::time::Instant::now();
+    let mut applying = OwnedApply(
+        ProcessCommand::new(assert_cmd::cargo::cargo_bin!("pt-core"))
+            .env("PT_SKIP_GLOBAL_LOCK", "1")
+            .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env("PROCESS_TRIAGE_CONFIG", &config_dir)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(fs::File::create(data_dir.join("interrupted.stdout.json")).unwrap())
+            .stderr(fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    // The target's marker proves the second owned action has reached the kernel
+    // and is waiting through its SIGTERM grace period. The first action's result
+    // and the second action's admission must already be durable at this point.
+    while !term_received.exists() {
+        assert!(
+            applying.0.try_wait().unwrap().is_none(),
+            "apply exited before later action: {}",
+            fs::read_to_string(&stderr_path).unwrap()
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "apply never reached the later action: {}",
+            fs::read_to_string(&stderr_path).unwrap()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    applying
+        .0
+        .kill()
+        .expect("interrupt only the owned apply child");
+    let interrupted = applying.0.wait().unwrap();
+    fs::write(
+        data_dir.join("interrupted.step.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "command": "pt-core", "args": args, "status": interrupted.to_string(),
+                "elapsed_ms": started.elapsed().as_millis(),
+            })
+        ),
+    )
+    .unwrap();
+    assert!(!interrupted.success());
+    assert_eq!(state_of(first.pid), Some('T'));
+    assert!(
+        later.alive(),
+        "interruption must precede SIGKILL escalation"
+    );
+    let journal_path = handle.dir.join("action/outcomes.jsonl");
+    let checkpoint =
+        fs::read(&journal_path).expect("completed predecessor checkpoint survives interruption");
+    fs::write(data_dir.join("interrupted.checkpoint.jsonl"), &checkpoint).unwrap();
+    let saved =
+        pt_core::verify::parse_action_outcomes(std::str::from_utf8(&checkpoint).unwrap()).unwrap();
+    assert_eq!(saved.len(), 3, "two admissions and one completed result");
+    assert_execution_pair(&saved[0], &saved[1]);
+    assert_eq!(saved[0].action_id, "checkpoint-completed");
+    assert_eq!(saved[1].status, "success");
+    assert_eq!(saved[1].action, Some(Action::Pause));
+    assert!(saved[1].target.as_ref().unwrap().matches(&first_identity));
+    assert_eq!(saved[2].action_id, "checkpoint-interrupted");
+    assert_eq!(saved[2].status, "execution_started");
+    assert_eq!(saved[2].action, Some(Action::Kill));
+    assert!(saved[2].target.as_ref().unwrap().matches(&later_identity));
+    assert!(saved[2].executed_at.is_some());
+    assert!(saved[2]
+        .execution_clock
+        .as_ref()
+        .is_some_and(|clock| !clock.boot_id.is_empty() && clock.ticks > 0));
+    assert_eq!(
+        handle.read_manifest().unwrap().state,
+        pt_core::session::SessionState::Executing
+    );
+
+    // No selection may hide an unresolved admission, even if it contains only
+    // the completed predecessor or omits --resume. Refusal preserves evidence
+    // and accounting without sending another signal to either owned target.
+    let manifest_before = fs::read(handle.dir.join("manifest.json")).unwrap();
+    let budget_before = fs::read(data_dir.join("rate_limit.json")).ok();
+    let first_target = format!("{}:{}", first.pid, first_identity.start_id.0);
+    for (selection, target) in [
+        ("all", targets.as_str()),
+        ("completed", first_target.as_str()),
+    ] {
+        for resume in [false, true] {
+            let mut replay_args = vec![
+                "--format",
+                "json",
+                "agent",
+                "apply",
+                "--session",
+                &session,
+                "--targets",
+                target,
+                "--yes",
+                "--settle",
+                "0",
+            ];
+            if resume {
+                replay_args.push("--resume");
+            }
+            let (code, refused) = recorded_action_command(
+                &data_dir,
+                &config_dir,
+                &session,
+                &format!("interrupted-{selection}-resume-{resume}"),
+                &replay_args,
+            );
+            assert_eq!(
+                code,
+                Some(pt_core::exit_codes::ExitCode::PolicyBlocked.as_i32()),
+                "{refused}",
+            );
+            assert_eq!(refused["error"], "incomplete_execution", "{refused}");
+            assert_eq!(refused["status"], "blocked");
+            assert_eq!(refused["summary"]["attempted"], 0);
+            assert!(refused["outcomes"].as_array().unwrap().is_empty());
+            assert!(refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("checkpoint-interrupted"));
+            assert_eq!(fs::read(&journal_path).unwrap(), checkpoint);
+            assert_eq!(
+                fs::read(handle.dir.join("manifest.json")).unwrap(),
+                manifest_before
+            );
+            assert_eq!(
+                fs::read(data_dir.join("rate_limit.json")).ok(),
+                budget_before
+            );
+            assert_eq!(state_of(first.pid), Some('T'));
+            assert!(later.alive());
+            assert_eq!(live_identity(later.pid), later_identity);
+        }
+    }
+
+    let (code, verified) = recorded_action_command(
+        &data_dir,
+        &config_dir,
+        &session,
+        "interrupted-verify",
+        &[
+            "--format",
+            "json",
+            "agent",
+            "verify",
+            "--session",
+            &session,
+            "--check-respawn",
+        ],
+    );
+    assert_eq!(
+        code,
+        Some(pt_core::exit_codes::ExitCode::PartialFail.as_i32()),
+        "{verified}"
+    );
+    let outcomes = verified["action_outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2);
+    let completed = outcomes
+        .iter()
+        .find(|outcome| outcome["action_id"] == "checkpoint-completed")
+        .unwrap();
+    assert_eq!(completed["outcome"], "confirmed_stopped", "{verified}");
+    assert_eq!(completed["verified"], true);
+    let uncertain = outcomes
+        .iter()
+        .find(|outcome| outcome["action_id"] == "checkpoint-interrupted")
+        .unwrap();
+    assert_eq!(uncertain["outcome"], "execution_uncertain", "{verified}");
+    assert_eq!(uncertain["actual"], "terminal_outcome_missing");
+    assert!(uncertain["verified"].is_null());
+    assert!(uncertain["time_to_death_ms"].is_null());
+    assert!(uncertain["expected_resources_freed"].is_null());
+    assert!(uncertain["respawn_detected"].is_null());
+    assert!(verified["resource_summary"].is_null());
+    assert!(verified["resource_delta"].is_null());
+    assert!(verified["resource_runs"]["reports"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(verified["follow_up_needed"], true);
+    assert_eq!(
+        fs::read(&journal_path).unwrap(),
+        checkpoint,
+        "verification must not rewrite an uncertain attempt as a terminal result",
+    );
+    assert_eq!(
+        fs::read(data_dir.join("rate_limit.json")).ok(),
+        budget_before
+    );
+    assert_eq!(state_of(first.pid), Some('T'));
+    assert!(later.alive());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_refuses_missing_or_empty_journals_after_execution_begins() {
+    use pt_core::session::SessionState;
+
+    let config_dir = TempDir::new().unwrap().keep();
+    write_test_policy(&config_dir);
+    let victim = ForeignTarget::spawn("sleep 374");
+    let identity = live_identity(victim.pid);
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+
+    for historical in [false, true] {
+        for (case, content) in [
+            ("missing", None),
+            ("empty", Some("")),
+            ("blank", Some(" \n\t\n")),
+        ] {
+            let data_dir = TempDir::new().unwrap().keep();
+            let session = session_with_plan(&data_dir, plan_action(Action::Pause, &identity));
+            let handle = SessionStore::at_data_dir(&data_dir)
+                .open(&SessionId::parse(&session).unwrap())
+                .unwrap();
+            handle.update_state(SessionState::Executing).unwrap();
+            if historical {
+                handle.update_state(SessionState::Completed).unwrap();
+            }
+            let journal_path = handle.dir.join("action/outcomes.jsonl");
+            if let Some(content) = content {
+                fs::write(&journal_path, content).unwrap();
+            }
+            let journal_before = fs::read(&journal_path).ok();
+            let manifest_before = fs::read(handle.dir.join("manifest.json")).unwrap();
+            let budget_before = fs::read(data_dir.join("rate_limit.json")).ok();
+            for resume in [false, true] {
+                let mut args = vec![
+                    "--format",
+                    "json",
+                    "agent",
+                    "apply",
+                    "--session",
+                    &session,
+                    "--targets",
+                    &target,
+                    "--yes",
+                    "--settle",
+                    "0",
+                ];
+                if resume {
+                    args.push("--resume");
+                }
+                let (code, refused) = recorded_action_command(
+                    &data_dir,
+                    &config_dir,
+                    &session,
+                    &format!("{case}-historical-{historical}-resume-{resume}"),
+                    &args,
+                );
+                assert_eq!(
+                    code,
+                    Some(pt_core::exit_codes::ExitCode::PolicyBlocked.as_i32()),
+                    "{refused}",
+                );
+                assert_eq!(refused["error"], "incomplete_execution", "{refused}");
+                assert_eq!(refused["summary"]["attempted"], 0);
+                assert!(refused["outcomes"].as_array().unwrap().is_empty());
+                assert!(refused["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("history is missing or empty"));
+                assert_eq!(fs::read(&journal_path).ok(), journal_before);
+                assert_eq!(
+                    fs::read(handle.dir.join("manifest.json")).unwrap(),
+                    manifest_before
+                );
+                assert_eq!(
+                    fs::read(data_dir.join("rate_limit.json")).ok(),
+                    budget_before
+                );
+                assert!(victim.alive());
+                assert_ne!(state_of(victim.pid), Some('T'));
+                assert_eq!(live_identity(victim.pid), identity);
+            }
+        }
+    }
 }
 
 #[test]
@@ -3167,7 +5563,7 @@ fn agent_apply_pauses_resumes_and_refuses_stale_or_protected_targets() {
     if let Some(budget) = &original_budget {
         fs::write(log_dir.join("original-budget.json"), budget).unwrap();
     }
-    let resume_args = [
+    let resume_args = apply_fixture_args(&[
         "--format",
         "json",
         "agent",
@@ -3177,7 +5573,7 @@ fn agent_apply_pauses_resumes_and_refuses_stale_or_protected_targets() {
         "--resume",
         "--yes",
         "--recommended",
-    ];
+    ]);
     let resume = |index: usize| {
         let started = std::time::Instant::now();
         let output = cargo_bin_cmd!("pt-core")
@@ -3186,7 +5582,7 @@ fn agent_apply_pauses_resumes_and_refuses_stale_or_protected_targets() {
             .env("PROCESS_TRIAGE_DATA", &data_dir)
             .env("PROCESS_TRIAGE_CONFIG", &config_dir)
             .env("PROCESS_TRIAGE_RETENTION", "off")
-            .args(resume_args)
+            .args(&resume_args)
             .output()
             .expect("run actual resume");
         fs::write(log_dir.join(format!("{index}.stdout.json")), &output.stdout).unwrap();
@@ -3260,8 +5656,52 @@ fn agent_apply_pauses_resumes_and_refuses_stale_or_protected_targets() {
     assert_eq!(restored_result["note"], "nothing_to_do");
     unchanged();
 
-    let s = session_with_plan(&data_dir, plan_action(Action::Resume, &identity));
-    let (status, json) = apply(&data_dir, &config_dir, &s, &target);
+    let resume_session = session_with_plan(&data_dir, plan_action(Action::Resume, &identity));
+    #[cfg(target_os = "linux")]
+    {
+        use pt_core::action::{ActionRunner, SignalActionRunner};
+
+        let (status, refused) = apply(&data_dir, &config_dir, &resume_session, &target);
+        assert_eq!(
+            status, "failed",
+            "active pause must retain its undo owner: {refused}"
+        );
+        assert!(
+            refused.to_string().contains("unresolved durable owner"),
+            "{refused}"
+        );
+        assert_eq!(state_of(pid), Some('T'));
+        let (code, restored) = recorded_action_command(
+            &data_dir,
+            &config_dir,
+            &s,
+            "pause-undo-before-explicit-resume",
+            &[
+                "--format",
+                "json",
+                "agent",
+                "undo",
+                "--session",
+                &s,
+                "--action-id",
+                &plan.actions[0].action_id,
+                "--confirm",
+            ],
+        );
+        assert_eq!(
+            code,
+            Some(pt_core::exit_codes::ExitCode::ActionsOk.as_i32()),
+            "{restored}"
+        );
+        assert_ne!(state_of(pid), Some('T'));
+        // The receipt has released ownership. An explicitly requested Resume
+        // still works for an independently stopped process with no active owner.
+        let external = SignalActionRunner::with_defaults();
+        let pause = plan_action(Action::Pause, &identity);
+        external.execute(&pause).unwrap();
+        external.verify(&pause).unwrap();
+    }
+    let (status, json) = apply(&data_dir, &config_dir, &resume_session, &target);
     assert_eq!(status, "success", "resume outcome: {json}");
     assert_eq!(json["outcomes"][0]["signal_path"], SIGNAL_PATH, "{json}");
     assert_ne!(state_of(pid), Some('T'), "child should run again");
@@ -3345,6 +5785,11 @@ fn agent_apply_zombie_route_reports_non_reaping_parent() {
     let (status, json) = apply(data_dir.path(), config_dir.path(), &s, &target);
     assert_ne!(status, "success", "non-reaping parent: {json}");
     assert!(json.to_string().contains("persists"), "{json}");
+    assert_recovery_is_persisted(data_dir.path(), &s, &json, "unexpected_error");
+    assert_eq!(
+        json["outcomes"][0]["recovery_hint"]["recommended_action"],
+        "investigate"
+    );
     assert!(parent.alive(), "the parent must not be harmed");
     assert_eq!(state_of(zombie_pid), Some('Z'), "zombie still there");
 }
@@ -3370,8 +5815,11 @@ fn agent_apply_zombie_route_reaps_via_sigchld() {
     let parent = ForeignTarget::spawn(&format!("python3 '{}'", script_path.display()));
     let zombie_pid = zombie_child_of(parent.pid);
     std::thread::sleep(Duration::from_millis(1500)); // handler installed
-    let parent_identity = live_identity(parent.pid);
-    let zombie_identity = live_identity(zombie_pid);
+    let mut parent_identity = live_identity(parent.pid);
+    let mut zombie_identity = live_identity(zombie_pid);
+    // Historical plans can omit group/session constraints independently.
+    parent_identity.pgid = None;
+    zombie_identity.sid = None;
     let target = format!("{}:{}", parent.pid, parent_identity.start_id.0);
 
     let s = session_with_plan(
@@ -3382,6 +5830,349 @@ fn agent_apply_zombie_route_reaps_via_sigchld() {
     assert_eq!(status, "success", "reaping parent: {json}");
     assert_ne!(state_of(zombie_pid), Some('Z'), "zombie reaped");
     assert!(parent.alive(), "the parent must not be harmed");
+    let (code, report) = recorded_action_command(
+        data_dir.path(),
+        config_dir.path(),
+        &s,
+        "verify-zombie",
+        &["--format", "json", "agent", "verify", "--session", &s],
+    );
+    assert_eq!(code, Some(0), "{report}");
+    let verified = &report["action_outcomes"][0];
+    assert_eq!(verified["target"]["pid"], parent.pid);
+    assert_eq!(verified["outcome"], "confirmed_effect", "{report}");
+    assert_eq!(verified["actual"], "original_zombie_reaped");
+    assert!(verified["note"]
+        .as_str()
+        .unwrap()
+        .contains(&zombie_identity.start_id.0));
+    assert!(verified["expected_resources_freed"].is_null());
+    assert!(report["resource_summary"].is_null());
+    assert!(parent.alive());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_zero_timeout_refuses_before_mutation_or_budget_charge() {
+    let data_dir = TempDir::new().unwrap();
+    let config_dir = TempDir::new().unwrap();
+    write_test_policy(config_dir.path());
+    let victim = ForeignTarget::spawn("sleep 381");
+    let identity = live_identity(victim.pid);
+    let original_nice = nice_of(victim.pid).unwrap();
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    let session = session_with_plan(data_dir.path(), plan_action(Action::Renice, &identity));
+
+    for (format, preview) in [("json", false), ("json", true), ("jsonl", false)] {
+        let mut args = vec![
+            "--format",
+            format,
+            "--timeout",
+            "0",
+            "agent",
+            "apply",
+            "--session",
+            &session,
+            "--targets",
+            &target,
+            "--yes",
+            "--settle",
+            "0",
+        ];
+        if preview {
+            args.push("--dry-run");
+        }
+        let (code, result) = recorded_action_command(
+            data_dir.path(),
+            config_dir.path(),
+            &session,
+            if preview {
+                "timeout-zero-preview"
+            } else if format == "jsonl" {
+                "timeout-zero-jsonl"
+            } else {
+                "timeout-zero"
+            },
+            &args,
+        );
+        assert_eq!(code, Some(22), "{result}");
+        assert_eq!(result["status"], "timeout", "{result}");
+        assert_eq!(result["failure_type"], "timeout", "{result}");
+        assert_eq!(result["automatic_retry"], false);
+        assert_eq!(result["recovery_hint"]["recommended_action"], "verify_goal");
+        assert_eq!(result["operation_timed_out"], true);
+        assert_eq!(result["summary"]["attempted"], 0);
+        assert!(result["outcomes"].as_array().unwrap().is_empty());
+        assert_eq!(nice_of(victim.pid), Ok(original_nice));
+        assert_eq!(live_identity(victim.pid), identity);
+        assert!(!data_dir.path().join("rate_limit.json").exists());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_deadline_preserves_an_observed_missing_target_failure() {
+    let data_dir = TempDir::new().unwrap();
+    let config_dir = TempDir::new().unwrap();
+    write_test_policy(config_dir.path());
+    let victim = ForeignTarget::spawn("sleep 384");
+    let identity = live_identity(victim.pid);
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    let session = session_with_plan(data_dir.path(), plan_action(Action::Renice, &identity));
+    drop(victim);
+    let (code, result) = recorded_action_command(
+        data_dir.path(),
+        config_dir.path(),
+        &session,
+        "timeout-missing-target",
+        &[
+            "--format",
+            "json",
+            "--timeout",
+            "10",
+            "agent",
+            "apply",
+            "--session",
+            &session,
+            "--targets",
+            &target,
+            "--yes",
+            "--settle",
+            "0",
+        ],
+    );
+    assert_eq!(code, Some(3), "{result}");
+    assert_eq!(result["operation_timed_out"], false);
+    assert!(
+        matches!(
+            result["outcomes"][0]["status"].as_str(),
+            Some("identity_mismatch" | "identity_check_failed")
+        ),
+        "{result}"
+    );
+    assert!(!data_dir.path().join("rate_limit.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_timeout_cannot_shorten_required_recent_io_observation() {
+    let data_dir = TempDir::new().unwrap();
+    let config_dir = TempDir::new().unwrap();
+    write_test_policy(config_dir.path());
+    let victim = ForeignTarget::spawn("sleep 382");
+    let identity = live_identity(victim.pid);
+    let target = format!("{}:{}", victim.pid, identity.start_id.0);
+    let session = session_with_plan(data_dir.path(), plan_action(Action::Kill, &identity));
+    let started = std::time::Instant::now();
+    let (code, result) = recorded_action_command(
+        data_dir.path(),
+        config_dir.path(),
+        &session,
+        "timeout-full-io-window",
+        &[
+            "--format",
+            "json",
+            "--timeout",
+            "10",
+            "agent",
+            "apply",
+            "--session",
+            &session,
+            "--targets",
+            &target,
+            "--yes",
+            "--settle",
+            "0",
+        ],
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The budget has not expired: this is missing full safety evidence, not a
+    // fabricated observation of inactivity and not an elapsed-time failure.
+    assert_eq!(code, Some(4), "{result}");
+    assert_eq!(result["operation_timed_out"], false);
+    assert_eq!(result["outcomes"][0]["status"], "precheck_blocked");
+    assert_recovery_is_persisted(data_dir.path(), &session, &result, "pre_check_blocked");
+    assert!(
+        result["outcomes"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("complete 60s"),
+        "{result}"
+    );
+    assert!(victim.alive());
+    assert_eq!(live_identity(victim.pid), identity);
+    assert!(!data_dir.path().join("rate_limit.json").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_deadline_preserves_started_grace_and_blocks_later_admission() {
+    let data_dir = TempDir::new().unwrap();
+    let config_dir = TempDir::new().unwrap();
+    write_test_policy(config_dir.path());
+    let policy_path = config_dir.path().join("policy.json");
+    let mut policy: Policy = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+    policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
+    policy.signal.term_grace_ms = 10_000;
+    policy.signal.max_parallel_kills = 2;
+    fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+
+    // A caught TERM, unlike SIG_IGN, must receive its entire approved cleanup
+    // interval. The handler creates no child and performs no further I/O.
+    let script = data_dir.path().join("owned-timeout-cleanup.py");
+    fs::write(
+        &script,
+        "import signal, sys, time\nfrom pathlib import Path\nsignal.signal(signal.SIGTERM, lambda *_: None)\nPath(sys.argv[1]).write_text('READY')\nwhile True:\n time.sleep(1)\n",
+    )
+    .unwrap();
+    let shell_quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
+    let mut targets = Vec::new();
+    let mut actions = Vec::new();
+    let mut owned = Vec::new();
+    for i in 0..2 {
+        let ready = data_dir.path().join(format!("cleanup-{i}.ready"));
+        let child = ForeignTarget::spawn(&format!(
+            "python3 {} {}",
+            shell_quote(&script),
+            shell_quote(&ready),
+        ));
+        let waiting = std::time::Instant::now();
+        while !ready.exists() {
+            assert!(
+                child.alive(),
+                "owned cleanup target exited before readiness"
+            );
+            assert!(waiting.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let identity = live_identity(child.pid);
+        targets.push(format!("{}:{}", child.pid, identity.start_id.0));
+        let mut action = plan_action(Action::Kill, &identity);
+        action.action_id = format!("deadline-started-{i}");
+        action.order = i;
+        action.timeouts.term_grace_ms = Some(10_000);
+        action.timeouts.execute_ms = 15_000;
+        actions.push(action);
+        owned.push(child);
+    }
+    let later = ForeignTarget::spawn("sleep 383");
+    let later_identity = live_identity(later.pid);
+    targets.push(format!("{}:{}", later.pid, later_identity.start_id.0));
+    let mut later_action = plan_action(Action::Kill, &later_identity);
+    later_action.action_id = "deadline-not-admitted".to_string();
+    later_action.order = 2;
+    actions.push(later_action);
+    let session = session_with_actions(data_dir.path(), actions);
+    let targets = targets.join(",");
+    let started = std::time::Instant::now();
+    let (code, result) = recorded_action_command(
+        data_dir.path(),
+        config_dir.path(),
+        &session,
+        "timeout-started-cleanup",
+        &[
+            "--format",
+            "json",
+            "--timeout",
+            "8",
+            "agent",
+            "apply",
+            "--session",
+            &session,
+            "--targets",
+            &targets,
+            "--yes",
+            "--settle",
+            "0",
+        ],
+    );
+    assert_eq!(code, Some(22), "{result}");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(result["operation_timed_out"], true);
+    assert_eq!(result["summary"]["succeeded"], 2, "{result}");
+    let outcomes = result["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 3, "{result}");
+    for (i, child) in owned.iter().enumerate() {
+        let outcome = &outcomes[i];
+        assert_eq!(outcome["pid"], child.pid);
+        assert_eq!(outcome["status"], "success", "{outcome}");
+        assert_eq!(outcome["kill_signal_delivered"], true);
+        assert_eq!(outcome["signal_outcome"]["configured_grace_ms"], 10_000);
+        assert!(
+            outcome["signal_outcome"]["observed_grace_ms"]
+                .as_u64()
+                .unwrap()
+                >= 10_000
+        );
+        assert!(!child.alive(), "already-started cleanup must finish");
+    }
+    assert_eq!(outcomes[2]["status"], "timeout");
+    assert_eq!(outcomes[2]["requested_action"], "kill");
+    assert_eq!(outcomes[2]["kill_signal_delivered"], false);
+    assert!(outcomes[2].get("executed_at").is_none());
+    assert!(outcomes[2].get("action").is_none());
+    assert!(
+        later.alive(),
+        "expired operation must not signal another target"
+    );
+    assert_eq!(live_identity(later.pid), later_identity);
+
+    let budget: Value =
+        serde_json::from_slice(&fs::read(data_dir.path().join("rate_limit.json")).unwrap())
+            .unwrap();
+    assert_eq!(budget["kill_timestamps"].as_array().unwrap().len(), 2);
+    assert_eq!(budget["pending_kill_intent"], false);
+    let handle = SessionStore::at_data_dir(data_dir.path())
+        .open(&SessionId::parse(&session).unwrap())
+        .unwrap();
+    let persisted: Vec<Value> = fs::read_to_string(handle.dir.join("action/outcomes.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        persisted.len(),
+        5,
+        "two admissions and three terminal outcomes"
+    );
+    let terminal: Vec<_> = persisted
+        .iter()
+        .filter(|saved| saved["status"] != "execution_started")
+        .collect();
+    assert_eq!(terminal.len(), 3);
+    for (saved, actual) in terminal.iter().zip(outcomes) {
+        assert_eq!(saved["action_id"], actual["action_id"]);
+        assert_eq!(saved["status"], actual["status"]);
+        assert_eq!(
+            saved["kill_signal_delivered"],
+            actual["kill_signal_delivered"]
+        );
+        let admissions: Vec<_> = persisted
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| {
+                record["status"] == "execution_started"
+                    && record["action_id"] == actual["action_id"]
+            })
+            .collect();
+        if actual["status"] == "success" {
+            assert_eq!(admissions.len(), 1);
+            assert_execution_pair(admissions[0].1, *saved);
+            let terminal_index = persisted
+                .iter()
+                .position(|record| record == *saved)
+                .unwrap();
+            assert!(
+                admissions[0].0 < terminal_index,
+                "admission must precede execution result"
+            );
+        } else {
+            assert!(
+                admissions.is_empty(),
+                "an unadmitted timeout must not claim execution"
+            );
+        }
+    }
 }
 
 /// The recent-I/O data-loss probe runs once for all targets (it slept the full
@@ -3398,9 +6189,9 @@ fn agent_apply_probes_recent_io_once_for_all_targets() {
     let a = ForeignTarget::spawn("sleep 308");
     let b = ForeignTarget::spawn("sleep 309");
     // Opens, appends and closes every 5 s: no fd held open, only recent I/O shows it.
+    let log_escaped = log.to_str().unwrap().replace('\'', "'\\''");
     let w = ForeignTarget::spawn(&format!(
-        "sh -c 'while :; do echo x >> \"{}\"; sleep 5; done'",
-        log.display()
+        "exec python3 -c 'import sys,time\np=sys.argv[1]\nwhile True:\n with open(p,\"a\") as f:\n  f.write(\"x\\n\")\n time.sleep(5)' '{log_escaped}'"
     ));
     std::thread::sleep(Duration::from_millis(300));
 
@@ -3468,6 +6259,160 @@ fn agent_apply_data_loss_gate_blocks_kill_of_open_writer() {
         "blocked by the data-loss gate: {json}"
     );
     assert!(writer.alive(), "open writer must survive");
+}
+
+/// A clean plan cannot authorize a subsequently acquired critical write handle.
+/// The specific lock rule remains mandatory when the generic count is disabled
+/// or explicitly permits the descriptor. Ordinary writable files still follow
+/// that configured count policy.
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_apply_rechecks_critical_files_acquired_after_real_planning() {
+    for (generic_gate, critical) in [(false, true), (true, true), (false, false)] {
+        let data_dir = TempDir::new().unwrap();
+        let config_dir = TempDir::new().unwrap();
+        let files = TempDir::new().unwrap();
+        write_test_policy(config_dir.path());
+        let policy_path = config_dir.path().join("policy.json");
+        let mut policy: Policy = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+        policy.guardrails.protected_users.clear();
+        policy.guardrails.never_kill_ppid.clear();
+        policy.data_loss_gates.block_if_open_write_fds = generic_gate;
+        policy.data_loss_gates.max_open_write_fds = Some(10);
+        policy.data_loss_gates.block_if_locked_files = false;
+        policy.data_loss_gates.block_if_recent_io_seconds = Some(0);
+        policy.fdr_control.enabled = false;
+        // Explicit test economics admit this disposable workload. No safety
+        // check, target binding, saved action, or production default is changed.
+        for row in [
+            &mut policy.loss_matrix.useful,
+            &mut policy.loss_matrix.useful_bad,
+            &mut policy.loss_matrix.abandoned,
+            &mut policy.loss_matrix.zombie,
+        ] {
+            row.keep = 1000.0;
+            row.kill = 0.0;
+            row.pause = Some(1000.0);
+            row.throttle = Some(1000.0);
+            row.restart = Some(1000.0);
+            row.renice = Some(1000.0);
+        }
+        fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+
+        let git_dir = files.path().join(".git");
+        fs::create_dir(&git_dir).unwrap();
+        let destination = if critical {
+            git_dir.join("index.lock")
+        } else {
+            files.path().join("ordinary.log")
+        };
+        let ready = files.path().join("ready");
+        let release = files.path().join("release");
+        let acquired = files.path().join("acquired");
+        assert!(ProcessCommand::new("mkfifo")
+            .arg(&release)
+            .status()
+            .expect("create the owned writer handshake")
+            .success());
+        let writer = ForeignTarget::spawn(&format!(
+            "python3 -c 'import os,time; open(\"{}\",\"w\").close(); \
+             gate=os.open(\"{}\",os.O_RDONLY); os.read(gate,1); os.close(gate); \
+             fd=os.open(\"{}\",os.O_WRONLY|os.O_CREAT,0o600); \
+             open(\"{}\",\"w\").close(); time.sleep(600)'",
+            ready.display(),
+            release.display(),
+            destination.display(),
+            acquired.display(),
+        ));
+        let await_marker = |marker: &Path| {
+            let started = std::time::Instant::now();
+            while !marker.exists() {
+                assert!(
+                    writer.alive(),
+                    "owned writer exited before {}",
+                    marker.display()
+                );
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "writer handshake timed out"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        await_marker(&ready);
+        let identity = live_identity(writer.pid);
+        let output = cargo_bin_cmd!("pt-core")
+            .timeout(Duration::from_secs(60))
+            .env("PT_SKIP_GLOBAL_LOCK", "1")
+            .env("PROCESS_TRIAGE_DATA", data_dir.path())
+            .env("PROCESS_TRIAGE_CONFIG", config_dir.path())
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .args([
+                "--format",
+                "json",
+                "--robot",
+                "agent",
+                "plan",
+                "--min-posterior",
+                "0",
+                "--min-age",
+                "0",
+                "--probe-budget-ms",
+                "0",
+                "--window-ms",
+                "0",
+                "--pids",
+                &writer.pid.to_string(),
+            ])
+            .output()
+            .expect("plan the exact disposable writer before it opens a file");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            document["candidates"][0]["recommended_action"], "kill",
+            "{document}"
+        );
+        let session = document["session_id"].as_str().unwrap();
+        let handle = SessionStore::at_data_dir(data_dir.path())
+            .open(&SessionId::parse(session).unwrap())
+            .unwrap();
+        let saved_path = handle.dir.join("decision/plan.json");
+        let saved_plan = fs::read(&saved_path).unwrap();
+        let plan: Plan = serde_json::from_slice(&saved_plan).unwrap();
+        assert_eq!(plan.actions.len(), 1, "{document}");
+        assert!(plan.actions[0].target.matches(&identity));
+        assert_eq!(plan.actions[0].action, Action::Kill);
+        assert!(!plan.actions[0].blocked);
+        assert!(
+            !destination.exists(),
+            "planning happened before the write handle existed"
+        );
+
+        fs::write(&release, b"open now").unwrap();
+        await_marker(&acquired);
+        let target = format!("{}:{}", writer.pid, identity.start_id.0);
+        let (status, result) = apply(data_dir.path(), config_dir.path(), session, &target);
+        if critical {
+            assert_eq!(status, "precheck_blocked", "{result}");
+            let reason = result["outcomes"][0]["reason"].as_str().unwrap_or("");
+            assert!(
+                reason.contains("critical") && reason.contains("index.lock"),
+                "{result}"
+            );
+            assert!(writer.alive(), "critical writer must survive");
+        } else {
+            assert_eq!(
+                status, "success",
+                "ordinary writes honor the explicit policy: {result}"
+            );
+            assert!(!writer.alive(), "the allowed ordinary writer should exit");
+        }
+        assert_eq!(
+            fs::read(saved_path).unwrap(),
+            saved_plan,
+            "apply must preserve the original plan"
+        );
+    }
 }
 
 /// --max-total-blast-radius accumulates the memory of each kill (bd-qr40.7): apply
@@ -3764,6 +6709,7 @@ mod live_agent_verify {
         path_override: Option<&std::ffi::OsStr>,
     ) -> Output {
         let started = std::time::Instant::now();
+        let args = apply_fixture_args(args);
         let mut command = cargo_bin_cmd!("pt-core");
         command
             .timeout(Duration::from_secs(240))
@@ -3771,7 +6717,7 @@ mod live_agent_verify {
             .env("PROCESS_TRIAGE_DATA", data_dir)
             .env("PROCESS_TRIAGE_CONFIG", config_dir)
             .env("PROCESS_TRIAGE_RETENTION", "off")
-            .args(args);
+            .args(&args);
         if let Some(path) = path_override {
             command.env("PATH", path);
         }
@@ -3947,8 +6893,9 @@ mod live_agent_verify {
         let executions =
             pt_core::verify::parse_action_outcomes(std::str::from_utf8(&saved).unwrap())
                 .expect("typed successful execution evidence");
-        assert_eq!(executions.len(), 1);
-        let executed = executions.into_iter().next().unwrap();
+        assert_eq!(executions.len(), 2, "one admission and one completed kill");
+        assert_execution_pair(&executions[0], &executions[1]);
+        let executed = executions.into_iter().nth(1).unwrap();
         assert_eq!(executed.status, "success");
         assert!(executed.target.as_ref().unwrap().matches(&action.target));
         assert_eq!(executed.command.as_deref(), Some("sleep 1000"));
@@ -3984,6 +6931,181 @@ mod live_agent_verify {
         serde_json::from_slice::<SessionManifest>(&saved)
             .unwrap()
             .state
+    }
+
+    #[test]
+    fn agent_verify_wait_observes_delayed_respawn_and_honors_operation_timeout() {
+        let data_dir = TempDir::new().unwrap().keep();
+        let config_dir = TempDir::new().unwrap().keep();
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/e2e/agent_verify")
+            .join(format!("wait-{}", SessionId::new().0));
+        fs::create_dir_all(&log_dir).unwrap();
+        write_test_policy(&config_dir);
+        let policy_path = config_dir.join("policy.json");
+        let mut policy: Policy = serde_json::from_slice(&fs::read(&policy_path).unwrap()).unwrap();
+        policy.guardrails.protected_users.clear();
+        policy.guardrails.never_kill_ppid.clear();
+        policy.fdr_control.enabled = false;
+        policy.data_loss_gates.block_if_recent_io_seconds = Some(1);
+        fs::write(&policy_path, serde_json::to_vec_pretty(&policy).unwrap()).unwrap();
+
+        // A FIFO keeps the real supervisor from replacing the killed target
+        // until the timeout/no-wait checks have finished. The child then appears
+        // during verify's requested window, not before invoking the command.
+        let gate_path = data_dir.join("respawn-gate");
+        let gate_name = std::ffi::CString::new(gate_path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the CString is a valid, NUL-terminated new fixture pathname.
+        assert_eq!(unsafe { libc::mkfifo(gate_name.as_ptr(), 0o600) }, 0);
+        let mut gate = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&gate_path)
+            .unwrap();
+        let quoted_gate = gate_path.to_str().unwrap().replace('\'', "'\\''");
+        let script = format!(
+            "sleep 1000 </dev/null >/dev/null 2>&1 & child=$!; \
+             printf '%s %s\\n' \"$$\" \"$child\"; exec >/dev/null; \
+             wait \"$child\"; read release < '{quoted_gate}'; sleep 1; \
+             sleep 1000 </dev/null >/dev/null 2>&1 & wait"
+        );
+        let (parent_pid, original_pid) = detached_child(&script);
+        let respawner = Respawner {
+            parent: BoundProcess::bind(live_identity(parent_pid)).expect("bind owned spawner"),
+            _initial_child: BoundProcess::bind(live_identity(original_pid))
+                .expect("bind owned child"),
+        };
+        let action = plan_action(Action::Kill, &live_identity(original_pid));
+        let session = session_with_plan(&data_dir, action);
+        let handle = SessionStore::at_data_dir(&data_dir)
+            .open(&SessionId::parse(&session).unwrap())
+            .unwrap();
+        let plan: Plan =
+            serde_json::from_slice(&fs::read(handle.dir.join("decision/plan.json")).unwrap())
+                .unwrap();
+
+        // A planned, unexecuted kill must not consume the requested window.
+        let unexecuted = run_step(
+            &log_dir,
+            "unexecuted_wait",
+            &[
+                "--format",
+                "json",
+                "--timeout",
+                "3",
+                "agent",
+                "verify",
+                "--session",
+                &session,
+                "--check-respawn",
+                "--wait",
+                "30",
+            ],
+            &data_dir,
+            &config_dir,
+            None,
+        );
+        assert_eq!(unexecuted.status.code(), Some(0), "{unexecuted:?}");
+        let execution = apply_owned(&log_dir, "kill", &plan, &data_dir, &config_dir);
+        assert!(state_of(original_pid).is_none_or(|state| state == 'Z'));
+
+        // Without a respawn window, an already-dead target still completes
+        // immediately. --wait 0 also retains its immediate-snapshot behavior.
+        for (step, extra) in [
+            ("termination_wait", vec!["--wait", "30"]),
+            ("respawn_no_wait", vec!["--check-respawn", "--wait", "0"]),
+        ] {
+            let mut args = vec![
+                "--format",
+                "json",
+                "--timeout",
+                "3",
+                "agent",
+                "verify",
+                "--session",
+                &session,
+            ];
+            args.extend(extra);
+            let output = run_step(&log_dir, step, &args, &data_dir, &config_dir, None);
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+        }
+
+        let started = std::time::Instant::now();
+        let timed_out = run_step(
+            &log_dir,
+            "respawn_wait_timeout",
+            &[
+                "--format",
+                "json",
+                "--timeout",
+                "1",
+                "agent",
+                "verify",
+                "--session",
+                &session,
+                "--check-respawn",
+                "--wait",
+                "30",
+            ],
+            &data_dir,
+            &config_dir,
+            None,
+        );
+        assert_eq!(timed_out.status.code(), Some(22), "{timed_out:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            timed_out.stdout.is_empty(),
+            "timeout cannot claim a clean respawn check"
+        );
+
+        gate.write_all(b"restart\n").unwrap();
+        let output = run_step(
+            &log_dir,
+            "delayed_respawn",
+            &[
+                "--format",
+                "json",
+                "--timeout",
+                "10",
+                "agent",
+                "verify",
+                "--session",
+                &session,
+                "--check-respawn",
+                "--wait",
+                "3",
+            ],
+            &data_dir,
+            &config_dir,
+            None,
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{report}");
+        let requested = chrono::DateTime::parse_from_rfc3339(
+            report["verification"]["requested_at"].as_str().unwrap(),
+        )
+        .unwrap();
+        let completed = chrono::DateTime::parse_from_rfc3339(
+            report["verification"]["completed_at"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert!((completed - requested).num_milliseconds() >= 3_000);
+        assert_eq!(report["respawn_check"]["respawned_count"], 1, "{report}");
+        assert_eq!(
+            report["respawn_check"]["observation_source"],
+            "final_process_snapshot"
+        );
+        let outcome = &report["action_outcomes"][0];
+        assert_eq!(outcome["target"]["pid"], original_pid);
+        assert_eq!(outcome["outcome"], "respawned");
+        assert_eq!(outcome["respawn_detected"]["parent_pid"], parent_pid);
+        assert_eq!(
+            outcome["respawn_detected"]["parent_start_id"],
+            respawner.parent.identity.start_id.0
+        );
+        let replacement_pid = outcome["respawn_detected"]["pid"].as_u64().unwrap() as u32;
+        assert_born_after_execution(&current_process(replacement_pid), &execution);
+        assert_eq!(report["respawn_history"]["new_events"], 1, "{report}");
     }
 
     #[test]

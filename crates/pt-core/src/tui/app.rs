@@ -24,8 +24,10 @@ use std::time::{Duration, Instant};
 
 use ftui::layout::Rect;
 use ftui::runtime::{Every, Subscription};
+use ftui::text::{Line as FtuiLine, Span as FtuiSpan, Text as FtuiText, WrapMode};
 use ftui::widgets::command_palette::{ActionItem, CommandPalette, PaletteAction};
 use ftui::widgets::notification_queue::{NotificationQueue, NotificationStack, QueueConfig};
+use ftui::widgets::paragraph::Paragraph as FtuiParagraph;
 use ftui::widgets::toast::{Toast, ToastIcon, ToastPosition, ToastStyle};
 use ftui::widgets::Widget;
 use ftui::{
@@ -36,14 +38,20 @@ use ftui::{
 
 use super::events::KeyBindings;
 use super::layout::{Breakpoint, LayoutState, ResponsiveLayout};
-use super::msg::{ExecutionOutcome, Msg};
+use super::msg::{
+    ExecutionOutcome, Msg, PressureOverview, PressureUnit, RefreshOutcome, UndoBatch, UndoOverview,
+    UndoRestoreOutcome,
+};
 use super::theme::Theme;
 use super::widgets::{
     AuxPanel, ConfirmChoice, ConfirmDialog, ConfirmDialogState, DetailView, HelpOverlay,
-    ProcessDetail, ProcessRow, ProcessTable, ProcessTableState, SearchInput, SearchInputState,
-    StatusBar, StatusMode,
+    ProcessDetail, ProcessTable, ProcessTableState, SearchInput, SearchInputState, StatusBar,
+    StatusMode,
 };
 use super::{TuiError, TuiResult};
+
+#[cfg(test)]
+use super::widgets::ProcessRow;
 
 /// Focus targets in the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,12 +74,21 @@ pub enum AppState {
     Confirming,
     /// Help overlay is visible.
     Help,
+    /// Host pressure and responsible-unit observations from the current scan.
+    Pressure,
+    /// Durable control batches are visible for inspection and restoration.
+    Undo,
+    /// A specific immutable control batch is awaiting explicit confirmation.
+    ConfirmingUndo,
     /// Application is quitting.
     Quitting,
 }
 
-type RefreshOp = Arc<dyn Fn() -> Result<Vec<ProcessRow>, String> + Send + Sync>;
-type ExecuteOp = Arc<dyn Fn(Vec<u32>) -> Result<ExecutionOutcome, String> + Send + Sync>;
+type RefreshOp = Arc<dyn Fn() -> Result<RefreshOutcome, String> + Send + Sync>;
+type ExecuteOp =
+    Arc<dyn Fn(Vec<u32>, Vec<u32>, Vec<u32>) -> Result<ExecutionOutcome, String> + Send + Sync>;
+type UndoInspectOp = Arc<dyn Fn() -> Result<UndoOverview, String> + Send + Sync>;
+type UndoRestoreOp = Arc<dyn Fn(UndoBatch) -> Result<UndoRestoreOutcome, String> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PendingOperation {
@@ -79,11 +96,24 @@ enum PendingOperation {
     Idle,
     Refreshing(u64),
     Executing(u64),
+    LoadingUndo(u64),
+    RestoringUndo(u64),
+}
+
+struct SelectionSnapshot {
+    pids: Vec<u32>,
+    explicitly_selected: Vec<u32>,
+    explicitly_spared: Vec<u32>,
 }
 
 struct ConfirmedSelection {
     ticket: u64,
-    pids: Vec<u32>,
+    selection: SelectionSnapshot,
+}
+
+struct ConfirmedUndo {
+    ticket: u64,
+    batch: UndoBatch,
 }
 
 /// Main TUI application.
@@ -108,7 +138,7 @@ pub struct App {
     needs_redraw: bool,
     operation: PendingOperation,
     last_operation_ticket: u64,
-    confirmation_selection: Option<Vec<u32>>,
+    confirmation_selection: Option<SelectionSnapshot>,
     confirmed_selection: Option<ConfirmedSelection>,
     /// Responsive layout state for tracking breakpoint changes.
     layout_state: LayoutState,
@@ -118,12 +148,27 @@ pub struct App {
     detail_view: DetailView,
     /// Optional goal summary lines to display.
     goal_summary: Option<Vec<String>>,
+    pressure: Option<PressureOverview>,
+    /// Zero is the host summary; subsequent entries are responsible units.
+    pressure_cursor: usize,
+    pressure_detail_offset: usize,
+    pressure_filter_label: Option<String>,
     /// Injected refresh operation for ftui Cmd::task (Send + 'static).
-    /// Returns new process rows on success.
+    /// Returns new rows and their goal metadata on success.
     refresh_op: Option<RefreshOp>,
     /// Injected execute operation for ftui Cmd::task (Send + 'static).
-    /// Takes selected PIDs, returns execution outcome.
+    /// Takes selected PIDs, explicit positive selections, and explicit spares.
+    /// An empty action selection with spares saves feedback without acting.
     execute_op: Option<ExecuteOp>,
+    undo_inspect_op: Option<UndoInspectOp>,
+    undo_restore_op: Option<UndoRestoreOp>,
+    undo_overview: Option<UndoOverview>,
+    undo_cursor: usize,
+    undo_detail_offset: usize,
+    undo_error: Option<String>,
+    undo_result: Option<UndoRestoreOutcome>,
+    undo_confirmation: Option<UndoBatch>,
+    confirmed_undo: Option<ConfirmedUndo>,
     /// Toast notification queue for async operation feedback.
     notifications: NotificationQueue,
     /// Command palette for fuzzy action discovery and execution.
@@ -177,8 +222,21 @@ impl App {
             detail_visible: true,
             detail_view: DetailView::Summary,
             goal_summary: None,
+            pressure: None,
+            pressure_cursor: 0,
+            pressure_detail_offset: 0,
+            pressure_filter_label: None,
             refresh_op: None,
             execute_op: None,
+            undo_inspect_op: None,
+            undo_restore_op: None,
+            undo_overview: None,
+            undo_cursor: 0,
+            undo_detail_offset: 0,
+            undo_error: None,
+            undo_result: None,
+            undo_confirmation: None,
+            confirmed_undo: None,
             notifications: NotificationQueue::new(QueueConfig {
                 max_visible: 3,
                 max_queued: 10,
@@ -198,12 +256,16 @@ impl App {
         let mut palette = CommandPalette::new().with_max_visible(12);
         let mut actions = vec![
             ActionItem::new("action.execute", "Execute selected  [e]")
-                .with_description("Open confirmation dialog for selected processes")
-                .with_tags(&["execute", "kill", "confirm"])
+                .with_description("Confirm selected actions and save explicit spare decisions")
+                .with_tags(&["execute", "kill", "confirm", "spare", "feedback"])
                 .with_category("Actions"),
             ActionItem::new("action.refresh", "Refresh processes  [r]")
                 .with_description("Rescan processes and refresh recommendations")
                 .with_tags(&["refresh", "rescan"])
+                .with_category("Actions"),
+            ActionItem::new("action.undo", "Undo recorded controls  [U]")
+                .with_description("Inspect saved control batches and confirm restoration")
+                .with_tags(&["undo", "restore", "resume", "thaw", "controls"])
                 .with_category("Actions"),
             ActionItem::new("navigation.first", "Go to first process  [Home]")
                 .with_description("Move cursor to the first process row")
@@ -260,6 +322,14 @@ impl App {
             ActionItem::new("view.goal", "Toggle goal view  [v]")
                 .with_description("Switch process table between score and goal ordering")
                 .with_tags(&["goal", "view", "sort"])
+                .with_category("Views"),
+            ActionItem::new("view.pressure", "Inspect pressure and workloads  [P]")
+                .with_description("Browse host pressure and responsible units from this scan")
+                .with_tags(&["pressure", "workload", "unit", "resource"])
+                .with_category("Views"),
+            ActionItem::new("view.clear_unit", "Clear workload filter  [c]")
+                .with_description("Show all process rows, retaining the text search")
+                .with_tags(&["filter", "workload", "unit", "clear"])
                 .with_category("Views"),
             ActionItem::new("view.help", "Show keyboard shortcuts  [?]")
                 .with_description("Open the full help overlay")
@@ -348,9 +418,340 @@ impl App {
         self.refresh_op = Some(op);
     }
 
+    /// Replace one scan atomically, expiring any previous selection and goal.
+    pub fn replace_processes(&mut self, outcome: RefreshOutcome) {
+        self.invalidate_selection();
+        self.process_table.set_rows(outcome.rows);
+        self.process_table
+            .set_goal_selection(outcome.goal_selection);
+        self.goal_summary = outcome.goal_summary;
+        self.pressure = outcome.pressure;
+        self.pressure_cursor = 0;
+        self.pressure_detail_offset = 0;
+        self.pressure_filter_label = None;
+        if self.state == AppState::Pressure {
+            self.state = AppState::Normal;
+        }
+        self.needs_redraw = true;
+    }
+
+    /// Host and workload observations belonging to the currently displayed scan.
+    pub fn pressure_overview(&self) -> Option<&PressureOverview> {
+        self.pressure.as_ref()
+    }
+
+    /// Highlighted workload, or `None` for the host summary.
+    pub fn selected_pressure_unit(&self) -> Option<&PressureUnit> {
+        self.pressure_cursor
+            .checked_sub(1)
+            .and_then(|index| self.pressure.as_ref()?.units.get(index))
+    }
+
+    fn move_pressure_cursor(&mut self, target: usize) {
+        if self.state != AppState::Pressure || !self.operation_is_idle() {
+            return;
+        }
+        let last = self
+            .pressure
+            .as_ref()
+            .map_or(0, |overview| overview.units.len());
+        self.pressure_cursor = target.min(last);
+        self.pressure_detail_offset = 0;
+        self.needs_redraw = true;
+    }
+
+    fn scroll_pressure_details(&mut self, forward: bool) {
+        if self.state != AppState::Pressure || !self.operation_is_idle() {
+            return;
+        }
+        let width = self.layout_state.size().0.saturating_sub(2);
+        let last = self.pressure_detail_lines(width).len().saturating_sub(1);
+        self.pressure_detail_offset = if forward {
+            self.pressure_detail_offset.saturating_add(4).min(last)
+        } else {
+            self.pressure_detail_offset.saturating_sub(4)
+        };
+        self.needs_redraw = true;
+    }
+
+    fn filter_pressure_unit(&mut self) {
+        if self.state != AppState::Pressure || !self.operation_is_idle() {
+            return;
+        }
+        let Some(unit) = self.selected_pressure_unit() else {
+            self.set_status("Host pressure is informational; select a workload to filter rows");
+            return;
+        };
+        let members: std::collections::HashSet<_> = unit.member_pids.iter().copied().collect();
+        let members: std::collections::HashSet<_> = self
+            .process_table
+            .rows
+            .iter()
+            .filter(|row| members.contains(&row.pid))
+            .map(|row| row.pid)
+            .collect();
+        if members.is_empty() {
+            self.set_status("This workload has no candidate rows in this scan; nothing selected");
+            return;
+        }
+        let label = unit.label.clone();
+        self.invalidate_selection();
+        self.process_table.set_member_filter(Some(members));
+        self.pressure_filter_label = Some(label.clone());
+        self.state = AppState::Normal;
+        self.focus = FocusTarget::ProcessList;
+        self.update_focus();
+        self.set_status(format!(
+            "Workload: {label}; {} visible rows, none selected. c clears the filter",
+            self.process_table.visible_rows().len()
+        ));
+    }
+
+    fn clear_pressure_filter(&mut self) {
+        if !self.operation_is_idle() || !matches!(self.state, AppState::Normal | AppState::Pressure)
+        {
+            return;
+        }
+        self.invalidate_selection();
+        self.process_table.set_member_filter(None);
+        self.pressure_filter_label = None;
+        self.set_status("Workload filter cleared; text search retained, no processes selected");
+    }
+
     /// Set the async execute operation for ftui Cmd::task.
     pub fn set_execute_op(&mut self, op: ExecuteOp) {
         self.execute_op = Some(op);
+    }
+
+    /// Install persisted inspection and guarded restoration callbacks. These run
+    /// only as asynchronous operations, never from a render or a direct key.
+    pub fn set_undo_ops(&mut self, inspect: UndoInspectOp, restore: UndoRestoreOp) {
+        self.undo_inspect_op = Some(inspect);
+        self.undo_restore_op = Some(restore);
+        self.invalidate_undo_confirmation();
+        self.undo_overview = None;
+    }
+
+    /// Last completed persisted overview, absent until inspection succeeds.
+    pub fn undo_overview(&self) -> Option<&UndoOverview> {
+        self.undo_overview.as_ref()
+    }
+
+    /// Batch currently highlighted in the undo panel. Selection alone never
+    /// authorizes restoration.
+    pub fn selected_undo_batch(&self) -> Option<&UndoBatch> {
+        self.undo_overview
+            .as_ref()
+            .and_then(|overview| overview.batches.get(self.undo_cursor))
+    }
+
+    fn invalidate_undo_confirmation(&mut self) {
+        self.undo_confirmation = None;
+        self.confirmed_undo = None;
+        if self.state == AppState::ConfirmingUndo {
+            self.confirm_dialog.cancel();
+            self.state = AppState::Undo;
+        }
+    }
+
+    fn replace_undo_overview(&mut self, overview: UndoOverview, selected: Option<&str>) {
+        let previous = selected.map(str::to_owned).or_else(|| {
+            self.selected_undo_batch()
+                .map(|batch| batch.session_id.clone())
+        });
+        self.invalidate_undo_confirmation();
+        self.undo_cursor = previous
+            .as_ref()
+            .and_then(|session| {
+                overview
+                    .batches
+                    .iter()
+                    .position(|batch| &batch.session_id == session)
+            })
+            .unwrap_or(0);
+        self.undo_overview = Some(overview);
+        self.undo_detail_offset = 0;
+        self.undo_error = None;
+        self.needs_redraw = true;
+    }
+
+    fn undo_block_reason(&self, batch: &UndoBatch) -> Option<String> {
+        if self.undo_error.is_some() {
+            return Some("Reload saved controls before confirming restoration".to_string());
+        }
+        if let Some(reason) = self
+            .undo_overview
+            .as_ref()
+            .and_then(|overview| overview.read_only_reason.as_ref())
+        {
+            return Some(reason.clone());
+        }
+        if let Some(reason) = &batch.blocked_reason {
+            return Some(reason.clone());
+        }
+        if batch.pending == 0 {
+            return Some("No pending restorations in this batch".to_string());
+        }
+        if batch.session_id.is_empty()
+            || batch.plan_sha256.is_empty()
+            || batch.receipt_fingerprint.is_empty()
+        {
+            return Some("Saved control binding is unavailable; reload the panel".to_string());
+        }
+        None
+    }
+
+    fn move_undo_cursor(&mut self, target: usize) {
+        if self.state != AppState::Undo || !self.operation_is_idle() {
+            return;
+        }
+        self.invalidate_undo_confirmation();
+        let count = self
+            .undo_overview
+            .as_ref()
+            .map_or(0, |overview| overview.batches.len());
+        self.undo_cursor = target.min(count.saturating_sub(1));
+        self.undo_detail_offset = 0;
+        self.needs_redraw = true;
+    }
+
+    fn scroll_undo_details(&mut self, forward: bool) {
+        if self.state != AppState::Undo || !self.operation_is_idle() {
+            return;
+        }
+        let width = self.layout_state.size().0.saturating_sub(2);
+        let last = self.undo_detail_lines(width).len().saturating_sub(1);
+        self.undo_detail_offset = if forward {
+            self.undo_detail_offset.saturating_add(4).min(last)
+        } else {
+            self.undo_detail_offset.saturating_sub(4)
+        };
+        self.needs_redraw = true;
+    }
+
+    fn request_undo_refresh(&mut self) -> FtuiCmd<Msg> {
+        if !self.operation_is_idle() {
+            return FtuiCmd::none();
+        }
+        self.invalidate_selection();
+        self.state = AppState::Undo;
+        self.undo_result = None;
+        let Some(inspect) = self.undo_inspect_op.clone() else {
+            self.undo_error =
+                Some("Saved control inspection is unavailable in this build".to_string());
+            self.set_status("Undo is unavailable: no inspection backend");
+            return FtuiCmd::none();
+        };
+        let Some(ticket) = self.issue_operation_ticket() else {
+            return FtuiCmd::none();
+        };
+        self.operation = PendingOperation::LoadingUndo(ticket);
+        self.set_status("Loading recorded control batches...");
+        FtuiCmd::sequence(vec![
+            FtuiCmd::log("undo: inspecting saved control batches"),
+            FtuiCmd::task_named("inspect-controls", move || Msg::UndoLoaded {
+                ticket,
+                result: inspect(),
+            }),
+        ])
+    }
+
+    fn show_undo_confirmation(&mut self) {
+        if self.state != AppState::Undo || !self.operation_is_idle() {
+            return;
+        }
+        self.invalidate_undo_confirmation();
+        let Some(batch) = self.selected_undo_batch().cloned() else {
+            self.set_status("No saved control batch selected");
+            return;
+        };
+        if let Some(reason) = self.undo_block_reason(&batch) {
+            self.set_status(format!("Restoration unavailable: {reason}"));
+            return;
+        }
+        if self.undo_restore_op.is_none() {
+            self.set_status("Restoration unavailable: no execution backend");
+            return;
+        }
+        self.set_status(format!(
+            "Confirm restoration of {} pending control(s) in {}?",
+            batch.pending, batch.session_id
+        ));
+        self.undo_confirmation = Some(batch);
+        self.confirm_dialog.show();
+        self.state = AppState::ConfirmingUndo;
+    }
+
+    fn handle_undo_confirmation(&mut self, choice: ConfirmChoice) -> FtuiCmd<Msg> {
+        if !self.operation_is_idle() {
+            return FtuiCmd::none();
+        }
+        if self.state != AppState::ConfirmingUndo {
+            self.invalidate_undo_confirmation();
+            self.set_status("Undo confirmation expired; review the batch again");
+            return FtuiCmd::none();
+        }
+        let batch = self.undo_confirmation.take();
+        self.confirm_dialog.hide();
+        self.state = AppState::Undo;
+        self.confirmed_undo = None;
+        if choice == ConfirmChoice::No {
+            self.set_status("Restoration cancelled; controls unchanged");
+            return FtuiCmd::none();
+        }
+        let Some(batch) = batch.filter(|batch| self.selected_undo_batch() == Some(batch)) else {
+            self.set_status("Undo selection changed; reload and confirm the batch again");
+            return FtuiCmd::none();
+        };
+        if let Some(reason) = self.undo_block_reason(&batch) {
+            self.set_status(format!("Restoration unavailable: {reason}"));
+            return FtuiCmd::none();
+        }
+        let Some(ticket) = self.issue_operation_ticket() else {
+            return FtuiCmd::none();
+        };
+        self.set_status(format!("Preparing restoration for {}...", batch.session_id));
+        self.confirmed_undo = Some(ConfirmedUndo { ticket, batch });
+        FtuiCmd::msg(Msg::RequestUndo { ticket })
+    }
+
+    fn request_undo(&mut self, ticket: u64) -> FtuiCmd<Msg> {
+        if !self.operation_is_idle() {
+            return FtuiCmd::none();
+        }
+        if self.state != AppState::Undo
+            || !self.confirmed_undo.as_ref().is_some_and(|confirmed| {
+                confirmed.ticket == ticket
+                    && self.selected_undo_batch() == Some(&confirmed.batch)
+                    && self.undo_block_reason(&confirmed.batch).is_none()
+            })
+        {
+            self.set_status("Stale restoration request rejected; review and confirm the batch");
+            return FtuiCmd::none();
+        }
+        let Some(confirmed) = self.confirmed_undo.take() else {
+            return FtuiCmd::none();
+        };
+        let Some(restore) = self.undo_restore_op.clone() else {
+            self.set_status("Restoration unavailable: no execution backend");
+            return FtuiCmd::none();
+        };
+        self.operation = PendingOperation::RestoringUndo(ticket);
+        self.undo_result = None;
+        self.set_status(format!(
+            "Restoring recorded controls in {}...",
+            confirmed.batch.session_id
+        ));
+        FtuiCmd::sequence(vec![
+            FtuiCmd::log(format!(
+                "undo: restoring child batch {}",
+                confirmed.batch.session_id
+            )),
+            FtuiCmd::task_named("restore-controls", move || Msg::UndoComplete {
+                ticket,
+                result: restore(confirmed.batch),
+            }),
+        ])
     }
 
     /// Set a status message.
@@ -401,6 +802,14 @@ impl App {
                 self.set_status("Execution in progress; wait before refreshing or executing");
                 false
             }
+            PendingOperation::LoadingUndo(_) => {
+                self.set_status("Loading saved controls; wait before another operation");
+                false
+            }
+            PendingOperation::RestoringUndo(_) => {
+                self.set_status("Restoration in progress; wait before another operation");
+                false
+            }
         }
     }
 
@@ -408,14 +817,32 @@ impl App {
         if !self.operation_is_idle() {
             return false;
         }
-        if self.state == AppState::Confirming {
+        if matches!(self.state, AppState::Confirming | AppState::ConfirmingUndo) {
             self.set_status("Finish or cancel the current confirmation before changing selection");
+            return false;
+        }
+        if matches!(self.state, AppState::Undo | AppState::Pressure) {
+            self.set_status("Close the inspection panel before selecting process actions");
             return false;
         }
         true
     }
 
+    fn show_selection_status(&mut self) {
+        let selected_count = self.process_table.selected_count();
+        let spare_count = self.process_table.get_explicitly_spared().len();
+        self.set_status(if spare_count > 0 {
+            format!(
+                "{} selected; {} spare decision(s) pending. Press e to confirm.",
+                selected_count, spare_count
+            )
+        } else {
+            format!("{} process(es) selected", selected_count)
+        });
+    }
+
     fn invalidate_selection(&mut self) {
+        self.invalidate_undo_confirmation();
         self.confirmation_selection = None;
         self.confirmed_selection = None;
         self.confirm_dialog.cancel();
@@ -474,6 +901,7 @@ impl App {
         match action_id {
             "action.execute" => "Execute selected",
             "action.refresh" => "Refresh processes",
+            "action.undo" => "Undo recorded controls",
             "navigation.first" => "Go to first process",
             "navigation.last" => "Go to last process",
             "navigation.page_down" => "Page down",
@@ -488,6 +916,8 @@ impl App {
             "view.genealogy" => "Show genealogy detail",
             "view.galaxy" => "Toggle galaxy brain detail",
             "view.goal" => "Toggle goal view",
+            "view.pressure" => "Inspect pressure and workloads",
+            "view.clear_unit" => "Clear workload filter",
             "view.help" => "Show keyboard shortcuts",
             "settings.theme.dark" => "Switch theme dark",
             "settings.theme.light" => "Switch theme light",
@@ -498,42 +928,66 @@ impl App {
     }
 
     fn execute_palette_action(&mut self, action_id: &str) -> FtuiCmd<Msg> {
-        self.announce_accessible(format!(
-            "Command executed: {}",
-            Self::palette_action_label(action_id)
-        ));
-        match action_id {
-            "action.execute" => self.show_execute_confirmation(),
-            "action.refresh" => return self.handle_msg(Msg::RequestRefresh),
+        if self.state == AppState::ConfirmingUndo {
+            self.set_status("Finish or cancel restoration confirmation first");
+            return FtuiCmd::none();
+        }
+        let mut known = true;
+        let cmd = match action_id {
+            "action.execute" => {
+                if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.show_undo_confirmation();
+                } else {
+                    self.show_execute_confirmation();
+                }
+                FtuiCmd::none()
+            }
+            "action.refresh" => self.handle_msg(Msg::RequestRefresh),
+            "action.undo" => self.handle_msg(Msg::OpenUndo),
+            "view.pressure" => self.handle_msg(Msg::OpenPressure),
+            "view.clear_unit" => self.handle_msg(Msg::ClearPressureFilter),
 
-            "navigation.first" => self.process_table.cursor_home(),
-            "navigation.last" => self.process_table.cursor_end(),
-            "navigation.page_down" => self
-                .process_table
-                .page_down(self.process_table.last_visible_height),
-            "navigation.page_up" => self
-                .process_table
-                .page_up(self.process_table.last_visible_height),
+            "navigation.first" => self.handle_msg(Msg::CursorHome),
+            "navigation.last" => self.handle_msg(Msg::CursorEnd),
+            "navigation.page_down" => self.handle_msg(Msg::PageDown),
+            "navigation.page_up" => self.handle_msg(Msg::PageUp),
             "search.open" => {
+                if matches!(
+                    self.state,
+                    AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+                ) {
+                    return FtuiCmd::none();
+                }
                 self.state = AppState::Searching;
                 self.focus = FocusTarget::Search;
                 self.update_focus();
+                FtuiCmd::none()
             }
 
-            "selection.recommended" => return self.handle_msg(Msg::SelectRecommended),
-            "selection.all" => return self.handle_msg(Msg::SelectAll),
-            "selection.none" => return self.handle_msg(Msg::DeselectAll),
-            "selection.invert" => return self.handle_msg(Msg::InvertSelection),
+            "selection.recommended" => self.handle_msg(Msg::SelectRecommended),
+            "selection.all" => self.handle_msg(Msg::SelectAll),
+            "selection.none" => self.handle_msg(Msg::DeselectAll),
+            "selection.invert" => self.handle_msg(Msg::InvertSelection),
 
-            "view.toggle_detail" => self.toggle_detail_visibility(),
-            "view.summary" => self.set_detail_view(DetailView::Summary),
-            "view.genealogy" => self.set_detail_view(DetailView::Genealogy),
+            "view.toggle_detail" => {
+                self.toggle_detail_visibility();
+                FtuiCmd::none()
+            }
+            "view.summary" => {
+                self.set_detail_view(DetailView::Summary);
+                FtuiCmd::none()
+            }
+            "view.genealogy" => {
+                self.set_detail_view(DetailView::Genealogy);
+                FtuiCmd::none()
+            }
             "view.galaxy" => {
                 if self.detail_view == DetailView::GalaxyBrain {
                     self.set_detail_view(DetailView::Summary);
                 } else {
                     self.set_detail_view(DetailView::GalaxyBrain);
                 }
+                FtuiCmd::none()
             }
             "view.goal" => {
                 if self.process_table.has_goal_order() {
@@ -545,24 +999,48 @@ impl App {
                 } else {
                     self.set_status("Goal view unavailable");
                 }
+                FtuiCmd::none()
             }
-            "view.help" => self.state = AppState::Help,
+            "view.help" => {
+                self.state = AppState::Help;
+                FtuiCmd::none()
+            }
 
-            "settings.theme.dark" => self.theme = Theme::dark(),
-            "settings.theme.light" => self.theme = Theme::light(),
-            "settings.theme.high_contrast" => self.theme = Theme::high_contrast(),
-            "settings.theme.no_color" => self.theme = Theme::no_color(),
+            "settings.theme.dark" => {
+                self.theme = Theme::dark();
+                FtuiCmd::none()
+            }
+            "settings.theme.light" => {
+                self.theme = Theme::light();
+                FtuiCmd::none()
+            }
+            "settings.theme.high_contrast" => {
+                self.theme = Theme::high_contrast();
+                FtuiCmd::none()
+            }
+            "settings.theme.no_color" => {
+                self.theme = Theme::no_color();
+                FtuiCmd::none()
+            }
 
             _ => {
+                known = false;
                 tracing::warn!(
                     target: "tui.command_palette",
                     action_id,
                     "Unknown command palette action"
                 );
                 self.set_status(format!("Unknown command: {}", action_id));
+                FtuiCmd::none()
             }
+        };
+        if known {
+            self.announce_accessible(format!(
+                "Command executed: {}",
+                Self::palette_action_label(action_id)
+            ));
         }
-        FtuiCmd::none()
+        cmd
     }
 
     fn handle_command_palette_key(&mut self, key: FtuiKeyEvent) -> Option<FtuiCmd<Msg>> {
@@ -629,17 +1107,36 @@ impl App {
 
     /// Show confirmation dialog for executing actions.
     fn show_execute_confirmation(&mut self) {
-        if !self.operation_is_idle() {
+        if matches!(
+            self.state,
+            AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+        ) || !self.operation_is_idle()
+        {
             return;
         }
         self.confirmed_selection = None;
         let selected_pids = self.process_table.get_selected();
+        let explicitly_spared = self.process_table.get_explicitly_spared();
         let selected_count = selected_pids.len();
-        if selected_count > 0 {
-            self.confirmation_selection = Some(selected_pids);
+        let spare_count = explicitly_spared.len();
+        if selected_count > 0 || spare_count > 0 {
+            self.confirmation_selection = Some(SelectionSnapshot {
+                pids: selected_pids,
+                explicitly_selected: self.process_table.get_explicitly_selected(),
+                explicitly_spared,
+            });
             self.confirm_dialog.show();
             self.state = AppState::Confirming;
-            self.set_status(format!("Confirm action on {} process(es)?", selected_count));
+            self.set_status(if selected_count == 0 {
+                format!("Confirm saving {} spare decision(s)?", spare_count)
+            } else if spare_count > 0 {
+                format!(
+                    "Confirm action on {} process(es) and save {} spare decision(s)?",
+                    selected_count, spare_count
+                )
+            } else {
+                format!("Confirm action on {} process(es)?", selected_count)
+            });
         } else {
             self.confirmation_selection = None;
             self.set_status("No processes selected");
@@ -648,6 +1145,12 @@ impl App {
 
     /// Handle confirmation dialog result.
     fn handle_confirmation(&mut self, choice: ConfirmChoice) -> FtuiCmd<Msg> {
+        if matches!(
+            self.state,
+            AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+        ) {
+            return FtuiCmd::none();
+        }
         if !self.operation_is_idle() {
             return FtuiCmd::none();
         }
@@ -661,16 +1164,22 @@ impl App {
         self.state = AppState::Normal;
         match choice {
             ConfirmChoice::Yes => {
-                let Some(pids) = selection.filter(|pids| !pids.is_empty()) else {
+                let Some(selection) = selection.filter(|selection| {
+                    !selection.pids.is_empty() || !selection.explicitly_spared.is_empty()
+                }) else {
                     self.set_status("Confirmation expired; select processes and confirm again");
                     return FtuiCmd::none();
                 };
                 let Some(ticket) = self.issue_operation_ticket() else {
                     return FtuiCmd::none();
                 };
-                let count = pids.len();
-                self.confirmed_selection = Some(ConfirmedSelection { ticket, pids });
-                self.set_status(format!("Preparing actions for {} process(es)...", count));
+                let count = selection.pids.len();
+                self.confirmed_selection = Some(ConfirmedSelection { ticket, selection });
+                self.set_status(if count == 0 {
+                    "Preparing to save spare decisions...".to_string()
+                } else {
+                    format!("Preparing actions for {} process(es)...", count)
+                });
                 FtuiCmd::msg(Msg::RequestExecute { ticket })
             }
             ConfirmChoice::No => {
@@ -689,6 +1198,20 @@ impl App {
     /// Handle a message from the ftui runtime while preserving existing state
     /// transitions from the legacy event handlers.
     fn handle_msg(&mut self, msg: Msg) -> FtuiCmd<Msg> {
+        if matches!(
+            self.state,
+            AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+        ) && matches!(
+            &msg,
+            Msg::SearchInput(_)
+                | Msg::SearchBackspace
+                | Msg::SearchCommit
+                | Msg::SearchCancel
+                | Msg::SearchHistoryUp
+                | Msg::SearchHistoryDown
+        ) {
+            return FtuiCmd::none();
+        }
         match msg {
             Msg::KeyPressed(key) => self.handle_ftui_key_event(key),
             Msg::Resized { width, height } => {
@@ -720,6 +1243,12 @@ impl App {
                 FtuiCmd::none()
             }
             Msg::PasteReceived { text, .. } => {
+                if matches!(
+                    self.state,
+                    AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+                ) {
+                    return FtuiCmd::none();
+                }
                 self.search.set_value(&text);
                 self.state = AppState::Searching;
                 self.focus = FocusTarget::Search;
@@ -733,64 +1262,111 @@ impl App {
             Msg::Noop => FtuiCmd::none(),
 
             Msg::CursorUp => {
-                self.process_table.cursor_up();
+                if self.state == AppState::Pressure {
+                    self.move_pressure_cursor(self.pressure_cursor.saturating_sub(1));
+                } else if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.move_undo_cursor(self.undo_cursor.saturating_sub(1));
+                } else {
+                    self.process_table.cursor_up();
+                }
                 FtuiCmd::none()
             }
             Msg::CursorDown => {
-                self.process_table.cursor_down();
+                if self.state == AppState::Pressure {
+                    self.move_pressure_cursor(self.pressure_cursor.saturating_add(1));
+                } else if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.move_undo_cursor(self.undo_cursor.saturating_add(1));
+                } else {
+                    self.process_table.cursor_down();
+                }
                 FtuiCmd::none()
             }
             Msg::CursorHome => {
-                self.process_table.cursor_home();
+                if self.state == AppState::Pressure {
+                    self.move_pressure_cursor(0);
+                } else if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.move_undo_cursor(0);
+                } else {
+                    self.process_table.cursor_home();
+                }
                 FtuiCmd::none()
             }
             Msg::CursorEnd => {
-                self.process_table.cursor_end();
+                if self.state == AppState::Pressure {
+                    self.move_pressure_cursor(usize::MAX);
+                } else if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.move_undo_cursor(usize::MAX);
+                } else {
+                    self.process_table.cursor_end();
+                }
                 FtuiCmd::none()
             }
             Msg::PageUp | Msg::HalfPageUp => {
-                self.process_table
-                    .page_up(self.process_table.last_visible_height);
+                if self.state == AppState::Pressure {
+                    self.move_pressure_cursor(self.pressure_cursor.saturating_sub(5));
+                } else if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.move_undo_cursor(self.undo_cursor.saturating_sub(5));
+                } else {
+                    self.process_table
+                        .page_up(self.process_table.last_visible_height);
+                }
                 FtuiCmd::none()
             }
             Msg::PageDown | Msg::HalfPageDown => {
-                self.process_table
-                    .page_down(self.process_table.last_visible_height);
+                if self.state == AppState::Pressure {
+                    self.move_pressure_cursor(self.pressure_cursor.saturating_add(5));
+                } else if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    self.move_undo_cursor(self.undo_cursor.saturating_add(5));
+                } else {
+                    self.process_table
+                        .page_down(self.process_table.last_visible_height);
+                }
                 FtuiCmd::none()
             }
 
             Msg::ToggleSelection => {
                 if self.selection_is_available() {
                     self.process_table.toggle_selection();
+                    self.show_selection_status();
                 }
                 FtuiCmd::none()
             }
             Msg::SelectRecommended => {
                 if self.selection_is_available() {
                     self.process_table.select_recommended();
+                    self.show_selection_status();
                 }
                 FtuiCmd::none()
             }
             Msg::SelectAll => {
                 if self.selection_is_available() {
                     self.process_table.select_all();
+                    self.show_selection_status();
                 }
                 FtuiCmd::none()
             }
             Msg::DeselectAll => {
                 if self.selection_is_available() {
                     self.process_table.deselect_all();
+                    self.show_selection_status();
                 }
                 FtuiCmd::none()
             }
             Msg::InvertSelection => {
                 if self.selection_is_available() {
                     self.process_table.invert_selection();
+                    self.show_selection_status();
                 }
                 FtuiCmd::none()
             }
 
             Msg::EnterSearchMode => {
+                if matches!(
+                    self.state,
+                    AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+                ) {
+                    return FtuiCmd::none();
+                }
                 self.state = AppState::Searching;
                 self.focus = FocusTarget::Search;
                 self.update_focus();
@@ -848,6 +1424,12 @@ impl App {
                 FtuiCmd::none()
             }
             Msg::ToggleHelp => {
+                if matches!(
+                    self.state,
+                    AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+                ) {
+                    return FtuiCmd::none();
+                }
                 self.state = if self.state == AppState::Help {
                     AppState::Normal
                 } else {
@@ -855,6 +1437,50 @@ impl App {
                 };
                 FtuiCmd::none()
             }
+
+            Msg::OpenPressure => {
+                if self.operation_is_idle() {
+                    self.invalidate_selection();
+                    self.state = AppState::Pressure;
+                    self.set_status(
+                        "Inspecting this scan's pressure and workloads; no processes selected",
+                    );
+                }
+                FtuiCmd::none()
+            }
+            Msg::ClosePressure => {
+                if self.state == AppState::Pressure && self.operation_is_idle() {
+                    self.state = AppState::Normal;
+                    self.set_status("Pressure panel closed");
+                }
+                FtuiCmd::none()
+            }
+            Msg::FilterPressureUnit => {
+                self.filter_pressure_unit();
+                FtuiCmd::none()
+            }
+            Msg::ClearPressureFilter => {
+                self.clear_pressure_filter();
+                FtuiCmd::none()
+            }
+            Msg::OpenUndo | Msg::RequestUndoRefresh => self.request_undo_refresh(),
+            Msg::CloseUndo => {
+                if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo)
+                    && self.operation_is_idle()
+                {
+                    self.invalidate_undo_confirmation();
+                    self.state = AppState::Normal;
+                    self.set_status("Undo panel closed");
+                }
+                FtuiCmd::none()
+            }
+            Msg::ShowUndoConfirmation => {
+                self.show_undo_confirmation();
+                FtuiCmd::none()
+            }
+            Msg::ConfirmUndo => self.handle_undo_confirmation(ConfirmChoice::Yes),
+            Msg::CancelUndo => self.handle_undo_confirmation(ConfirmChoice::No),
+            Msg::RequestUndo { ticket } => self.request_undo(ticket),
 
             Msg::RequestExecute { ticket } => {
                 if !self.operation_is_idle() {
@@ -873,28 +1499,33 @@ impl App {
                 let Some(selection) = self.confirmed_selection.take() else {
                     return FtuiCmd::none();
                 };
-                let selected_pids = selection.pids;
+                let selected_pids = selection.selection.pids;
+                let explicitly_selected = selection.selection.explicitly_selected;
+                let explicitly_spared = selection.selection.explicitly_spared;
                 let selected_count = selected_pids.len();
+                let spare_count = explicitly_spared.len();
                 self.operation = PendingOperation::Executing(ticket);
                 tracing::info!(
                     target: "tui.user_input",
                     action = "execute_requested",
                     selected_count,
-                    "Execution requested"
+                    spare_count,
+                    "Confirmed actions and feedback requested"
                 );
                 if let Some(execute) = self.execute_op.clone() {
-                    self.set_status(format!(
-                        "Executing actions on {} process(es)...",
-                        selected_count
-                    ));
+                    self.set_status(if selected_count == 0 {
+                        format!("Saving {} spare decision(s)...", spare_count)
+                    } else {
+                        format!("Executing actions on {} process(es)...", selected_count)
+                    });
                     FtuiCmd::sequence(vec![
                         FtuiCmd::log(format!(
-                            "execute: starting (selected_count={})",
-                            selected_count
+                            "execute: starting (selected_count={}, spare_count={})",
+                            selected_count, spare_count
                         )),
                         FtuiCmd::task_named("execute-selected", move || Msg::ExecutionComplete {
                             ticket,
-                            result: execute(selected_pids),
+                            result: execute(selected_pids, explicitly_selected, explicitly_spared),
                         }),
                     ])
                 } else {
@@ -922,10 +1553,18 @@ impl App {
             Msg::ConfirmExecute => self.handle_confirmation(ConfirmChoice::Yes),
             Msg::CancelExecute => self.handle_confirmation(ConfirmChoice::No),
             Msg::RequestRefresh => {
+                if matches!(self.state, AppState::Undo | AppState::ConfirmingUndo) {
+                    return self.request_undo_refresh();
+                }
                 if !self.operation_is_idle() {
                     return FtuiCmd::none();
                 }
                 self.invalidate_selection();
+                self.process_table.set_member_filter(None);
+                self.pressure_filter_label = None;
+                if self.state == AppState::Pressure {
+                    self.state = AppState::Normal;
+                }
                 let Some(ticket) = self.issue_operation_ticket() else {
                     return FtuiCmd::none();
                 };
@@ -942,12 +1581,18 @@ impl App {
                     ])
                 } else {
                     self.set_status("Refreshing process list (skeleton mode)...");
-                    let prior_rows = self.process_table.rows.clone();
+                    let prior = RefreshOutcome {
+                        decision_warning: None,
+                        rows: self.process_table.rows.clone(),
+                        pressure: self.pressure.clone(),
+                        goal_summary: self.goal_summary.clone(),
+                        goal_selection: self.process_table.goal_selection().cloned(),
+                    };
                     FtuiCmd::sequence(vec![
                         FtuiCmd::log("refresh: skeleton mode"),
                         FtuiCmd::task_named("refresh-processes", move || Msg::RefreshComplete {
                             ticket,
-                            result: Ok(prior_rows),
+                            result: Ok(prior),
                         }),
                     ])
                 }
@@ -961,28 +1606,35 @@ impl App {
                 if !self.operation_is_idle() {
                     return FtuiCmd::none();
                 }
-                self.invalidate_selection();
-                self.process_table.set_rows(rows);
+                self.replace_processes(RefreshOutcome {
+                    rows,
+                    ..RefreshOutcome::default()
+                });
                 self.set_status("Process list refreshed");
                 FtuiCmd::none()
             }
             Msg::RefreshComplete {
                 ticket,
-                result: Ok(rows),
+                result: Ok(outcome),
             } => {
                 if self.operation != PendingOperation::Refreshing(ticket) {
                     return FtuiCmd::none();
                 }
                 self.operation = PendingOperation::Idle;
-                self.invalidate_selection();
-                let count = rows.len();
-                self.process_table.set_rows(rows);
-                self.set_status(format!("Process list refreshed ({})", count));
-                self.push_toast(
-                    format!("Refreshed: {} processes", count),
-                    ToastIcon::Success,
-                    ToastStyle::Success,
-                );
+                let count = outcome.rows.len();
+                let warning = outcome.decision_warning.clone();
+                self.replace_processes(outcome);
+                if let Some(warning) = warning {
+                    self.set_status(warning.clone());
+                    self.push_toast(warning, ToastIcon::Warning, ToastStyle::Warning);
+                } else {
+                    self.set_status(format!("Process list refreshed ({count})"));
+                    self.push_toast(
+                        format!("Refreshed: {count} processes"),
+                        ToastIcon::Success,
+                        ToastStyle::Success,
+                    );
+                }
                 FtuiCmd::log(format!("refresh: complete (rows={})", count))
             }
             Msg::RefreshComplete {
@@ -1012,6 +1664,7 @@ impl App {
                 }
                 self.operation = PendingOperation::Idle;
                 self.invalidate_selection();
+                self.undo_overview = None;
                 let status = if let Some(mode) = outcome.mode.as_deref() {
                     match mode {
                         "dry_run" => format!(
@@ -1022,6 +1675,13 @@ impl App {
                             "Plan saved (shadow): {} action(s) (no execution)",
                             outcome.attempted
                         ),
+                        "feedback" => "Spare decisions saved for future scans".to_string(),
+                        "feedback_dry_run" => {
+                            "Spare feedback preview (dry_run): no decisions saved".to_string()
+                        }
+                        "feedback_shadow" => {
+                            "Spare feedback preview (shadow): no decisions saved".to_string()
+                        }
                         "skeleton" => "Execution not wired yet (skeleton mode)".to_string(),
                         other => format!("Execution finished ({})", other),
                     }
@@ -1049,6 +1709,7 @@ impl App {
                 }
                 self.operation = PendingOperation::Idle;
                 self.invalidate_selection();
+                self.undo_overview = None;
                 tracing::error!(target: "tui.async_complete", error = %error, "Execution failed");
                 self.set_status(format!("Execution failed: {}", error));
                 self.push_toast(
@@ -1057,6 +1718,67 @@ impl App {
                     ToastStyle::Error,
                 );
                 FtuiCmd::log(format!("execute: failed ({})", error))
+            }
+            Msg::UndoLoaded { ticket, result } => {
+                if self.operation != PendingOperation::LoadingUndo(ticket) {
+                    return FtuiCmd::none();
+                }
+                self.operation = PendingOperation::Idle;
+                match result {
+                    Ok(overview) => {
+                        let count = overview.batches.len();
+                        self.replace_undo_overview(overview, None);
+                        self.set_status(format!(
+                            "{} saved control batch(es); select one to inspect",
+                            count
+                        ));
+                        FtuiCmd::log(format!("undo: inspected {} saved batches", count))
+                    }
+                    Err(error) => {
+                        self.invalidate_undo_confirmation();
+                        self.undo_error = Some(error.clone());
+                        self.set_status(format!("Cannot inspect saved controls: {error}"));
+                        FtuiCmd::log(format!("undo: inspection failed ({error})"))
+                    }
+                }
+            }
+            Msg::UndoComplete { ticket, result } => {
+                if self.operation != PendingOperation::RestoringUndo(ticket) {
+                    return FtuiCmd::none();
+                }
+                self.operation = PendingOperation::Idle;
+                self.invalidate_selection();
+                match result {
+                    Ok(outcome) => {
+                        self.replace_undo_overview(
+                            outcome.overview.clone(),
+                            Some(&outcome.session_id),
+                        );
+                        let status = if let Some(error) = &outcome.error {
+                            format!(
+                                "{} restored; {} pending. {}: {}",
+                                outcome.restored, outcome.remaining, outcome.summary, error
+                            )
+                        } else {
+                            format!(
+                                "{} restored; {} pending. {}",
+                                outcome.restored, outcome.remaining, outcome.summary
+                            )
+                        };
+                        self.set_status(status.clone());
+                        self.undo_result = Some(outcome);
+                        FtuiCmd::log(format!("undo: {status}"))
+                    }
+                    Err(error) => {
+                        // A callback error may follow a partial write. Never
+                        // reuse the reviewed inventory or imply a rollback.
+                        self.undo_error = Some(error.clone());
+                        self.set_status(format!(
+                            "Restoration stopped: {error}. Reload saved controls."
+                        ));
+                        FtuiCmd::log(format!("undo: restoration error ({error})"))
+                    }
+                }
             }
             Msg::LedgerExported(Ok(path)) => {
                 self.set_status(format!("Evidence ledger exported to {}", path.display()));
@@ -1093,6 +1815,10 @@ impl App {
             }
 
             Msg::Quit => {
+                if matches!(self.operation, PendingOperation::RestoringUndo(_)) {
+                    self.set_status("Restoration is still finishing; wait before quitting");
+                    return FtuiCmd::none();
+                }
                 self.state = AppState::Quitting;
                 FtuiCmd::quit()
             }
@@ -1104,8 +1830,10 @@ impl App {
             return FtuiCmd::none();
         }
 
-        if let Some(cmd) = self.handle_command_palette_key(key) {
-            return cmd;
+        if self.state != AppState::ConfirmingUndo {
+            if let Some(cmd) = self.handle_command_palette_key(key) {
+                return cmd;
+            }
         }
 
         tracing::debug!(
@@ -1122,6 +1850,9 @@ impl App {
             AppState::Searching => self.handle_ftui_search_key(key),
             AppState::Confirming => self.handle_ftui_confirm_key(key),
             AppState::Help => self.handle_ftui_help_key(key),
+            AppState::Pressure => self.handle_ftui_pressure_key(key),
+            AppState::Undo => self.handle_ftui_undo_key(key),
+            AppState::ConfirmingUndo => self.handle_ftui_confirm_key(key),
             AppState::Quitting => FtuiCmd::quit(),
         }
     }
@@ -1189,6 +1920,9 @@ impl App {
             FtuiKeyCode::Char('x') => return self.handle_msg(Msg::InvertSelection),
             FtuiKeyCode::Enter => self.toggle_detail_visibility(),
             FtuiKeyCode::Char('r') => return self.handle_msg(Msg::RequestRefresh),
+            FtuiKeyCode::Char('U') => return self.handle_msg(Msg::OpenUndo),
+            FtuiKeyCode::Char('P') => return self.handle_msg(Msg::OpenPressure),
+            FtuiKeyCode::Char('c') => return self.handle_msg(Msg::ClearPressureFilter),
             FtuiKeyCode::Char('s') => self.set_detail_view(DetailView::Summary),
             FtuiKeyCode::Char('t') => self.set_detail_view(DetailView::Genealogy),
             FtuiKeyCode::Char('g') => {
@@ -1244,14 +1978,87 @@ impl App {
             FtuiKeyCode::Tab => self.confirm_dialog.toggle(),
             FtuiKeyCode::Enter => {
                 let choice = self.confirm_dialog.confirm();
-                return self.handle_confirmation(choice);
+                return if self.state == AppState::ConfirmingUndo {
+                    self.handle_undo_confirmation(choice)
+                } else {
+                    self.handle_confirmation(choice)
+                };
             }
             FtuiKeyCode::Escape => {
-                return self.handle_confirmation(ConfirmChoice::No);
+                return if self.state == AppState::ConfirmingUndo {
+                    self.handle_undo_confirmation(ConfirmChoice::No)
+                } else {
+                    self.handle_confirmation(ConfirmChoice::No)
+                };
             }
             _ => {}
         }
         FtuiCmd::none()
+    }
+
+    fn handle_ftui_undo_key(&mut self, key: FtuiKeyEvent) -> FtuiCmd<Msg> {
+        if matches!(key.code, FtuiKeyCode::Escape | FtuiKeyCode::Char('U'))
+            || self.key_bindings.is_quit(&key)
+        {
+            return self.handle_msg(Msg::CloseUndo);
+        }
+        if self.key_bindings.is_next(&key) {
+            return self.handle_msg(Msg::CursorDown);
+        }
+        if self.key_bindings.is_prev(&key) {
+            return self.handle_msg(Msg::CursorUp);
+        }
+        match key.code {
+            FtuiKeyCode::Home => self.handle_msg(Msg::CursorHome),
+            FtuiKeyCode::End => self.handle_msg(Msg::CursorEnd),
+            FtuiKeyCode::PageUp => self.handle_msg(Msg::PageUp),
+            FtuiKeyCode::PageDown => self.handle_msg(Msg::PageDown),
+            FtuiKeyCode::Char('r') => self.handle_msg(Msg::RequestUndoRefresh),
+            FtuiKeyCode::Char('[') => {
+                self.scroll_undo_details(false);
+                FtuiCmd::none()
+            }
+            FtuiKeyCode::Char(']') => {
+                self.scroll_undo_details(true);
+                FtuiCmd::none()
+            }
+            FtuiKeyCode::Enter | FtuiKeyCode::Char('e') => {
+                self.handle_msg(Msg::ShowUndoConfirmation)
+            }
+            _ => FtuiCmd::none(),
+        }
+    }
+
+    fn handle_ftui_pressure_key(&mut self, key: FtuiKeyEvent) -> FtuiCmd<Msg> {
+        if matches!(key.code, FtuiKeyCode::Escape | FtuiKeyCode::Char('P'))
+            || self.key_bindings.is_quit(&key)
+        {
+            return self.handle_msg(Msg::ClosePressure);
+        }
+        if self.key_bindings.is_next(&key) {
+            return self.handle_msg(Msg::CursorDown);
+        }
+        if self.key_bindings.is_prev(&key) {
+            return self.handle_msg(Msg::CursorUp);
+        }
+        match key.code {
+            FtuiKeyCode::Home => self.handle_msg(Msg::CursorHome),
+            FtuiKeyCode::End => self.handle_msg(Msg::CursorEnd),
+            FtuiKeyCode::PageUp => self.handle_msg(Msg::PageUp),
+            FtuiKeyCode::PageDown => self.handle_msg(Msg::PageDown),
+            FtuiKeyCode::Enter => self.handle_msg(Msg::FilterPressureUnit),
+            FtuiKeyCode::Char('c') => self.handle_msg(Msg::ClearPressureFilter),
+            FtuiKeyCode::Char('r') => self.handle_msg(Msg::RequestRefresh),
+            FtuiKeyCode::Char('[') => {
+                self.scroll_pressure_details(false);
+                FtuiCmd::none()
+            }
+            FtuiKeyCode::Char(']') => {
+                self.scroll_pressure_details(true);
+                FtuiCmd::none()
+            }
+            _ => FtuiCmd::none(),
+        }
     }
 
     fn handle_ftui_help_key(&mut self, key: FtuiKeyEvent) -> FtuiCmd<Msg> {
@@ -1267,6 +2074,334 @@ impl App {
             );
         }
         FtuiCmd::none()
+    }
+
+    fn pressure_detail_lines(&self, width: u16) -> Vec<FtuiLine> {
+        let style = self.theme.stylesheet().get_or_default("border.normal");
+        let details = if let Some(unit) = self.selected_pressure_unit() {
+            let mut lines = vec![unit.summary.clone()];
+            if unit.member_pids.is_empty() {
+                lines.push(
+                    "No candidate rows from this workload are displayed; filtering is unavailable."
+                        .to_string(),
+                );
+            }
+            lines.extend(unit.details.iter().cloned());
+            lines
+        } else if let Some(overview) = &self.pressure {
+            overview.details.clone()
+        } else {
+            vec!["Host pressure observations are unavailable for this snapshot. Refresh to collect a new scan.".to_string()]
+        };
+        details
+            .into_iter()
+            .flat_map(|detail| {
+                let text: String = detail
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect();
+                FtuiLine::from_spans([FtuiSpan::styled(text, style)])
+                    .wrap(width as usize, WrapMode::WordChar)
+            })
+            .collect()
+    }
+
+    fn render_pressure_panel(&self, area: Rect, frame: &mut FtuiFrame) {
+        let sheet = self.theme.stylesheet();
+        let normal = sheet.get_or_default("border.normal");
+        let heading = sheet.get_or_default("table.header");
+        let selected = sheet.get_or_default("table.selected");
+        let block = super::widgets::panel_block()
+            .title(" Pressure and responsible workloads ")
+            .border_style(normal);
+        let inner = block.inner(area);
+        block.render(area, frame);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let clean = |text: &str| -> String {
+            text.chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect()
+        };
+        let line = |text: String, style| FtuiLine::from_spans([FtuiSpan::styled(text, style)]);
+        let mut lines = vec![line(
+            if inner.width >= 76 {
+                "j/k browse  [/] details  Enter filter  c clear filter  r refresh  P/Esc close"
+                    .to_string()
+            } else {
+                "j/k browse | [/] details | Enter filter | c clear | Esc close".to_string()
+            },
+            heading,
+        )];
+        let units = self
+            .pressure
+            .as_ref()
+            .map_or(&[][..], |overview| overview.units.as_slice());
+        let entries = units.len().saturating_add(1);
+        let visible = ((inner.height as usize).saturating_sub(5) / 3)
+            .clamp(1, 7)
+            .min(entries);
+        let start = self
+            .pressure_cursor
+            .saturating_sub(visible.saturating_sub(1));
+        let end = start.saturating_add(visible).min(entries);
+        lines.push(line(
+            format!("Host and workloads {}-{} of {}", start + 1, end, entries),
+            heading,
+        ));
+        for index in start..end {
+            let label = if index == 0 {
+                "Host pressure".to_string()
+            } else {
+                let unit = &units[index - 1];
+                format!(
+                    "{} ({} candidate rows)",
+                    clean(&unit.label),
+                    unit.member_pids.len()
+                )
+            };
+            lines.push(line(
+                format!(
+                    "{} {}",
+                    if index == self.pressure_cursor {
+                        ">"
+                    } else {
+                        " "
+                    },
+                    label
+                ),
+                if index == self.pressure_cursor {
+                    selected
+                } else {
+                    normal
+                },
+            ));
+        }
+        let title = self
+            .selected_pressure_unit()
+            .map_or("Host pressure", |unit| unit.label.as_str());
+        lines.push(line(format!("Details: {}", clean(title)), heading));
+        let details = self.pressure_detail_lines(inner.width);
+        let offset = self
+            .pressure_detail_offset
+            .min(details.len().saturating_sub(1));
+        let shown = (inner.height as usize).saturating_sub(lines.len() + 1);
+        lines.push(line(
+            format!(
+                "Lines {}-{} of {}  ([/] scroll)",
+                usize::from(!details.is_empty()) + offset,
+                offset.saturating_add(shown).min(details.len()),
+                details.len()
+            ),
+            heading,
+        ));
+        lines.extend(details.into_iter().skip(offset).take(shown));
+        let text: FtuiText = lines.into_iter().collect();
+        FtuiParagraph::new(text).render(inner, frame);
+    }
+
+    fn undo_detail_lines(&self, width: u16) -> Vec<FtuiLine> {
+        let normal = self.theme.stylesheet().get_or_default("border.normal");
+        let warning = self.theme.class("status.warning");
+        let mut details = Vec::new();
+        if let Some(batch) = self.selected_undo_batch() {
+            if let Some(reason) = self.undo_block_reason(batch) {
+                details.push((format!("Restoration unavailable: {reason}"), warning));
+            }
+            details.extend(batch.details.iter().cloned().map(|detail| (detail, normal)));
+        }
+        if let Some(error) = &self.undo_error {
+            details.push((format!("Inspection/restoration error: {error}"), warning));
+        }
+        if let Some(overview) = &self.undo_overview {
+            details.extend(overview.notes.iter().cloned().map(|note| (note, warning)));
+        }
+        details
+            .into_iter()
+            .flat_map(|(detail, style)| {
+                let text: String = detail
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect();
+                FtuiLine::from_spans([FtuiSpan::styled(text, style)])
+                    .wrap(width as usize, WrapMode::WordChar)
+            })
+            .collect()
+    }
+
+    fn render_undo_panel(&self, area: Rect, frame: &mut FtuiFrame) {
+        let sheet = self.theme.stylesheet();
+        let block = super::widgets::panel_block()
+            .title(" Undo recorded controls ")
+            .border_style(sheet.get_or_default("border.normal"));
+        let inner = block.inner(area);
+        block.render(area, frame);
+        if inner.height == 0 || inner.width == 0 {
+            return;
+        }
+        let normal = sheet.get_or_default("border.normal");
+        let heading = sheet.get_or_default("table.header");
+        let selected = sheet.get_or_default("table.selected");
+        let warning = self.theme.class("status.warning");
+        let clean = |text: &str| -> String {
+            text.chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .collect()
+        };
+        let line = |text: String, style| FtuiLine::from_spans([FtuiSpan::styled(text, style)]);
+        let mut lines = vec![line(
+            if inner.width >= 76 {
+                "j/k batch  [/] details  Enter/e restore  r reload  U/Esc/q close".to_string()
+            } else {
+                "j/k batch | [/] details | Enter restore | Esc close".to_string()
+            },
+            heading,
+        )];
+        if let Some(reason) = self
+            .undo_overview
+            .as_ref()
+            .and_then(|overview| overview.read_only_reason.as_ref())
+        {
+            lines.push(line(format!("Read only: {}", clean(reason)), warning));
+        }
+        if let Some(error) = &self.undo_error {
+            lines.push(line(
+                format!("Cannot use saved controls: {}", clean(error)),
+                warning,
+            ));
+        }
+        if let Some(outcome) = &self.undo_result {
+            lines.push(line(
+                format!(
+                    "{} restored; {} pending. {}",
+                    outcome.restored,
+                    outcome.remaining,
+                    clean(&outcome.summary)
+                ),
+                if outcome.error.is_some() {
+                    warning
+                } else {
+                    heading
+                },
+            ));
+            if let Some(error) = &outcome.error {
+                lines.push(line(
+                    format!("Restoration stopped: {}", clean(error)),
+                    warning,
+                ));
+            }
+        }
+        match self.operation {
+            PendingOperation::LoadingUndo(_) => lines.push(line(
+                "Loading persisted control batches...".to_string(),
+                heading,
+            )),
+            PendingOperation::RestoringUndo(_) => lines.push(line(
+                "Restoring the confirmed batch; waiting for persisted results...".to_string(),
+                heading,
+            )),
+            _ => {}
+        }
+        let batches = self
+            .undo_overview
+            .as_ref()
+            .map_or(&[][..], |overview| overview.batches.as_slice());
+        if batches.is_empty() {
+            lines.push(FtuiLine::default());
+            lines.push(line(
+                if self.undo_overview.is_some() {
+                    "No durable control batches recorded in this TUI session.".to_string()
+                } else {
+                    "Saved controls will appear after inspection completes.".to_string()
+                },
+                normal,
+            ));
+            lines.push(line(
+                "Only recorded reversible controls can be restored here.".to_string(),
+                normal,
+            ));
+        } else {
+            let available = (inner.height as usize).saturating_sub(lines.len());
+            let visible = (available / 3).clamp(1, 8).min(batches.len());
+            let start = self.undo_cursor.saturating_sub(visible.saturating_sub(1));
+            let end = (start + visible).min(batches.len());
+            lines.push(line(
+                format!("Saved batches {}-{} of {}", start + 1, end, batches.len()),
+                heading,
+            ));
+            for (index, batch) in batches.iter().enumerate().take(end).skip(start) {
+                let state = if batch.blocked_reason.is_some() {
+                    "unavailable".to_string()
+                } else if batch.pending > 0 {
+                    format!("{} pending", batch.pending)
+                } else if batch.settled > 0 {
+                    "settled".to_string()
+                } else if batch.unsupported > 0 {
+                    "unsupported".to_string()
+                } else {
+                    "no receipts".to_string()
+                };
+                lines.push(line(
+                    format!(
+                        "{} {}  {}",
+                        if index == self.undo_cursor { ">" } else { " " },
+                        clean(&batch.session_id),
+                        state
+                    ),
+                    if index == self.undo_cursor {
+                        selected
+                    } else {
+                        normal
+                    },
+                ));
+            }
+            if let Some(batch) = self.selected_undo_batch() {
+                lines.push(FtuiLine::default());
+                lines.push(line(
+                    format!("Selected: {}", clean(&batch.session_id)),
+                    heading,
+                ));
+                lines.push(line(
+                    format!(
+                        "Pending {} | Settled {} | Unsupported {} | Unrecorded {}",
+                        batch.pending, batch.settled, batch.unsupported, batch.unrecorded
+                    ),
+                    normal,
+                ));
+                if !batch.created_at.is_empty() {
+                    lines.push(line(
+                        format!("Created: {}", clean(&batch.created_at)),
+                        normal,
+                    ));
+                }
+                let details = self.undo_detail_lines(inner.width);
+                if !details.is_empty() {
+                    let offset = self.undo_detail_offset.min(details.len().saturating_sub(1));
+                    let shown = (inner.height as usize).saturating_sub(lines.len() + 1);
+                    let end = offset.saturating_add(shown).min(details.len());
+                    lines.push(line(
+                        format!(
+                            "Details {}-{} of {}  ([/] scroll)",
+                            offset + 1,
+                            end,
+                            details.len()
+                        ),
+                        heading,
+                    ));
+                    lines.extend(details.into_iter().skip(offset).take(shown));
+                }
+            }
+        }
+        if batches.is_empty() {
+            if let Some(overview) = &self.undo_overview {
+                for note in &overview.notes {
+                    lines.push(line(clean(note), warning));
+                }
+            }
+        }
+        let text: FtuiText = lines.into_iter().collect();
+        FtuiParagraph::new(text).render(inner, frame);
     }
 }
 
@@ -1297,21 +2432,75 @@ impl FtuiModel for App {
             return;
         }
 
-        // Compute areas with optional goal-summary header
-        let header_height = self
-            .goal_summary
-            .as_ref()
-            .map(|lines| lines.len().min(4) as u16)
-            .unwrap_or(0);
-        let areas = layout.main_areas_with_header(header_height);
+        if matches!(
+            self.state,
+            AppState::Undo | AppState::ConfirmingUndo | AppState::Pressure
+        ) {
+            let panel_area = Rect::new(
+                full_area.x,
+                full_area.y,
+                full_area.width,
+                full_area.height.saturating_sub(1),
+            );
+            if self.state == AppState::Pressure {
+                self.render_pressure_panel(panel_area, frame);
+            } else {
+                self.render_undo_panel(panel_area, frame);
+            }
+            let mut status = StatusBar::new().theme(&self.theme);
+            if let Some(message) = &self.status_message {
+                status = status.message(message);
+            }
+            status.render_ftui(
+                Rect::new(0, full_area.height.saturating_sub(1), full_area.width, 1),
+                frame,
+            );
+            if self.state == AppState::ConfirmingUndo {
+                if let Some(batch) = &self.undo_confirmation {
+                    let message = format!(
+                        "Restore original values for {} pending control(s) in {}?\n\nAlready settled and unsupported records will not be replayed. Restoration stops on the first refusal or failure.",
+                        batch.pending, batch.session_id
+                    );
+                    ConfirmDialog::new()
+                        .title("Restore Recorded Controls")
+                        .message(&message)
+                        .labels("Restore controls", "Cancel")
+                        .theme(&self.theme)
+                        .render_view(layout.popup_area(80, 55), frame, &self.confirm_dialog);
+                }
+            }
+            if self.command_palette.is_visible() {
+                self.command_palette.render(full_area, frame);
+            }
+            return;
+        }
 
-        // ── Header (goal summary) ──────────────────────────────────────
-        if let (Some(header_area), Some(lines)) = (areas.header, &self.goal_summary) {
-            for (i, line) in lines.iter().enumerate() {
+        // Pressure and goal observations always belong to the same displayed scan.
+        let mut header_lines: Vec<String> = self
+            .pressure
+            .as_ref()
+            .into_iter()
+            .flat_map(|overview| overview.header.iter().take(2).cloned())
+            .collect();
+        if let Some(label) = &self.pressure_filter_label {
+            header_lines.push(format!("Workload filter: {label}  [c clear | P inspect]"));
+        }
+        if let Some(lines) = &self.goal_summary {
+            header_lines.extend(lines.iter().take(4).cloned());
+        }
+        let areas = layout.main_areas_with_header(header_lines.len() as u16);
+
+        // ── Header (pressure, active workload, and goal summary) ────────
+        if let Some(header_area) = areas.header {
+            for (i, line) in header_lines.iter().enumerate() {
                 if i as u16 >= header_area.height {
                     break;
                 }
-                draw_ftui_text(frame, header_area.x, header_area.y + i as u16, line);
+                let line: String = line
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .collect();
+                draw_ftui_text(frame, header_area.x, header_area.y + i as u16, &line);
             }
         }
 
@@ -1330,7 +2519,8 @@ impl FtuiModel for App {
         if self.detail_visible {
             if let Some(detail_area) = areas.detail {
                 let current_row = self.process_table.current_row();
-                let selected = current_row.map(|r| r.selected).unwrap_or(false);
+                let selected =
+                    current_row.is_some_and(|row| self.process_table.selected.contains(&row.pid));
                 ProcessDetail::new()
                     .theme(&self.theme)
                     .row(current_row, selected)
@@ -1352,9 +2542,11 @@ impl FtuiModel for App {
 
         // ── Status bar ─────────────────────────────────────────────────
         let status_mode = match self.state {
-            AppState::Normal | AppState::Quitting => StatusMode::Normal,
+            AppState::Normal | AppState::Quitting | AppState::Undo | AppState::Pressure => {
+                StatusMode::Normal
+            }
             AppState::Searching => StatusMode::Searching,
-            AppState::Confirming => StatusMode::Confirming,
+            AppState::Confirming | AppState::ConfirmingUndo => StatusMode::Confirming,
             AppState::Help => StatusMode::Help,
         };
         let mut status_bar = StatusBar::new()
@@ -1382,14 +2574,47 @@ impl FtuiModel for App {
         // Confirmation dialog (centered popup)
         if self.state == AppState::Confirming {
             let popup_area = layout.popup_area(50, 30);
-            let msg = format!(
-                "Execute actions on {} selected process(es)?",
-                self.process_table.selected_count()
-            );
+            let selected_count = self
+                .confirmation_selection
+                .as_ref()
+                .map_or(0, |selection| selection.pids.len());
+            let spare_count = self
+                .confirmation_selection
+                .as_ref()
+                .map_or(0, |selection| selection.explicitly_spared.len());
+            let (title, msg, confirm_label) = if selected_count == 0 {
+                (
+                    "Save Feedback",
+                    format!(
+                        "Remember your spare decisions for {} process(es) in future scans?",
+                        spare_count
+                    ),
+                    "Save feedback",
+                )
+            } else if spare_count > 0 {
+                (
+                    "Confirm Execution",
+                    format!(
+                        "Execute actions on {} selected process(es) and remember {} spare decision(s)?",
+                        selected_count, spare_count
+                    ),
+                    "Yes",
+                )
+            } else {
+                (
+                    "Confirm Execution",
+                    format!(
+                        "Execute actions on {} selected process(es)?",
+                        selected_count
+                    ),
+                    "Yes",
+                )
+            };
             ConfirmDialog::new()
                 .theme(&self.theme)
-                .title("Confirm Execution")
+                .title(title)
                 .message(&msg)
+                .labels(confirm_label, "No")
                 .render_view(popup_area, frame, &self.confirm_dialog);
         }
 
@@ -1728,13 +2953,205 @@ mod tests {
     fn complete_execution_fixture(app: &mut App, result: Result<ExecutionOutcome, String>) {
         app.process_table.set_rows(vec![make_row(42)]);
         app.process_table.select_all();
-        app.set_execute_op(Arc::new(move |pids| {
+        app.set_execute_op(Arc::new(move |pids, explicit, spares| {
             assert_eq!(pids, vec![42]);
+            assert!(explicit.is_empty());
+            assert!(spares.is_empty());
             result.clone()
         }));
         let request = confirmed_request(app);
         let run = deferred_task(<App as FtuiModel>::update(app, request));
         <App as FtuiModel>::update(app, run());
+    }
+
+    #[test]
+    fn spare_only_feedback_is_cancelable_and_uses_its_confirmed_snapshot_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut app = App::new();
+        let mut row = make_row(42);
+        row.classification = "KILL".to_string();
+        app.process_table.set_rows(vec![row]);
+        <App as FtuiModel>::update(&mut app, Msg::SelectRecommended);
+        <App as FtuiModel>::update(&mut app, Msg::ToggleSelection);
+        assert!(app.process_table.get_selected().is_empty());
+        assert_eq!(app.process_table.get_explicitly_spared(), vec![42]);
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_e = Arc::clone(&calls);
+        app.set_execute_op(Arc::new(move |pids, explicit, spares| {
+            assert!(pids.is_empty(), "saving spares must not invent an action");
+            assert!(explicit.is_empty());
+            assert_eq!(spares, vec![42]);
+            calls_e.fetch_add(1, Ordering::SeqCst);
+            Ok(ExecutionOutcome {
+                mode: Some("feedback".to_string()),
+                ..ExecutionOutcome::default()
+            })
+        }));
+
+        <App as FtuiModel>::update(
+            &mut app,
+            Msg::KeyPressed(FtuiKeyEvent::new(FtuiKeyCode::Char('e'))),
+        );
+        assert_eq!(app.state, AppState::Confirming);
+        assert_eq!(app.confirm_dialog.selected, ConfirmChoice::No);
+        assert!(app.status_message.as_deref().unwrap().contains("spare"));
+        let cancelled = <App as FtuiModel>::update(
+            &mut app,
+            Msg::KeyPressed(FtuiKeyEvent::new(FtuiKeyCode::Enter)),
+        );
+        assert!(matches!(cancelled, FtuiCmd::None));
+        assert_eq!(app.state, AppState::Normal);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let request = confirmed_request(&mut app);
+        // Selection can change before the queued task request is delivered; the
+        // explicit confirmation still applies only to its frozen spare decision.
+        <App as FtuiModel>::update(&mut app, Msg::SelectAll);
+        assert_eq!(app.process_table.get_selected(), vec![42]);
+        assert!(app.process_table.get_explicitly_spared().is_empty());
+        let save = deferred_task(<App as FtuiModel>::update(&mut app, request.clone()));
+        for message in [Msg::RequestRefresh, Msg::ToggleSelection, request.clone()] {
+            assert!(matches!(
+                <App as FtuiModel>::update(&mut app, message),
+                FtuiCmd::None
+            ));
+        }
+        <App as FtuiModel>::update(&mut app, save());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(app.operation, PendingOperation::Idle);
+        assert_eq!(
+            app.status_message.as_deref(),
+            Some("Spare decisions saved for future scans")
+        );
+        assert!(app.process_table.get_explicitly_spared().is_empty());
+        assert!(app.process_table.get_selected().is_empty());
+        assert!(matches!(
+            <App as FtuiModel>::update(&mut app, request),
+            FtuiCmd::None
+        ));
+        <App as FtuiModel>::update(
+            &mut app,
+            Msg::KeyPressed(FtuiKeyEvent::new(FtuiKeyCode::Char('e'))),
+        );
+        assert_eq!(app.state, AppState::Normal);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn mixed_confirmation_separates_default_actions_explicit_kills_and_spares() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut app = App::new();
+        let rows = [(42, 90), (99, 80), (100, 70)]
+            .into_iter()
+            .map(|(pid, score)| {
+                let mut row = make_row(pid);
+                row.score = score;
+                row.classification = "KILL".to_string();
+                row
+            })
+            .collect();
+        app.process_table.set_rows(rows);
+        <App as FtuiModel>::update(&mut app, Msg::SelectRecommended);
+        <App as FtuiModel>::update(&mut app, Msg::ToggleSelection); // Spare 42.
+        <App as FtuiModel>::update(&mut app, Msg::CursorDown);
+        <App as FtuiModel>::update(&mut app, Msg::ToggleSelection);
+        <App as FtuiModel>::update(&mut app, Msg::ToggleSelection); // Explicit kill 99.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_e = Arc::clone(&calls);
+        app.set_execute_op(Arc::new(move |mut pids, explicit, spares| {
+            pids.sort_unstable();
+            assert_eq!(pids, vec![99, 100]);
+            assert_eq!(explicit, vec![99], "default acceptance is not a verdict");
+            assert_eq!(spares, vec![42]);
+            calls_e.fetch_add(1, Ordering::SeqCst);
+            Ok(ExecutionOutcome {
+                attempted: 2,
+                succeeded: 2,
+                ..ExecutionOutcome::default()
+            })
+        }));
+        let request = confirmed_request(&mut app);
+        <App as FtuiModel>::update(&mut app, Msg::DeselectAll);
+        let execute = deferred_task(<App as FtuiModel>::update(&mut app, request));
+        <App as FtuiModel>::update(&mut app, execute());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(app.process_table.get_explicitly_spared().is_empty());
+        assert!(app.process_table.get_explicitly_selected().is_empty());
+    }
+
+    #[test]
+    fn spare_feedback_previews_do_not_claim_to_save_labels_or_a_plan() {
+        for (mode, expected) in [
+            (
+                "feedback_dry_run",
+                "Spare feedback preview (dry_run): no decisions saved",
+            ),
+            (
+                "feedback_shadow",
+                "Spare feedback preview (shadow): no decisions saved",
+            ),
+        ] {
+            let mut app = App::new();
+            app.process_table.set_rows(vec![make_row(42)]);
+            <App as FtuiModel>::update(&mut app, Msg::SelectAll);
+            <App as FtuiModel>::update(&mut app, Msg::ToggleSelection);
+            app.set_execute_op(Arc::new(move |pids, explicit, spares| {
+                assert!(pids.is_empty());
+                assert!(explicit.is_empty());
+                assert_eq!(spares, vec![42]);
+                Ok(ExecutionOutcome {
+                    mode: Some(mode.to_string()),
+                    ..ExecutionOutcome::default()
+                })
+            }));
+            let request = confirmed_request(&mut app);
+            let preview = deferred_task(<App as FtuiModel>::update(&mut app, request));
+            <App as FtuiModel>::update(&mut app, preview());
+            assert_eq!(app.status_message.as_deref(), Some(expected));
+            assert!(app.process_table.get_explicitly_spared().is_empty());
+            assert_eq!(app.operation, PendingOperation::Idle);
+        }
+    }
+
+    #[test]
+    fn refresh_discards_spare_judgments_and_their_confirmed_request() {
+        let mut app = App::new();
+        app.process_table.set_rows(vec![make_row(42)]);
+        <App as FtuiModel>::update(&mut app, Msg::SelectAll);
+        <App as FtuiModel>::update(&mut app, Msg::ToggleSelection);
+        let stale = confirmed_request(&mut app);
+        app.set_execute_op(Arc::new(|_, _, _| {
+            panic!("a refreshed scan must not reuse a prior spare judgment")
+        }));
+        app.set_refresh_op(Arc::new(|| {
+            let mut replacement = make_row(42);
+            replacement.command = "replacement incarnation".to_string();
+            Ok(RefreshOutcome {
+                rows: vec![replacement],
+                ..RefreshOutcome::default()
+            })
+        }));
+        let refresh = deferred_task(<App as FtuiModel>::update(&mut app, Msg::RequestRefresh));
+        assert!(app.process_table.get_explicitly_spared().is_empty());
+        assert!(matches!(
+            <App as FtuiModel>::update(&mut app, stale.clone()),
+            FtuiCmd::None
+        ));
+        <App as FtuiModel>::update(&mut app, refresh());
+        assert_eq!(app.process_table.rows[0].command, "replacement incarnation");
+        assert!(app.process_table.get_explicitly_spared().is_empty());
+        assert!(matches!(
+            <App as FtuiModel>::update(&mut app, stale),
+            FtuiCmd::None
+        ));
+        <App as FtuiModel>::update(
+            &mut app,
+            Msg::KeyPressed(FtuiKeyEvent::new(FtuiKeyCode::Char('e'))),
+        );
+        assert_eq!(app.state, AppState::Normal);
     }
 
     #[test]
@@ -1749,11 +3166,34 @@ mod tests {
     #[test]
     fn test_refresh_complete_ok() {
         let mut app = App::new();
-        app.set_refresh_op(Arc::new(|| Ok(vec![make_row(99)])));
+        app.set_refresh_op(Arc::new(|| {
+            Ok(RefreshOutcome {
+                rows: vec![make_row(99)],
+                ..RefreshOutcome::default()
+            })
+        }));
         let refresh = deferred_task(<App as FtuiModel>::update(&mut app, Msg::RequestRefresh));
         <App as FtuiModel>::update(&mut app, refresh());
         assert_eq!(app.process_table.rows.len(), 1);
         assert!(app.status_message.as_deref().unwrap().contains("refreshed"));
+    }
+
+    #[test]
+    fn partial_refresh_keeps_rows_and_reports_the_missing_decision() {
+        let mut app = App::new();
+        app.set_refresh_op(Arc::new(|| {
+            Ok(RefreshOutcome {
+                decision_warning: Some(
+                    "Incomplete decisions (1 skipped). PID 316: invalid loss".into(),
+                ),
+                rows: vec![make_row(99)],
+                ..RefreshOutcome::default()
+            })
+        }));
+        let refresh = deferred_task(<App as FtuiModel>::update(&mut app, Msg::RequestRefresh));
+        <App as FtuiModel>::update(&mut app, refresh());
+        assert_eq!(app.process_table.rows[0].pid, 99);
+        assert!(app.status_message.as_deref().unwrap().contains("PID 316"));
     }
 
     #[test]
@@ -1763,6 +3203,56 @@ mod tests {
         let refresh = deferred_task(<App as FtuiModel>::update(&mut app, Msg::RequestRefresh));
         <App as FtuiModel>::update(&mut app, refresh());
         assert!(app.status_message.as_deref().unwrap().contains("failed"));
+    }
+
+    #[test]
+    fn refresh_replaces_goal_forecast_and_selection_with_the_same_scan() {
+        let kill_row = |pid| {
+            let mut row = make_row(pid);
+            row.classification = "KILL".to_string();
+            row
+        };
+        let mut app = App::new();
+        app.replace_processes(RefreshOutcome {
+            decision_warning: None,
+            rows: vec![kill_row(42), kill_row(99)],
+            pressure: None,
+            goal_summary: Some(vec!["old forecast".to_string()]),
+            goal_selection: Some([(42, 0)].into()),
+        });
+        <App as FtuiModel>::update(&mut app, Msg::SelectRecommended);
+        assert_eq!(app.process_table.get_selected(), vec![42]);
+        app.set_refresh_op(Arc::new(move || {
+            Ok(RefreshOutcome {
+                decision_warning: None,
+                rows: vec![kill_row(42), kill_row(99)],
+                pressure: None,
+                goal_summary: Some(vec!["new forecast".to_string()]),
+                goal_selection: Some([(99, 0)].into()),
+            })
+        }));
+        let refresh = deferred_task(<App as FtuiModel>::update(&mut app, Msg::RequestRefresh));
+        let completed = refresh();
+        assert_eq!(app.goal_summary.as_ref().unwrap(), &["old forecast"]);
+        assert_eq!(app.process_table.selected_count(), 0);
+        <App as FtuiModel>::update(&mut app, completed);
+        assert_eq!(app.goal_summary.as_ref().unwrap(), &["new forecast"]);
+        assert_eq!(app.process_table.selected_count(), 0);
+        <App as FtuiModel>::update(&mut app, Msg::SelectRecommended);
+        assert_eq!(app.process_table.get_selected(), vec![99]);
+        <App as FtuiModel>::update(
+            &mut app,
+            Msg::RefreshComplete {
+                ticket: 0,
+                result: Ok(RefreshOutcome::default()),
+            },
+        );
+        assert_eq!(app.goal_summary.as_ref().unwrap(), &["new forecast"]);
+        assert_eq!(app.process_table.get_selected(), vec![99]);
+        <App as FtuiModel>::update(&mut app, Msg::ProcessesScanned(vec![kill_row(42)]));
+        assert!(app.goal_summary.is_none());
+        assert!(app.process_table.goal_selection().is_none());
+        assert_eq!(app.process_table.selected_count(), 0);
     }
 
     #[test]
@@ -1869,12 +3359,17 @@ mod tests {
             *cache_r.lock().unwrap() = after_r.clone();
             let mut row = make_row(42);
             row.command = "replacement incarnation".to_string();
-            Ok(vec![row])
+            Ok(RefreshOutcome {
+                rows: vec![row],
+                ..RefreshOutcome::default()
+            })
         }));
         let cache_e = Arc::clone(&cache);
         let executions_e = Arc::clone(&executions);
-        app.set_execute_op(Arc::new(move |pids| {
+        app.set_execute_op(Arc::new(move |pids, explicit, spares| {
             assert_eq!(pids, vec![42]);
+            assert!(explicit.is_empty());
+            assert!(spares.is_empty());
             executions_e
                 .lock()
                 .unwrap()
@@ -1952,8 +3447,10 @@ mod tests {
         app.process_table.set_rows(vec![make_row(42)]);
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_e = Arc::clone(&calls);
-        app.set_execute_op(Arc::new(move |pids| {
+        app.set_execute_op(Arc::new(move |pids, explicit, spares| {
             assert_eq!(pids, vec![42]);
+            assert!(explicit.is_empty());
+            assert!(spares.is_empty());
             if calls_e.fetch_add(1, Ordering::SeqCst) == 0 {
                 Err("dispatch callback failure".to_string())
             } else {
@@ -1975,7 +3472,10 @@ mod tests {
             Msg::ConfirmExecute,
             Msg::RefreshComplete {
                 ticket: 0,
-                result: Ok(vec![make_row(99)]),
+                result: Ok(RefreshOutcome {
+                    rows: vec![make_row(99)],
+                    ..RefreshOutcome::default()
+                }),
             },
             Msg::ExecutionComplete {
                 ticket: 0,
@@ -2072,8 +3572,12 @@ mod tests {
         app.process_table.set_rows(vec![make_row(42), make_row(99)]);
         let received = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
         let received_e = Arc::clone(&received);
-        app.set_execute_op(Arc::new(move |pids| {
+        let labels = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+        let labels_e = Arc::clone(&labels);
+        app.set_execute_op(Arc::new(move |pids, explicit, spares| {
             received_e.lock().unwrap().push(pids);
+            labels_e.lock().unwrap().push(explicit);
+            assert!(spares.is_empty());
             Ok(ExecutionOutcome {
                 mode: Some("dry_run".to_string()),
                 attempted: 1,
@@ -2091,7 +3595,8 @@ mod tests {
         assert_ne!(app.process_table.get_selected(), confirmed);
         let execute = deferred_task(<App as FtuiModel>::update(&mut app, request));
         <App as FtuiModel>::update(&mut app, execute());
-        assert_eq!(*received.lock().unwrap(), vec![confirmed]);
+        assert_eq!(*received.lock().unwrap(), vec![confirmed.clone()]);
+        assert_eq!(*labels.lock().unwrap(), vec![confirmed]);
 
         <App as FtuiModel>::update(&mut app, Msg::ProcessesScanned(vec![make_row(42)]));
         <App as FtuiModel>::update(&mut app, Msg::SelectAll);
@@ -2110,6 +3615,7 @@ mod tests {
         let execute = deferred_task(<App as FtuiModel>::update(&mut app, fresh));
         <App as FtuiModel>::update(&mut app, execute());
         assert_eq!(received.lock().unwrap()[1], vec![42]);
+        assert!(labels.lock().unwrap()[1].is_empty());
         assert_eq!(app.operation, PendingOperation::Idle);
     }
 

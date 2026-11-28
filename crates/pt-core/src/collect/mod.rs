@@ -28,6 +28,10 @@ pub mod container;
 pub mod cpu_capacity;
 #[cfg(target_os = "linux")]
 mod deep_scan;
+pub mod disk;
+pub mod duplicates;
+#[cfg(target_os = "linux")]
+pub(crate) mod fuse_transport;
 #[cfg(target_os = "linux")]
 pub mod gpu;
 pub mod incremental;
@@ -37,14 +41,20 @@ pub mod lineage_collector;
 pub mod network;
 #[cfg(target_os = "linux")]
 pub mod network_resource_collector;
+pub mod pipe_liveness;
 pub mod pressure;
+#[cfg(any(target_os = "macos", test))]
+mod pressure_macos;
 #[cfg(target_os = "linux")]
 pub mod prober;
 pub mod proc_parsers;
+#[cfg(target_os = "linux")]
+pub(crate) mod procfs;
 pub mod protected;
 pub mod provenance_continuity;
 mod quick_scan;
 pub mod resource_collector;
+pub mod responsible_units;
 pub mod shared_resource_graph;
 pub mod systemd;
 #[cfg(target_os = "linux")]
@@ -55,7 +65,7 @@ mod types;
 pub mod user_intent;
 pub mod workspace_resolver;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
 pub mod macos;
 
 #[cfg(test)]
@@ -63,13 +73,14 @@ mod real_tests;
 
 #[cfg(target_os = "linux")]
 pub use deep_scan::{
-    deep_scan, DeepScanError, DeepScanMetadata, DeepScanOptions, DeepScanRecord, DeepScanResult,
+    deep_scan, deep_scan_with_budget, run_deep_scan_worker, DeepScanCollection, DeepScanError,
+    DeepScanMetadata, DeepScanOptions, DeepScanRecord, DeepScanResult, DeepScanStage,
 };
 #[cfg(target_os = "linux")]
 pub use network::{
     collect_network_info, parse_proc_net_tcp, parse_proc_net_udp, parse_proc_net_unix, ListenPort,
-    NetworkInfo, NetworkSnapshot, SocketCounts, TcpConnection, TcpState, UdpSocket, UnixSocket,
-    UnixSocketState, UnixSocketType,
+    NetworkInfo, NetworkObservation, NetworkSnapshot, SocketCounts, TcpConnection, TcpState,
+    UdpSocket, UnixSocket, UnixSocketState, UnixSocketType,
 };
 #[cfg(target_os = "linux")]
 pub use prober::{ProbeResult, Prober, ProberConfig};
@@ -89,7 +100,8 @@ pub use provenance_continuity::{
     ProvenanceDelta, ResourceChange,
 };
 pub use quick_scan::{
-    parse_ps_output_synthetic_linux, quick_scan, QuickScanError, QuickScanOptions,
+    parse_ps_output_synthetic_linux, quick_scan, scan_explanation_population, QuickScanError,
+    QuickScanOptions,
 };
 pub use resource_collector::collect_local_resource_evidence;
 pub use shared_resource_graph::{BlastRadius, SharedResource, SharedResourceGraph};
@@ -98,7 +110,10 @@ pub use tool_runner::{
     ToolSpec, DEFAULT_BUDGET_MS, DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_MAX_PARALLEL,
     DEFAULT_TIMEOUT_SECS,
 };
-pub use types::{ProcessRecord, ProcessState, ScanMetadata, ScanResult};
+pub use types::{
+    CpuOccupancy, LeaderWait, ProcessActivity, ProcessMemoryUsage, ProcessPressureActivity,
+    ProcessRecord, ProcessState, ScanMetadata, ScanResult, WaitClass,
+};
 
 // Re-export protected filter types
 pub use protected::{
@@ -155,8 +170,8 @@ pub use user_intent::{
 #[cfg(target_os = "linux")]
 pub use gpu::{
     collect_gpu_snapshot, gpu_usage_for_pid, is_nvidia_available, is_rocm_available,
-    total_vram_mib_for_pid, GpuDetectionSource, GpuDevice, GpuError, GpuProvenance, GpuSnapshot,
-    GpuType, ProcessGpuUsage,
+    total_vram_mib_for_pid, GpuDetectionSource, GpuDevice, GpuDeviceHandle, GpuError,
+    GpuProvenance, GpuQueryStatus, GpuSnapshot, GpuType, ProcessGpuEvidence, ProcessGpuUsage,
 };
 
 // Re-export lineage collector types
@@ -166,8 +181,10 @@ pub use lineage_collector::collect_lineage_for_pid;
 // Re-export network resource collector types
 #[cfg(target_os = "linux")]
 pub use network_resource_collector::{
-    collect_fd_ipc_resources, collect_listener_resources, collect_listener_resources_from,
-    detect_listener_conflicts,
+    collect_fd_ipc_resources, collect_fd_ipc_resources_with_diagnostics,
+    collect_listener_resources, collect_listener_resources_from,
+    collect_listener_resources_from_checked, collect_listener_resources_with_diagnostics,
+    detect_listener_conflicts, FdIpcResources, ListenerResources,
 };
 
 // Re-export workspace resolver types
@@ -185,7 +202,8 @@ pub use incremental::{
 #[cfg(target_os = "macos")]
 pub use macos::{
     collect_environ, collect_lsof_info, detect_launchd_service, detect_sip_status, macos_scan,
-    read_bsd_info, read_process_snapshot, LaunchdService, MacBsdInfo, MacOsCapabilities,
+    macos_scan_with_budget, read_bsd_info, read_process_snapshot,
+    run_macos_scan_worker as run_deep_scan_worker, LaunchdService, MacBsdInfo, MacOsCapabilities,
     MacOsNetworkConnection, MacOsPsSnapshot, MacOsScanError, MacOsScanMetadata, MacOsScanOptions,
     MacOsScanRecord, MacOsScanResult, OpenFile, SipStatus,
 };

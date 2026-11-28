@@ -12,6 +12,7 @@
 //! D-state processes may ignore SIGKILL while waiting on kernel I/O. The planner
 //! marks any kill-like actions as low-confidence and surfaces diagnostics.
 
+use crate::action::supervisor::SystemdUserServiceBinding;
 use crate::collect::ProcessState;
 use crate::config::Policy;
 use crate::decision::{Action, DecisionOutcome, SprtBoundary};
@@ -43,6 +44,10 @@ pub struct DecisionCandidate {
     pub parent_identity: Option<ProcessIdentity>,
     /// D-state diagnostics if process is in uninterruptible sleep.
     pub d_state_diagnostics: Option<DStateDiagnostics>,
+    /// Observed current-user service route for a non-zombie restart.
+    pub supervisor_restart: Option<SystemdUserServiceBinding>,
+    /// Exact observed leaf-cgroup cap; missing or invalid evidence disables it.
+    pub memory_cap: Option<crate::action::memory_cap::MemoryCapPlan>,
 }
 
 /// Diagnostics for D-state (uninterruptible sleep) processes.
@@ -69,6 +74,71 @@ pub struct Plan {
     pub actions: Vec<PlanAction>,
     pub pre_toggled: Vec<String>,
     pub gates_summary: GatesSummary,
+}
+
+impl Plan {
+    /// Bind a learned cleanup allowance while constructing a new plan, before
+    /// saving or approving it. Execution never invokes this method: saved timing
+    /// remains immutable even when later observations or policy change.
+    pub fn bind_term_grace(&mut self, action_id: &str, grace_ms: u64) -> Result<(), &'static str> {
+        self.bind_term_grace_inner(action_id, grace_ms, None)
+    }
+
+    /// Bind learned timing to the exact NUL-delimited argv observed for this
+    /// incarnation. A later exec must not inherit another command's shorter grace.
+    pub fn bind_term_grace_for_command(
+        &mut self,
+        action_id: &str,
+        grace_ms: u64,
+        command_sha256: &str,
+    ) -> Result<(), &'static str> {
+        self.bind_term_grace_inner(action_id, grace_ms, Some(command_sha256))
+    }
+
+    fn bind_term_grace_inner(
+        &mut self,
+        action_id: &str,
+        grace_ms: u64,
+        command_sha256: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let mut matches = self
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| action.action_id == action_id);
+        let (index, action) = matches
+            .next()
+            .ok_or("kill action is absent from the plan")?;
+        if matches.next().is_some() {
+            return Err("kill action ID is ambiguous in the plan");
+        }
+        let mut updated = action.clone();
+        updated.timeouts.term_grace_ms = Some(grace_ms);
+        updated.timeouts.term_grace_command_sha256 = command_sha256.map(str::to_string);
+        updated.validate_signal_timing()?;
+        updated.action_id = kill_action_id_for(&updated.target, updated.stage, grace_ms);
+        if let Some(command) = command_sha256 {
+            let key = format!("{}:argv_sha256={command}", updated.action_id);
+            updated.action_id = format!("act-{:016x}", fnv1a64(key.as_bytes()));
+        }
+        if self.actions.iter().enumerate().any(|(other_index, other)| {
+            other_index != index && other.action_id == updated.action_id
+        }) {
+            return Err("learned cleanup timing would duplicate another action ID");
+        }
+        // Shorter cleanup never shortens the already planned execution budget.
+        updated.timeouts.execute_ms = updated
+            .timeouts
+            .execute_ms
+            .max(grace_ms.saturating_add(5_000));
+        for selected in &mut self.pre_toggled {
+            if selected == action_id {
+                *selected = updated.action_id.clone();
+            }
+        }
+        self.actions[index] = updated;
+        Ok(())
+    }
 }
 
 /// High-level gate summary for the plan.
@@ -105,6 +175,45 @@ pub struct PlanAction {
     /// D-state diagnostics if targeting a D-state process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub d_state_diagnostics: Option<DStateDiagnostics>,
+    /// Exact user-manager service binding observed during planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_restart: Option<SystemdUserServiceBinding>,
+    /// Bound cgroup identity and exact memory.high bytes observed at planning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_cap: Option<crate::action::memory_cap::MemoryCapPlan>,
+}
+
+impl PlanAction {
+    /// Reject malformed cleanup timing before any action can send a signal.
+    /// Manager restarts and zombie-parent nudges do not use direct TERM grace.
+    pub fn validate_signal_timing(&self) -> Result<(), &'static str> {
+        if let Some(command) = &self.timeouts.term_grace_command_sha256 {
+            if self.timeouts.term_grace_ms.is_none()
+                || self.routing != ActionRouting::Direct
+                || self.target.quality != pt_common::IdentityQuality::Full
+                || command.len() != 64
+                || !command
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err("learned SIGTERM grace requires a full direct target, explicit timing and a lowercase SHA256 command binding");
+            }
+        }
+        if let Some(grace_ms) = self.timeouts.term_grace_ms {
+            if self.action != Action::Kill
+                || !matches!(
+                    self.routing,
+                    ActionRouting::Direct | ActionRouting::DStateLowConfidence
+                )
+                || self.original_zombie_target.is_some()
+                || self.supervisor_restart.is_some()
+            {
+                return Err("SIGTERM grace is only valid for a direct kill action");
+            }
+            crate::config::policy::validate_term_grace_ms(grace_ms)?;
+        }
+        Ok(())
+    }
 }
 
 fn is_direct_routing(routing: &ActionRouting) -> bool {
@@ -121,6 +230,16 @@ pub struct ActionTimeouts {
     pub preflight_ms: u64,
     pub execute_ms: u64,
     pub verify_ms: u64,
+    /// Approved SIGTERM cleanup allowance for kill. Newly generated kill plans
+    /// always record it; older plans retain the runner's five-second default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 300_000))]
+    pub term_grace_ms: Option<u64>,
+    /// Exact NUL-delimited argv digest for a learned cleanup allowance.
+    /// The runner must revalidate it before TERM; fixed and legacy plans omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(regex(pattern = "^[a-f0-9]{64}$"))]
+    pub term_grace_command_sha256: Option<String>,
 }
 
 impl Default for ActionTimeouts {
@@ -129,6 +248,8 @@ impl Default for ActionTimeouts {
             preflight_ms: 2_000,
             execute_ms: 10_000,
             verify_ms: 5_000,
+            term_grace_ms: None,
+            term_grace_command_sha256: None,
         }
     }
 }
@@ -155,6 +276,8 @@ pub enum ActionRouting {
     /// Direct action on the target process.
     #[default]
     Direct,
+    /// Restart through the explicitly recorded current-user service manager.
+    Supervisor,
     /// Zombie: routed to parent process.
     ZombieToParent,
     /// Zombie: routed to supervisor (systemd, docker, etc.).
@@ -220,7 +343,8 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
     let mut blocked_candidates = 0;
 
     for candidate in &bundle.candidates {
-        let blocked = !candidate.blocked_reasons.is_empty();
+        let blocked =
+            !candidate.blocked_reasons.is_empty() || !candidate.identity.can_safely_revalidate();
         if blocked {
             blocked_candidates += 1;
             continue;
@@ -237,10 +361,32 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
             continue;
         }
 
-        // The runner supports Restart only for ZombieToParent routing. An
-        // unsupported direct restart is not an explicit gate refusal; those
-        // candidates were counted above before any executable action is built.
-        if candidate.decision.optimal_action == Action::Restart {
+        // An unsupported restart never becomes executable. A typed binding is
+        // an observation, not authorization; apply revalidates all live gates.
+        let supervisor_restart = candidate
+            .supervisor_restart
+            .as_ref()
+            .filter(|binding| binding.matches_target(&candidate.identity));
+        if candidate.decision.optimal_action == Action::Restart && supervisor_restart.is_none() {
+            continue;
+        }
+
+        let memory_cap = candidate
+            .memory_cap
+            .as_ref()
+            .filter(|cap| cap.validate(&candidate.identity).is_ok());
+        if candidate.decision.optimal_action == Action::CapMemory
+            && (memory_cap.is_none()
+                || !matches!(
+                    candidate.process_state,
+                    Some(
+                        ProcessState::Running
+                            | ProcessState::Sleeping
+                            | ProcessState::Stopped
+                            | ProcessState::Idle
+                    )
+                ))
+        {
             continue;
         }
 
@@ -258,7 +404,28 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
         }
 
         for (action, stage) in action_sequence {
-            let action_id = action_id_for(action, &candidate.identity, stage);
+            let action_id = if action == Action::CapMemory {
+                // A different limit or cgroup observation is a different action,
+                // even when the process incarnation has not changed.
+                let binding = serde_json::to_vec(memory_cap.expect("validated cap binding"))
+                    .expect("memory cap contains serializable integer observations");
+                let key = format!(
+                    "{}:{:016x}",
+                    action_id_for(action, &candidate.identity, stage),
+                    fnv1a64(&binding)
+                );
+                format!("act-{:016x}", fnv1a64(key.as_bytes()))
+            } else if action == Action::Kill {
+                // Cleanup timing is part of the reviewed operation. Changing
+                // policy must not reuse the ID of an earlier approved attempt.
+                kill_action_id_for(
+                    &candidate.identity,
+                    stage,
+                    bundle.policy.signal.term_grace_ms,
+                )
+            } else {
+                action_id_for(action, &candidate.identity, stage)
+            };
             pre_toggled.push(action_id.clone());
 
             let expected_loss = loss_for_action(&candidate.decision, action);
@@ -279,7 +446,7 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
             };
 
             // Determine confidence and routing for D-state
-            let (confidence, routing, d_state_diag) = if is_d_state {
+            let (confidence, mut routing, d_state_diag) = if is_d_state {
                 let confidence = if action == Action::Kill || action == Action::Restart {
                     ActionConfidence::Low
                 } else {
@@ -293,11 +460,32 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
             } else {
                 (ActionConfidence::Normal, ActionRouting::Direct, None)
             };
+            if action == Action::Restart && supervisor_restart.is_some() {
+                routing = ActionRouting::Supervisor;
+            }
 
             let mut pre_checks = pre_checks_for(action);
             // Add state verification only for actions likely to fail in D-state
             if is_d_state && matches!(action, Action::Kill | Action::Restart) {
                 pre_checks.push(PreCheck::VerifyProcessState);
+            }
+
+            let mut timeouts = if routing == ActionRouting::Supervisor {
+                ActionTimeouts {
+                    preflight_ms: 5_000,
+                    execute_ms: 30_000,
+                    verify_ms: 10_000,
+                    ..ActionTimeouts::default()
+                }
+            } else {
+                ActionTimeouts::default()
+            };
+            if action == Action::Kill {
+                let grace_ms = bundle.policy.signal.term_grace_ms;
+                timeouts.term_grace_ms = Some(grace_ms);
+                // Keep the existing execution budget, extending it only when
+                // needed to preserve five seconds beyond the approved grace.
+                timeouts.execute_ms = timeouts.execute_ms.max(grace_ms.saturating_add(5_000));
             }
 
             actions.push(PlanAction {
@@ -306,7 +494,7 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
                 action,
                 order: 0,
                 stage,
-                timeouts: ActionTimeouts::default(),
+                timeouts,
                 pre_checks,
                 rationale,
                 on_success: vec![],
@@ -323,6 +511,16 @@ pub fn generate_plan(bundle: &DecisionBundle) -> Plan {
                 confidence,
                 original_zombie_target: None,
                 d_state_diagnostics: d_state_diag,
+                supervisor_restart: if action == Action::Restart {
+                    supervisor_restart.cloned()
+                } else {
+                    None
+                },
+                memory_cap: if action == Action::CapMemory {
+                    memory_cap.cloned()
+                } else {
+                    None
+                },
             });
         }
     }
@@ -378,6 +576,7 @@ fn plan_zombie_actions(candidate: &DecisionCandidate, policy: &Policy) -> Option
     // list. Other explicitly protected parent PIDs are also non-executable;
     // the summary still counts only candidates carrying blocked_reasons.
     if parent_identity.pid.0 <= 1
+        || !parent_identity.can_safely_revalidate()
         || policy
             .guardrails
             .never_kill_pid
@@ -431,6 +630,8 @@ fn plan_zombie_actions(candidate: &DecisionCandidate, policy: &Policy) -> Option
         confidence: ActionConfidence::Normal,
         original_zombie_target: Some(candidate.identity.clone()),
         d_state_diagnostics: None,
+        supervisor_restart: None,
+        memory_cap: None,
     }])
 }
 
@@ -462,6 +663,7 @@ fn pre_checks_for(action: Action) -> Vec<PreCheck> {
         }
         Action::Pause
         | Action::Throttle
+        | Action::CapMemory
         | Action::Renice
         | Action::Freeze
         | Action::Unfreeze
@@ -522,6 +724,14 @@ fn action_id_for(action: Action, identity: &ProcessIdentity, stage: u8) -> Strin
     format!("act-{hash:016x}")
 }
 
+fn kill_action_id_for(identity: &ProcessIdentity, stage: u8, grace_ms: u64) -> String {
+    let key = format!(
+        "{}:term_grace_ms={grace_ms}",
+        action_id_for(Action::Kill, identity, stage)
+    );
+    format!("act-{:016x}", fnv1a64(key.as_bytes()))
+}
+
 fn zombie_parent_action_id_for(zombie: &ProcessIdentity, parent: &ProcessIdentity) -> String {
     // Bind the route to both complete identities. The requested Kill/Restart
     // choice does not change this canonical Restart action. Length-prefixed
@@ -553,6 +763,7 @@ fn action_str(action: Action) -> &'static str {
         Action::Pause => "pause",
         Action::Resume => "resume",
         Action::Throttle => "throttle",
+        Action::CapMemory => "cap_memory",
         Action::Restart => "restart",
         Action::Kill => "kill",
         Action::Freeze => "freeze",
@@ -604,6 +815,7 @@ fn action_tier(action: Action) -> u8 {
         Action::Pause => 1,
         Action::Resume => 1, // Same tier as Pause (reversible)
         Action::Throttle => 1,
+        Action::CapMemory => 1,
         Action::Freeze => 1,       // Reversible via Unfreeze
         Action::Unfreeze => 1,     // Same tier as Freeze (reversible)
         Action::Quarantine => 1,   // Reversible via Unquarantine
@@ -689,7 +901,221 @@ mod tests {
             process_state: None,
             parent_identity: None,
             d_state_diagnostics: None,
+            supervisor_restart: None,
+            memory_cap: None,
         }
+    }
+
+    fn memory_cap_candidate(pid: u32) -> DecisionCandidate {
+        let boot = "11111111-2222-4333-8444-555555555555";
+        let mut input = candidate(pid, Action::CapMemory, 1.0, 0.95);
+        input.identity.start_id = StartId::from_linux(boot, 100, pid);
+        input.process_state = Some(ProcessState::Sleeping);
+        input.memory_cap = Some(crate::action::memory_cap::MemoryCapPlan {
+            target: input.identity.clone(),
+            scope: crate::action::reversal::ReversalScope {
+                cgroup_path: "/user.slice/owned/workload".into(),
+                device: 1,
+                inode: 2,
+                mount_id: 3,
+                boot_id: boot.into(),
+                mount_namespace_device: 4,
+                mount_namespace_inode: 5,
+                cgroup_namespace_device: 6,
+                cgroup_namespace_inode: 7,
+            },
+            limit_bytes: 180 * 1024 * 1024,
+            observed_high_bytes: None,
+            observed_current_bytes: 200 * 1024 * 1024,
+            observed_low_bytes: 0,
+            observed_min_bytes: 0,
+            page_size_bytes: 4096,
+        });
+        input
+    }
+
+    #[test]
+    fn unverified_process_birth_never_produces_a_direct_or_routed_action() {
+        let mut direct = candidate(42, Action::Renice, 1.0, 0.3);
+        direct.identity.start_id = StartId::unverified(42);
+        let mut zombie = candidate(43, Action::Kill, 1.0, 0.3);
+        zombie.process_state = Some(ProcessState::Zombie);
+        zombie.parent_identity = Some(direct.identity.clone());
+        let bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            candidates: vec![direct, zombie, candidate(44, Action::Renice, 1.0, 0.3)],
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+        };
+        let plan = generate_plan(&bundle);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].target.pid.0, 44);
+    }
+
+    #[test]
+    fn memory_cap_plan_preserves_exact_limit_scope_and_identity() {
+        let input = memory_cap_candidate(123);
+        let binding = input.memory_cap.clone().unwrap();
+        binding.validate(&input.identity).unwrap();
+        let mut bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            candidates: vec![input],
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+        };
+        let plan = generate_plan(&bundle);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.action, Action::CapMemory);
+        assert_eq!(action.routing, ActionRouting::Direct);
+        assert_eq!(action.memory_cap.as_ref(), Some(&binding));
+        assert!(action.pre_checks.contains(&PreCheck::VerifyIdentity));
+        assert!(action.pre_checks.contains(&PreCheck::CheckNotProtected));
+        assert!(action.pre_checks.contains(&PreCheck::CheckSupervisor));
+        assert!(action.pre_checks.contains(&PreCheck::CheckAgentSupervision));
+        let serialized = serde_json::to_value(&plan).unwrap();
+        assert_eq!(serialized["actions"][0]["action"], "cap_memory");
+        assert_eq!(
+            serialized["actions"][0]["memory_cap"]["limit_bytes"],
+            180 * 1024 * 1024
+        );
+        let restored: Plan = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.actions[0].memory_cap.as_ref(), Some(&binding));
+        assert_eq!(
+            generate_plan(&bundle).actions[0].action_id,
+            action.action_id
+        );
+
+        // Changing a valid cap is a new approved action, not a replay of the old ID.
+        let cap = bundle.candidates[0].memory_cap.as_mut().unwrap();
+        cap.observed_current_bytes = 220 * 1024 * 1024;
+        cap.limit_bytes = 198 * 1024 * 1024;
+        let changed = generate_plan(&bundle);
+        assert_eq!(changed.actions.len(), 1);
+        assert_ne!(changed.actions[0].action_id, action.action_id);
+        bundle.candidates[0]
+            .memory_cap
+            .as_mut()
+            .unwrap()
+            .scope
+            .inode += 1;
+        let rebound = generate_plan(&bundle);
+        assert_eq!(rebound.actions.len(), 1);
+        assert_ne!(rebound.actions[0].action_id, changed.actions[0].action_id);
+
+        bundle.candidates[0].decision = decision_with_action(Action::Pause, 1.0, 0.9);
+        let paused = generate_plan(&bundle);
+        assert_eq!(paused.actions.len(), 1);
+        assert!(paused.actions[0].memory_cap.is_none());
+        assert!(serde_json::to_value(&paused.actions[0])
+            .unwrap()
+            .get("memory_cap")
+            .is_none());
+    }
+
+    #[test]
+    fn memory_cap_plan_omits_unbound_modified_and_unsafe_candidates() {
+        let valid = memory_cap_candidate(123);
+        let mut invalid = Vec::new();
+        let mut missing = valid.clone();
+        missing.memory_cap = None;
+        invalid.push(missing);
+        let mut rebound = valid.clone();
+        rebound.memory_cap.as_mut().unwrap().target.uid += 1;
+        invalid.push(rebound);
+        let mut modified = valid.clone();
+        modified.memory_cap.as_mut().unwrap().limit_bytes += 4096;
+        invalid.push(modified);
+        let mut unsafe_scope = valid.clone();
+        unsafe_scope.memory_cap.as_mut().unwrap().scope.cgroup_path = "/".into();
+        invalid.push(unsafe_scope);
+        let mut blocked = valid.clone();
+        blocked.blocked_reasons.push("protected process".into());
+        invalid.push(blocked);
+        for state in [
+            None,
+            Some(ProcessState::DiskSleep),
+            Some(ProcessState::Zombie),
+            Some(ProcessState::Dead),
+            Some(ProcessState::Unknown),
+        ] {
+            let mut unsafe_state = valid.clone();
+            unsafe_state.process_state = state;
+            invalid.push(unsafe_state);
+        }
+        for input in invalid {
+            let bundle = DecisionBundle {
+                session_id: SessionId("pt-20260115-120000-abcd".into()),
+                policy: Policy::default(),
+                candidates: vec![input],
+                generated_at: Some("2026-01-15T12:00:00Z".into()),
+            };
+            let plan = generate_plan(&bundle);
+            assert!(
+                plan.actions.is_empty(),
+                "accepted {:?}",
+                bundle.candidates[0]
+            );
+            assert!(plan.pre_toggled.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_plan_persists_only_an_exact_supported_supervisor_route() {
+        let mut input = candidate(12345, Action::Restart, 10.0, 1.0);
+        // SAFETY: geteuid only reads the test process's credentials.
+        let uid = unsafe { libc::geteuid() };
+        input.identity.uid = uid;
+        let binding = SystemdUserServiceBinding {
+            target: input.identity.clone(),
+            unit: "worker-proof.service".into(),
+            control_group: format!(
+                "/user.slice/user-{uid}.slice/user@{uid}.service/worker-proof.service"
+            ),
+            invocation_id: "1234567890abcdef1234567890abcdef".into(),
+        };
+        input.supervisor_restart = Some(binding.clone());
+        let mut bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            candidates: vec![input],
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+        };
+        let plan = generate_plan(&bundle);
+        assert_eq!(plan.actions.len(), 1);
+        assert_eq!(plan.actions[0].routing, ActionRouting::Supervisor);
+        assert_eq!(plan.actions[0].supervisor_restart, Some(binding.clone()));
+        assert!(plan.actions[0]
+            .pre_checks
+            .contains(&PreCheck::CheckSupervisor));
+        assert!(plan.actions[0]
+            .pre_checks
+            .contains(&PreCheck::CheckDataLossGate));
+        let restored: Plan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+        assert_eq!(
+            restored.actions[0].supervisor_restart,
+            Some(binding.clone())
+        );
+
+        bundle.candidates[0].supervisor_restart = None;
+        assert!(generate_plan(&bundle).actions.is_empty());
+        let mut mismatched = binding.clone();
+        mismatched.target.start_id = pt_common::StartId("different-birth".into());
+        bundle.candidates[0].supervisor_restart = Some(mismatched);
+        assert!(generate_plan(&bundle).actions.is_empty());
+
+        bundle.candidates[0].supervisor_restart = Some(binding);
+        bundle.candidates[0].process_state = Some(ProcessState::Zombie);
+        bundle.candidates[0].parent_identity = Some(identity(23456));
+        let zombie = generate_plan(&bundle);
+        assert_eq!(zombie.actions[0].routing, ActionRouting::ZombieToParent);
+        assert!(zombie.actions[0].supervisor_restart.is_none());
+
+        let mut legacy = serde_json::to_value(&zombie.actions[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("supervisor_restart");
+        let parsed: PlanAction = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.supervisor_restart.is_none());
     }
 
     #[test]
@@ -783,6 +1209,207 @@ mod tests {
         assert_eq!(plan.actions.len(), 2);
         assert_eq!(plan.actions[0].action, Action::Pause);
         assert_eq!(plan.actions[1].action, Action::Kill);
+    }
+
+    #[test]
+    fn kill_grace_is_bound_to_saved_plan_and_changes_action_identity() {
+        let mut input = candidate(30, Action::Kill, 100.0, 1.0);
+        input.stage_pause_before_kill = true;
+        let mut bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+            candidates: vec![input],
+        };
+        bundle.policy.signal.term_grace_ms = 12_500;
+        let reviewed = generate_plan(&bundle);
+        assert_eq!(reviewed.actions.len(), 2);
+        assert_eq!(reviewed.actions[0].action, Action::Pause);
+        assert_eq!(reviewed.actions[0].timeouts.term_grace_ms, None);
+        assert_eq!(reviewed.actions[0].timeouts.execute_ms, 10_000);
+        let kill = &reviewed.actions[1];
+        assert_eq!(kill.action, Action::Kill);
+        assert_eq!(kill.timeouts.term_grace_ms, Some(12_500));
+        assert_eq!(kill.timeouts.execute_ms, 17_500);
+        let saved = serde_json::to_string(&reviewed).unwrap();
+
+        // A later policy edit changes future plans, not an already reviewed one.
+        bundle.policy.signal.term_grace_ms = 50;
+        let later = generate_plan(&bundle);
+        assert_eq!(later.actions[1].timeouts.term_grace_ms, Some(50));
+        assert_eq!(later.actions[1].timeouts.execute_ms, 10_000);
+        assert_ne!(later.actions[1].action_id, kill.action_id);
+        assert_eq!(later.actions[0].action_id, reviewed.actions[0].action_id);
+        let restored = crate::verify::parse_agent_plan(&saved).unwrap();
+        assert_eq!(restored.actions[1].timeouts.term_grace_ms, Some(12_500));
+        assert_eq!(restored.actions[1].timeouts.execute_ms, 17_500);
+        assert_eq!(restored.actions[1].action_id, kill.action_id);
+    }
+
+    #[test]
+    fn learned_grace_binds_selection_and_survives_later_policy_changes() {
+        let mut input = candidate(30, Action::Kill, 100.0, 1.0);
+        input.stage_pause_before_kill = true;
+        let mut bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+            candidates: vec![input],
+        };
+        let mut reviewed = generate_plan(&bundle);
+        let original = reviewed.actions[1].action_id.clone();
+        let pause_id = reviewed.actions[0].action_id.clone();
+        reviewed.actions[1].timeouts.execute_ms = 25_000;
+        reviewed.bind_term_grace(&original, 2_500).unwrap();
+        assert_eq!(reviewed.actions[0].action_id, pause_id);
+        assert_eq!(reviewed.actions[1].timeouts.term_grace_ms, Some(2_500));
+        assert_eq!(reviewed.actions[1].timeouts.execute_ms, 25_000);
+        assert_ne!(reviewed.actions[1].action_id, original);
+        assert!(!reviewed.pre_toggled.contains(&original));
+        assert!(reviewed
+            .pre_toggled
+            .contains(&reviewed.actions[1].action_id));
+        let saved = serde_json::to_string(&reviewed).unwrap();
+        bundle.policy.signal.term_grace_ms = 1_000;
+        let future = generate_plan(&bundle);
+        assert_eq!(future.actions[1].timeouts.term_grace_ms, Some(1_000));
+        let restored = crate::verify::parse_agent_plan(&saved).unwrap();
+        assert_eq!(restored.actions[1].timeouts.term_grace_ms, Some(2_500));
+        assert_eq!(restored.actions[1].timeouts.execute_ms, 25_000);
+        assert_eq!(restored.pre_toggled, reviewed.pre_toggled);
+        // Rebinding during plan construction is canonical, not an accumulating
+        // hash chain; the same identity, stage and timing produce the same ID.
+        bundle.policy.signal.term_grace_ms = 2_500;
+        assert_eq!(
+            generate_plan(&bundle).actions[1].action_id,
+            restored.actions[1].action_id
+        );
+    }
+
+    #[test]
+    fn learned_grace_rejects_ambiguous_invalid_and_nonkill_actions_without_mutation() {
+        let bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+            candidates: vec![candidate(30, Action::Kill, 100.0, 1.0)],
+        };
+        let original = generate_plan(&bundle);
+        let id = original.actions[0].action_id.clone();
+        for grace in [0, 300_001] {
+            let mut plan = original.clone();
+            assert!(plan.bind_term_grace(&id, grace).is_err());
+            assert_eq!(
+                serde_json::to_value(plan).unwrap(),
+                serde_json::to_value(&original).unwrap()
+            );
+        }
+        let mut duplicate = original.clone();
+        duplicate.actions.push(duplicate.actions[0].clone());
+        assert!(duplicate.bind_term_grace(&id, 1_000).is_err());
+        let mut pause = original.clone();
+        pause.actions[0].action = Action::Pause;
+        let before = serde_json::to_value(&pause).unwrap();
+        assert!(pause.bind_term_grace(&id, 1_000).is_err());
+        assert_eq!(serde_json::to_value(pause).unwrap(), before);
+        let mut extended = original.clone();
+        extended.bind_term_grace(&id, 12_500).unwrap();
+        assert_eq!(extended.actions[0].timeouts.execute_ms, 17_500);
+    }
+
+    #[test]
+    fn learned_grace_is_bound_to_exact_command_and_rejects_malformed_bindings() {
+        let bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+            candidates: vec![candidate(30, Action::Kill, 100.0, 1.0)],
+        };
+        let base = generate_plan(&bundle);
+        let id = base.actions[0].action_id.clone();
+        let first_digest = "a".repeat(64);
+        let second_digest = "b".repeat(64);
+        let mut first = base.clone();
+        first
+            .bind_term_grace_for_command(&id, 1_000, &first_digest)
+            .unwrap();
+        let mut second = base.clone();
+        second
+            .bind_term_grace_for_command(&id, 1_000, &second_digest)
+            .unwrap();
+        assert_ne!(first.actions[0].action_id, second.actions[0].action_id);
+        assert_eq!(
+            first.actions[0]
+                .timeouts
+                .term_grace_command_sha256
+                .as_deref(),
+            Some(first_digest.as_str())
+        );
+        assert_eq!(first.pre_toggled, vec![first.actions[0].action_id.clone()]);
+        let saved = serde_json::to_string(&first).unwrap();
+        let restored = crate::verify::parse_agent_plan(&saved).unwrap();
+        assert_eq!(
+            restored.actions[0].timeouts.term_grace_command_sha256,
+            Some(first_digest.clone())
+        );
+        assert_eq!(restored.actions[0].action_id, first.actions[0].action_id);
+        for invalid in [
+            "".to_string(),
+            "a".repeat(63),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            let mut plan = base.clone();
+            assert!(plan
+                .bind_term_grace_for_command(&id, 1_000, &invalid)
+                .is_err());
+            assert_eq!(plan.actions[0].action_id, id);
+            assert!(plan.actions[0].timeouts.term_grace_command_sha256.is_none());
+        }
+        let mut missing_grace = first.actions[0].clone();
+        missing_grace.timeouts.term_grace_ms = None;
+        assert!(missing_grace.validate_signal_timing().is_err());
+        let mut routed = first.actions[0].clone();
+        routed.routing = ActionRouting::DStateLowConfidence;
+        assert!(routed.validate_signal_timing().is_err());
+        let schema = serde_json::to_value(schemars::schema_for!(ActionTimeouts)).unwrap();
+        assert_eq!(
+            schema["properties"]["term_grace_command_sha256"]["pattern"],
+            "^[a-f0-9]{64}$"
+        );
+    }
+
+    #[test]
+    fn kill_grace_defaults_and_shorter_values_preserve_execution_budget() {
+        let mut bundle = DecisionBundle {
+            session_id: SessionId("pt-20260115-120000-abcd".into()),
+            policy: Policy::default(),
+            generated_at: Some("2026-01-15T12:00:00Z".into()),
+            candidates: vec![candidate(30, Action::Kill, 100.0, 1.0)],
+        };
+        let default_plan = generate_plan(&bundle);
+        assert_eq!(default_plan.actions[0].timeouts.term_grace_ms, Some(5_000));
+        assert_eq!(default_plan.actions[0].timeouts.execute_ms, 10_000);
+        for (grace_ms, execute_ms) in [
+            (1, 10_000),
+            (5_000, 10_000),
+            (12_500, 17_500),
+            (300_000, 305_000),
+        ] {
+            bundle.policy.signal.term_grace_ms = grace_ms;
+            let plan = generate_plan(&bundle);
+            assert_eq!(plan.actions[0].timeouts.term_grace_ms, Some(grace_ms));
+            assert_eq!(plan.actions[0].timeouts.execute_ms, execute_ms);
+            plan.actions[0].validate_signal_timing().unwrap();
+        }
+        let old: ActionTimeouts =
+            serde_json::from_str(r#"{"preflight_ms":2000,"execute_ms":10000,"verify_ms":5000}"#)
+                .unwrap();
+        assert_eq!(old.term_grace_ms, None);
+        let schema = serde_json::to_value(schemars::schema_for!(ActionTimeouts)).unwrap();
+        let timing = &schema["properties"]["term_grace_ms"];
+        assert_eq!(timing["minimum"].as_f64(), Some(1.0));
+        assert_eq!(timing["maximum"].as_f64(), Some(300_000.0));
     }
 
     #[test]

@@ -1,7 +1,6 @@
 //! Shadow retention pipeline tests using real storage and timestamps.
 
 use chrono::{Duration as ChronoDuration, Utc};
-use filetime::FileTime;
 use pt_telemetry::shadow::{
     BeliefState, Observation, ShadowStorage, ShadowStorageConfig, StateSnapshot,
 };
@@ -14,16 +13,19 @@ fn make_observation(timestamp: chrono::DateTime<Utc>, pid: u32, identity: &str) 
         pid,
         identity_hash: identity.to_string(),
         state: StateSnapshot {
-            cpu_percent: 5.0,
+            schema_version: 1,
+            cpu_percent: Some(5.0),
+            cpu_lifetime_percent: Some(5.0),
             memory_bytes: 1024,
             rss_bytes: 512,
-            fd_count: 3,
-            thread_count: 1,
+            fd_count: Some(3),
+            thread_count: Some(1),
             state_char: 'S',
-            io_read_bytes: 0,
-            io_write_bytes: 0,
+            io_read_bytes: Some(0),
+            io_write_bytes: Some(0),
             has_tty: false,
-            child_count: 0,
+            child_count: Some(0),
+            activity: None,
         },
         belief: BeliefState {
             p_abandoned: 0.4,
@@ -133,8 +135,15 @@ fn shadow_cleanup_removes_expired_archive_files() {
 
     let stale_time =
         std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 24 * 40);
-    let stale_ft = FileTime::from_system_time(stale_time);
-    filetime::set_file_times(&stale_path, stale_ft, stale_ft).unwrap();
+    let stale_times = fs::FileTimes::new()
+        .set_accessed(stale_time)
+        .set_modified(stale_time);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_path)
+        .unwrap()
+        .set_times(stale_times)
+        .unwrap();
 
     let cleaned = storage.cleanup().unwrap();
     assert!(cleaned >= 1);
@@ -160,8 +169,15 @@ fn shadow_cleanup_removes_expired_nested_archive_files() {
 
     let stale_time =
         std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60 * 24 * 40);
-    let stale_ft = FileTime::from_system_time(stale_time);
-    filetime::set_file_times(&stale_path, stale_ft, stale_ft).unwrap();
+    let stale_times = fs::FileTimes::new()
+        .set_accessed(stale_time)
+        .set_modified(stale_time);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_path)
+        .unwrap()
+        .set_times(stale_times)
+        .unwrap();
 
     let cleaned = storage.cleanup().unwrap();
     assert!(cleaned >= 1);

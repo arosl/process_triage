@@ -286,6 +286,18 @@ fn birth_of(pid: u32) -> u64 {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn birth_record(pid: u32, birth: u64) -> String {
+    let record = format!("{pid} {birth}");
+    #[cfg(target_os = "linux")]
+    let record = {
+        let identity = pt_core::action::signal::capture_process_signal_identity(pid).unwrap();
+        let boot = identity.start_id.0.split(':').next().unwrap();
+        format!("{record} {} {boot}", identity.uid)
+    };
+    record
+}
+
 /// Run `shadow stop` against a pid file naming a live bystander, with the birth
 /// sidecar `birth(pid)` returns (none for a pre-2.3.0 file); report whether the
 /// bystander survived, the JSON response and whether the pid file is left.
@@ -299,10 +311,11 @@ fn stop_with_pid_file(birth: impl Fn(u32) -> Option<u64>) -> (bool, Value, bool)
         .spawn()
         .expect("spawn bystander");
     let pid_path = shadow_dir.join("shadow.pid");
-    if let Some(birth) = birth(bystander.id()) {
+    let recorded_birth = birth(bystander.id());
+    if let Some(birth) = recorded_birth {
         fs::write(
             shadow_dir.join("shadow.pid.birth"),
-            format!("{} {birth}", bystander.id()),
+            birth_record(bystander.id(), birth),
         )
         .expect("write birth sidecar");
     }
@@ -312,7 +325,7 @@ fn stop_with_pid_file(birth: impl Fn(u32) -> Option<u64>) -> (bool, Value, bool)
         .env("PROCESS_TRIAGE_DATA", dir.path())
         .args(["--format", "json", "shadow", "stop"])
         .assert()
-        .success()
+        .code(if recorded_birth.is_some() { 0 } else { 3 })
         .get_output()
         .stdout
         .clone();
@@ -331,7 +344,8 @@ fn stop_with_pid_file(birth: impl Fn(u32) -> Option<u64>) -> (bool, Value, bool)
 fn test_shadow_stop_does_not_signal_an_unverified_pid_file() {
     let (survived, json, pid_file_left) = stop_with_pid_file(|_| None);
     assert!(survived, "stop signalled an unverified pid: {json}");
-    assert_eq!(json["running"], false, "{json}");
+    assert!(json["running"].is_null(), "{json}");
+    assert_eq!(json["signaled"], false, "{json}");
     assert!(pid_file_left, "an unverified pid file must be kept: {json}");
 }
 
@@ -351,11 +365,183 @@ fn test_shadow_stop_does_not_signal_a_reused_pid() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn test_shadow_stop_signals_the_recorded_observer() {
-    let (survived, json, _) = stop_with_pid_file(|pid| Some(birth_of(pid)));
+    let (survived, json, pid_file_left) = stop_with_pid_file(|pid| Some(birth_of(pid)));
     assert!(
         !survived,
         "stop did not signal the recorded process: {json}"
     );
+    assert_eq!(json["stopped"], true);
+    assert_eq!(json["running"], false);
+    assert!(!pid_file_left, "confirmed stop should clear the pid file");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn test_shadow_stop_retains_identity_when_exit_is_unconfirmed() {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    let dir = tempdir().unwrap();
+    let shadow_dir = dir.path().join("shadow");
+    fs::create_dir_all(&shadow_dir).unwrap();
+    let mut child = Command::new("sh")
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut ready)
+        .unwrap();
+    assert_eq!(ready.trim(), "ready");
+    let pid = child.id();
+    let birth = birth_of(pid);
+    let record = birth_record(pid, birth);
+    fs::write(shadow_dir.join("shadow.pid"), pid.to_string()).unwrap();
+    fs::write(shadow_dir.join("shadow.pid.birth"), &record).unwrap();
+    let result = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path())
+        .args(["--format", "json", "--timeout", "0", "shadow", "stop"])
+        .output();
+    let alive = child.try_wait().unwrap().is_none();
+    if alive {
+        child.kill().unwrap();
+    }
+    child.wait().unwrap();
+    let result = result.unwrap();
+    assert!(alive);
+    assert_eq!(result.status.code(), Some(3));
+    let response: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["signaled"], true);
+    assert_eq!(response["stopped"], false);
+    assert_eq!(response["running"], true);
+    assert_eq!(
+        fs::read_to_string(shadow_dir.join("shadow.pid")).unwrap(),
+        pid.to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(shadow_dir.join("shadow.pid.birth")).unwrap(),
+        record
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "daemon"))]
+#[test]
+fn test_daemon_stop_requires_full_identity_and_observed_exit() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command as ProcessCommand, Stdio};
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    for case in ["missing", "legacy", "boot", "owner", "ignore_term", "exit"] {
+        let dir = tempdir().unwrap();
+        let daemon = dir.path().join("daemon");
+        fs::create_dir_all(&daemon).unwrap();
+        let lock_path = daemon.join("daemon.pid.lock");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .unwrap();
+        let fd = lock.as_raw_fd();
+        // SAFETY: the open descriptor is valid; the child inherits this same
+        // open-file-description lock, and the parent drops it after spawning.
+        assert_eq!(unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let mut command = ProcessCommand::new("sh");
+        command
+            .args([
+                "-c",
+                if case == "ignore_term" {
+                    "trap '' TERM; printf 'ready\\n'; exec sleep 30"
+                } else {
+                    "printf 'ready\\n'; exec sleep 30"
+                },
+            ])
+            .stdout(Stdio::piped());
+        // SAFETY: only fcntl on an existing descriptor runs between fork/exec.
+        unsafe {
+            command.pre_exec(move || {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = ChildGuard(command.spawn().unwrap());
+        drop(lock);
+        let mut ready = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let pid = child.0.id();
+        let birth = birth_of(pid);
+        let identity = pt_core::action::signal::capture_process_signal_identity(pid).unwrap();
+        let boot = identity.start_id.0.split(':').next().unwrap();
+        let record = match case {
+            "missing" => None,
+            "legacy" => Some(format!("{pid} {birth}")),
+            "boot" => Some(format!("{pid} {birth} {} another-boot", identity.uid)),
+            "owner" => Some(format!(
+                "{pid} {birth} {} {boot}",
+                identity.uid.wrapping_add(1)
+            )),
+            _ => Some(birth_record(pid, birth)),
+        };
+        let pid_path = daemon.join("daemon.pid");
+        let identity_path = daemon.join("daemon.pid.birth");
+        fs::write(&lock_path, pid.to_string()).unwrap();
+        fs::write(&pid_path, pid.to_string()).unwrap();
+        if let Some(record) = &record {
+            fs::write(&identity_path, record).unwrap();
+        }
+        let result = pt_core()
+            .env("PROCESS_TRIAGE_DATA", dir.path())
+            .args([
+                "--format",
+                "json",
+                "--timeout",
+                if case == "exit" { "5" } else { "0" },
+                "daemon",
+                "stop",
+            ])
+            .output()
+            .unwrap();
+        let alive = child.0.try_wait().unwrap().is_none();
+        if case == "exit" {
+            assert!(result.status.success(), "{case}: {result:?}");
+            assert!(!alive, "stop did not terminate the recorded child");
+            assert!(!pid_path.exists());
+            assert!(!identity_path.exists());
+        } else {
+            assert!(!result.status.success(), "{case}: {result:?}");
+            assert!(
+                alive,
+                "{case}: stop terminated a refused or TERM-ignoring child"
+            );
+            assert_eq!(fs::read_to_string(&pid_path).unwrap(), pid.to_string());
+            assert_eq!(fs::read_to_string(&identity_path).ok(), record);
+        }
+        if matches!(case, "ignore_term" | "exit") {
+            let json: Value = serde_json::from_slice(&result.stdout).unwrap();
+            assert_eq!(json["signaled"], true);
+            assert_eq!(json["stopped"], case == "exit");
+            assert_eq!(json["running"], case != "exit");
+            if case == "ignore_term" {
+                assert_eq!(result.status.code(), Some(3));
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -733,6 +919,331 @@ fn test_shadow_report_with_limit() {
 // Shadow Start (foreground, limited iterations)
 // ============================================================================
 
+fn write_observer_policy(path: &std::path::Path) {
+    fs::create_dir_all(path).expect("config directory");
+    let mut policy = pt_core::config::Policy::default();
+    // These tests only observe. Include ordinary processes on root and non-root
+    // runners so a zero-threshold scan reliably produces a PlanReady outcome.
+    policy.guardrails.builtin_protection = false;
+    policy.guardrails.protected_users.clear();
+    policy.guardrails.protected_categories.clear();
+    policy.guardrails.protected_patterns.clear();
+    policy.guardrails.never_kill_ppid.clear();
+    fs::write(
+        path.join("policy.json"),
+        serde_json::to_vec_pretty(&policy).expect("policy JSON"),
+    )
+    .expect("write observer policy");
+}
+
+#[test]
+fn shadow_observer_uses_explicit_config_and_accepts_plan_ready() {
+    let dir = tempdir().expect("tempdir");
+    let config = dir.path().join("explicit config 'quoted'");
+    let invalid_fallback = dir.path().join("invalid fallback");
+    write_observer_policy(&config);
+    fs::create_dir_all(&invalid_fallback).expect("fallback directory");
+    fs::write(invalid_fallback.join("policy.json"), "not JSON").expect("invalid fallback policy");
+
+    let output = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path().join("data"))
+        .env("PROCESS_TRIAGE_RETENTION", "off")
+        .env("PT_CONFIG_DIR", &invalid_fallback)
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--format",
+            "json",
+            "shadow",
+            "start",
+            "--iterations",
+            "1",
+            "--min-age",
+            "0",
+            "--min-posterior",
+            "0",
+            "--sample-size",
+            "1",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+
+    let report = parse_last_json_object_with_command(&output.stdout, "shadow run");
+    assert_eq!(report["iterations"], 1);
+    assert_eq!(report["iterations_succeeded"], 1);
+    assert_eq!(report["iterations_failed"], 0);
+    assert_eq!(report["last_iteration_exit_code"], 1);
+    assert!(report["last_error"].is_null());
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("iteration 1 failed"),
+        "PlanReady must not be reported as a failed observation"
+    );
+    assert!(
+        dir.path().join("data/shadow/pending.json").is_file(),
+        "successful observation must persist shadow state"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shadow_filtered_empty_plans_preserve_live_trajectories_and_confirm_exits() {
+    use pt_telemetry::shadow::{EventType, Observation};
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+
+    struct OwnedChild(Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let config = dir.path().join("config");
+    let data = dir.path().join("data");
+    write_observer_policy(&config);
+    let spawn = || {
+        OwnedChild(
+            ProcessCommand::new("sh")
+                .args(["-c", "read ignored"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut child = spawn();
+    let mut other = spawn();
+    let pid = child.0.id().to_string();
+    let other_pid = other.0.id().to_string();
+    let plan = |selected_pid: &str, sample: Option<&str>| {
+        let mut cmd = pt_core();
+        cmd.env("PROCESS_TRIAGE_DATA", &data)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .arg("--config")
+            .arg(&config)
+            .args([
+                "--format",
+                "json",
+                "--shadow",
+                "agent",
+                "plan",
+                "--pids",
+                selected_pid,
+                "--min-age",
+                "0",
+                "--min-posterior",
+                "0",
+                "--window-ms",
+                "100",
+                "--probe-budget-ms",
+                "0",
+            ]);
+        if let Some(sample) = sample {
+            cmd.args(["--sample-size", sample]);
+        }
+        let output = cmd
+            .assert()
+            .code(if sample == Some("0") { 0 } else { 1 })
+            .get_output()
+            .stdout
+            .clone();
+        parse_last_json_object(&output)
+    };
+    let planned = plan(&pid, None);
+    let pending_path = data.join("shadow/pending.json");
+    let pending =
+        || -> Vec<Value> { serde_json::from_slice(&fs::read(&pending_path).unwrap()).unwrap() };
+    let initial = pending();
+    assert_eq!(initial.len(), 1);
+    let hash = initial[0]["identity_hash"].clone();
+    let candidate = planned["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["pid"].as_u64() == Some(u64::from(child.0.id())))
+        .expect("the owned child has a measured prediction");
+    let measured = &candidate["activity"];
+    let state = &initial[0]["state"];
+    let recorded = &state["activity"];
+    assert_eq!(state["schema_version"], 1);
+    assert_eq!(recorded["source"], "procfs_window");
+    assert_eq!(recorded["requested_window_ms"], 100);
+    assert!(measured["cpu_error"].is_null(), "{measured}");
+    assert!(measured["io_error"].is_null(), "{measured}");
+    assert!(
+        (state["cpu_percent"].as_f64().unwrap() - measured["cpu_percent"].as_f64().unwrap()).abs()
+            < 1e-4
+    );
+    assert_eq!(recorded["cpu_ticks"], measured["cpu_ticks"]);
+    assert_eq!(
+        recorded["cpu_window_seconds"],
+        measured["cpu_window_seconds"]
+    );
+    assert_eq!(recorded["io_window_seconds"], measured["io_window_seconds"]);
+    assert_eq!(recorded["io_read_delta_bytes"], measured["io_read_bytes"]);
+    assert_eq!(recorded["io_write_delta_bytes"], measured["io_write_bytes"]);
+    assert!(state["fd_count"].is_null());
+    assert!(state["io_read_bytes"].is_null());
+    assert!(state["io_write_bytes"].is_null());
+
+    // Each invocation reopens persisted state. The first child stays in the
+    // census while a PID filter directs all inference to the other child.
+    for _ in 0..3 {
+        plan(&other_pid, None);
+        assert!(child.0.try_wait().unwrap().is_none());
+        let records = pending();
+        assert_eq!(records.len(), 2);
+        let original = records
+            .iter()
+            .find(|record| record["identity_hash"] == hash)
+            .unwrap();
+        assert_eq!(original["miss_count"], 0);
+        assert_eq!(original["exit_recorded"], false);
+    }
+
+    // EOF lets this owned child finish; wait reaps it before any subsequent
+    // scan, so no zombie wait status can explain the observed disappearance.
+    drop(child.0.stdin.take());
+    child.0.wait().unwrap();
+    plan(&other_pid, Some("0"));
+    let records = pending();
+    let original = records
+        .iter()
+        .find(|record| record["identity_hash"] == hash)
+        .unwrap();
+    assert_eq!(original["miss_count"], 1);
+    plan(&other_pid, Some("0"));
+    let records = pending();
+    assert_eq!(records.len(), 1);
+    assert_ne!(records[0]["identity_hash"], hash);
+    assert!(other.0.try_wait().unwrap().is_none());
+
+    let output = pt_core()
+        .env("PROCESS_TRIAGE_DATA", &data)
+        .args(["--format", "json", "shadow", "export"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let observations: Vec<Observation> = serde_json::from_slice(&output).unwrap();
+    assert_eq!(
+        observations.len(),
+        5,
+        "four scored observations and one true departure"
+    );
+    let exits: Vec<_> = observations
+        .iter()
+        .filter(|observation| {
+            observation
+                .events
+                .iter()
+                .any(|event| event.event_type == EventType::ProcessExit)
+        })
+        .collect();
+    assert_eq!(exits.len(), 1);
+    let exit = exits[0];
+    assert_eq!(serde_json::json!(exit.identity_hash), hash);
+    assert_eq!(exit.belief.recommendation, "observed_exit");
+    assert_eq!(exit.belief.p_abandoned, 0.0);
+    assert_eq!(exit.belief.p_legitimate, 0.0);
+
+    let output = pt_core()
+        .env("PROCESS_TRIAGE_DATA", &data)
+        .args(["--format", "json", "shadow", "report"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["total_predictions"], 2);
+    assert_eq!(report["pending_predictions"], 1);
+    assert_eq!(report["unlabeled_outcomes"], 1);
+    assert_eq!(report["positive_labels"], 0);
+    assert_eq!(report["negative_labels"], 0);
+    assert!(report["metrics"].is_null());
+}
+
+#[test]
+fn shadow_observer_reports_failed_iterations_and_returns_failure() {
+    let dir = tempdir().expect("tempdir");
+    let valid_fallback = dir.path().join("valid fallback");
+    let invalid_config = dir.path().join("invalid explicit config");
+    write_observer_policy(&valid_fallback);
+    fs::create_dir_all(&invalid_config).expect("explicit config directory");
+    fs::write(invalid_config.join("policy.json"), "not JSON").expect("invalid explicit policy");
+
+    let output = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path().join("data"))
+        .env("PT_CONFIG_DIR", &valid_fallback)
+        .arg("--config")
+        .arg(&invalid_config)
+        .args([
+            "--format",
+            "json",
+            "shadow",
+            "start",
+            "--iterations",
+            "2",
+            "--interval",
+            "0",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+
+    let report = parse_last_json_object_with_command(&output.stdout, "shadow run");
+    assert_eq!(report["iterations"], 2);
+    assert_eq!(report["iterations_succeeded"], 0);
+    assert_eq!(report["iterations_failed"], 2);
+    assert_eq!(report["last_iteration_exit_code"], 20);
+    assert!(report["last_error"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("iteration 2 failed"));
+}
+
+#[test]
+fn shadow_observer_reports_unwritable_observation_store() {
+    let dir = tempdir().expect("tempdir");
+    let config = dir.path().join("config");
+    let data = dir.path().join("data");
+    write_observer_policy(&config);
+    fs::create_dir_all(&data).expect("data directory");
+    // A file in place of the shadow directory fails even for a root test runner.
+    fs::write(data.join("shadow"), "not a directory").expect("blocked store");
+
+    let output = pt_core()
+        .env("PROCESS_TRIAGE_DATA", &data)
+        .env("PROCESS_TRIAGE_RETENTION", "off")
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "--format",
+            "json",
+            "shadow",
+            "start",
+            "--iterations",
+            "1",
+            "--sample-size",
+            "1",
+        ])
+        .assert()
+        .code(3)
+        .get_output()
+        .clone();
+
+    let report = parse_last_json_object_with_command(&output.stdout, "shadow run");
+    assert_eq!(report["iterations_succeeded"], 0);
+    assert_eq!(report["iterations_failed"], 1);
+    assert_eq!(report["last_iteration_exit_code"], 21);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("failed to initialize storage"));
+}
+
 #[test]
 fn test_shadow_start_foreground_one_iteration() {
     let dir = tempdir().expect("tempdir");
@@ -768,6 +1279,37 @@ fn test_shadow_start_foreground_one_iteration() {
     assert_eq!(json["command"], "shadow run");
     assert_eq!(json["iterations"], 1, "should have completed 1 iteration");
     assert!(json.get("base_dir").is_some(), "should have base_dir");
+}
+
+#[test]
+fn shadow_iteration_deadline_allows_the_next_observation_to_run() {
+    let dir = tempdir().unwrap();
+    let result = pt_core()
+        .env("PROCESS_TRIAGE_DATA", dir.path())
+        .args([
+            "--format",
+            "json",
+            "--timeout",
+            "0",
+            "shadow",
+            "start",
+            "--iterations",
+            "2",
+            "--interval",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    let summary = parse_last_json_object_with_command(&result.stdout, "shadow run");
+    assert_eq!(summary["iterations"], 2);
+    assert_eq!(summary["iterations_failed"], 2);
+    assert_eq!(summary["iterations_cancelled"], 0);
+    assert!(summary["last_iteration_exit_code"].is_null());
+    assert!(summary["last_error"]
+        .as_str()
+        .unwrap()
+        .contains("timed out"));
 }
 
 // ============================================================================

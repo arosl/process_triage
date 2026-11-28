@@ -8,6 +8,9 @@
 //! `pt_common::workspace_evidence`.
 
 use std::fs;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use pt_common::{HeadState, PathResolutionError, RawPathEvidence};
@@ -27,9 +30,12 @@ pub fn resolve_workspace_for_pid(pid: u32) -> RawWorkspaceEvidence {
         Some(cwd_ev) => {
             let effective = cwd_ev.effective_path();
             let (root, wt) = find_repo_root(Path::new(effective));
-            let head = root
+            // HEAD belongs to the checkout, not the shared repository. A linked
+            // worktree can be on another branch or have a detached HEAD.
+            let head = wt
                 .as_ref()
-                .map(|r| read_head_state(Path::new(r.effective_path())))
+                .or(root.as_ref())
+                .map(|checkout| read_head_state(Path::new(checkout.effective_path())))
                 .unwrap_or(Some(HeadState::NotARepo));
             (root, wt, head)
         }
@@ -106,30 +112,40 @@ pub fn find_repo_root(start: &Path) -> (Option<RawPathEvidence>, Option<RawPathE
 
     loop {
         let git_path = current.join(".git");
-
-        if git_path.is_dir() {
-            // Standard git repo: .git is a directory
-            let root_ev = canonicalize_path(&current);
-            return (Some(root_ev), None);
-        }
-
-        if git_path.is_file() {
-            // Git worktree: .git is a file containing `gitdir: <path>`
-            match parse_gitdir_file(&git_path) {
-                Some(actual_git_dir) => {
-                    // The actual repo root is the parent of the actual .git dir
+        let marker = git_marker_metadata(&git_path);
+        if let Ok(Some(metadata)) = &marker {
+            if metadata.is_dir() {
+                // Standard git repo: .git is a directory.
+                return (Some(canonicalize_path(&current)), None);
+            }
+            if metadata.is_file() {
+                if let Some(actual_git_dir) = parse_gitdir_file(&git_path) {
                     let actual_repo_root = resolve_worktree_repo_root(&actual_git_dir);
                     let repo_ev = actual_repo_root
                         .map(|r| canonicalize_path(&r))
                         .unwrap_or_else(|| canonicalize_path(&current));
-                    let worktree_ev = canonicalize_path(&current);
-                    return (Some(repo_ev), Some(worktree_ev));
+                    return (Some(repo_ev), Some(canonicalize_path(&current)));
                 }
-                None => {
-                    // Malformed .git file — treat this dir as the root with degraded confidence
-                    let root_ev = canonicalize_path(&current);
-                    return (Some(root_ev), None);
-                }
+            }
+        }
+        match marker {
+            Ok(None) => {} // Only an absent marker permits checking the parent.
+            present => {
+                let error = match present {
+                    Err(error) => io_error_to_resolution(error),
+                    _ => PathResolutionError::IoError {
+                        message: "malformed or nonregular .git marker".to_string(),
+                    },
+                };
+                // A broken nearest checkout is still a boundary. Returning
+                // unresolved evidence avoids attributing an enclosing repo.
+                return (
+                    Some(RawPathEvidence::unresolved(
+                        current.to_string_lossy(),
+                        error,
+                    )),
+                    None,
+                );
             }
         }
 
@@ -141,11 +157,55 @@ pub fn find_repo_root(start: &Path) -> (Option<RawPathEvidence>, Option<RawPathE
     (None, None)
 }
 
-/// Parse a `.git` file that points to a gitdir (git worktree format).
+/// Distinguish an absent marker from a broken symlink or unreadable marker.
+fn git_marker_metadata(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => fs::metadata(path).map(Some),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Maximum size of the small Git text metadata files consulted here.
+const MAX_GIT_METADATA_FILE_BYTES: u64 = 4096;
+
+/// Read a small regular metadata file without waiting for a FIFO writer.
+/// Filesystem access itself can still stall; planning runs this in its bounded
+/// collector worker. The byte limit also bounds allocation for hostile files.
+fn read_git_metadata_file(path: &Path) -> std::io::Result<String> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    // A marker may change between inspection and open. Do not hang on a FIFO
+    // substituted at that point; only regular files are accepted below.
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Git metadata is not a regular file",
+        ));
+    }
+    let mut content = String::new();
+    file.take(MAX_GIT_METADATA_FILE_BYTES + 1)
+        .read_to_string(&mut content)?;
+    if content.len() as u64 > MAX_GIT_METADATA_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Git metadata exceeds the 4 KiB limit",
+        ));
+    }
+    Ok(content)
+}
+
+/// Parse a `.git` file that points to a checkout's own Git directory.
 ///
-/// Expected format: `gitdir: /path/to/.git/worktrees/<name>`
-fn parse_gitdir_file(git_file: &Path) -> Option<PathBuf> {
-    let content = fs::read_to_string(git_file).ok()?;
+/// Expected format: `gitdir: /path/to/.git/worktrees/<name>`. Relative paths
+/// are resolved against the pointer file, as Git does for submodules as well.
+/// Never follow `commondir`: each checkout has its own HEAD and index.
+pub(super) fn parse_gitdir_file(git_file: &Path) -> Option<PathBuf> {
+    let content = read_git_metadata_file(git_file).ok()?;
     let line = content.lines().next()?;
     let gitdir = line.strip_prefix("gitdir: ")?;
     let gitdir_path = gitdir.trim();
@@ -168,7 +228,7 @@ fn resolve_worktree_repo_root(gitdir: &Path) -> Option<PathBuf> {
     // Typical worktree gitdir: /path/to/repo/.git/worktrees/<name>
     // We need to go up from .git/worktrees/<name> to get the repo root.
     let common_dir_file = gitdir.join("commondir");
-    if let Ok(content) = fs::read_to_string(&common_dir_file) {
+    if let Ok(content) = read_git_metadata_file(&common_dir_file) {
         let common_dir = content.lines().next()?.trim();
         let common_path = if Path::new(common_dir).is_absolute() {
             PathBuf::from(common_dir)
@@ -193,27 +253,34 @@ fn resolve_worktree_repo_root(gitdir: &Path) -> Option<PathBuf> {
 
 /// Read HEAD state from a git repo root.
 pub fn read_head_state(repo_root: &Path) -> Option<HeadState> {
-    let head_path = repo_root.join(".git").join("HEAD");
-    // Also handle worktrees where .git is a file
-    let head_path = if head_path.exists() {
-        head_path
-    } else {
-        // Try reading the .git file for a worktree reference
-        let git_path = repo_root.join(".git");
-        if git_path.is_file() {
-            if let Some(gitdir) = parse_gitdir_file(&git_path) {
-                gitdir.join("HEAD")
-            } else {
+    let git_path = repo_root.join(".git");
+    let metadata = match git_marker_metadata(&git_path) {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) => return Some(HeadState::NotARepo),
+        Err(error) => {
+            return Some(HeadState::Unreadable {
+                reason: error.to_string(),
+            });
+        }
+    };
+    let head_path = if metadata.is_dir() {
+        git_path.join("HEAD")
+    } else if metadata.is_file() {
+        match parse_gitdir_file(&git_path) {
+            Some(gitdir) => gitdir.join("HEAD"),
+            None => {
                 return Some(HeadState::Unreadable {
                     reason: "malformed .git file".to_string(),
                 });
             }
-        } else {
-            return Some(HeadState::NotARepo);
         }
+    } else {
+        return Some(HeadState::Unreadable {
+            reason: "nonregular .git marker".to_string(),
+        });
     };
 
-    match fs::read_to_string(&head_path) {
+    match read_git_metadata_file(&head_path) {
         Ok(content) => {
             let trimmed = content.trim();
             if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
@@ -312,6 +379,7 @@ mod tests {
     struct GitFixture {
         root: PathBuf,
         subdir: PathBuf,
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         non_repo: PathBuf,
         commit: String,
     }
@@ -492,6 +560,52 @@ mod tests {
         assert!(worktree.is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn nearest_invalid_marker_never_inherits_outer_workspace() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let fixture = GitFixture::new("marker-boundary");
+        let check_boundary = |checkout: &Path| {
+            let (root, worktree) = find_repo_root(&checkout.join("src"));
+            let root = root.expect("nearest marker remains a checkout boundary");
+            assert_eq!(root.original, checkout.to_string_lossy());
+            assert!(root.canonical.is_none());
+            assert!(root.resolution_error.is_some());
+            assert!(worktree.is_none());
+            assert!(matches!(
+                read_head_state(checkout),
+                Some(HeadState::Unreadable { .. })
+            ));
+        };
+
+        let malformed = fixture.root.join("malformed");
+        fs::create_dir_all(malformed.join("src")).unwrap();
+        fs::write(malformed.join(".git"), b"not a gitdir pointer\n").unwrap();
+        check_boundary(&malformed);
+
+        let dangling = fixture.root.join("dangling");
+        fs::create_dir_all(dangling.join("src")).unwrap();
+        symlink(dangling.join("missing-gitdir"), dangling.join(".git")).unwrap();
+        check_boundary(&dangling);
+
+        let fifo = fixture.root.join("fifo");
+        fs::create_dir_all(fifo.join("src")).unwrap();
+        let marker = fifo.join(".git");
+        let path = std::ffi::CString::new(marker.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path names a marker in this test's owned fixture.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        check_boundary(&fifo);
+
+        assert_eq!(
+            read_head_state(&fixture.root),
+            Some(HeadState::Branch {
+                name: "main".to_string()
+            })
+        );
+    }
+
     #[test]
     fn read_head_state_on_this_repo() {
         let fixture = GitFixture::new("head-state");
@@ -591,6 +705,142 @@ mod tests {
             read_head_state(&dir),
             Some(HeadState::Unreadable {
                 reason: "malformed .git file".to_string()
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_head_state_rejects_oversized_and_fifo_metadata() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = retained_test_dir("invalid-head-files");
+        let oversized = dir.join("oversized");
+        fs::create_dir_all(oversized.join(".git")).unwrap();
+        fs::write(
+            oversized.join(".git/HEAD"),
+            format!("ref: refs/heads/{}", "x".repeat(4096)),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_head_state(&oversized),
+            Some(HeadState::Unreadable { reason }) if reason.contains("4 KiB")
+        ));
+
+        let fifo = dir.join("fifo");
+        fs::create_dir_all(fifo.join(".git")).unwrap();
+        let head = fifo.join(".git/HEAD");
+        let path = std::ffi::CString::new(head.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path names a new FIFO inside this test's retained fixture.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_head_state(&fifo),
+            Some(HeadState::Unreadable { reason }) if reason.contains("regular file")
+        ));
+    }
+
+    #[test]
+    fn parse_gitdir_file_preserves_checkout_local_absolute_and_relative_paths() {
+        let dir = retained_test_dir("gitdir-paths");
+        let checkout = dir.join("checkout");
+        let gitdir = dir.join("main/.git/worktrees/checkout");
+        fs::create_dir_all(&checkout).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        let marker = checkout.join(".git");
+
+        fs::write(&marker, format!("gitdir: {}\n", gitdir.display())).unwrap();
+        assert_eq!(parse_gitdir_file(&marker), Some(gitdir));
+
+        fs::write(&marker, "gitdir: ../main/.git/worktrees/checkout\n").unwrap();
+        assert_eq!(
+            parse_gitdir_file(&marker),
+            Some(checkout.join("../main/.git/worktrees/checkout"))
+        );
+    }
+
+    #[test]
+    fn parse_gitdir_file_rejects_oversized_and_nonregular_markers() {
+        let dir = retained_test_dir("invalid-gitdir");
+        let marker = dir.join(".git");
+        // Even a valid first line must not hide an oversized marker.
+        fs::write(
+            &marker,
+            format!("gitdir: ../repo/.git\n{}", "x".repeat(4096)),
+        )
+        .unwrap();
+        assert_eq!(parse_gitdir_file(&marker), None);
+        assert_eq!(parse_gitdir_file(&dir), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_gitdir_file_rejects_fifo_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = retained_test_dir("fifo-gitdir");
+        let marker = dir.join(".git");
+        let path = std::ffi::CString::new(marker.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a NUL-terminated name in this test's owned directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        assert_eq!(parse_gitdir_file(&marker), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_workspace_for_linked_worktree_uses_its_own_head() {
+        let fixture = GitFixture::new("linked-head");
+        let worktree = fixture.root.parent().unwrap().join("linked");
+        let worktree_arg = worktree.to_str().unwrap();
+        fixture.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "agent-work",
+            "--",
+            worktree_arg,
+            "HEAD",
+        ]);
+        let cwd = worktree.join("nested/working");
+        fs::create_dir_all(&cwd).unwrap();
+        let mut child = OwnedCwdChild::spawn(&cwd);
+        assert!(child.child.try_wait().unwrap().is_none());
+
+        let evidence = resolve_workspace_for_pid(child.child.id());
+        assert_eq!(
+            evidence.repo_root.as_ref().unwrap().effective_path(),
+            fs::canonicalize(&fixture.root).unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            evidence.worktree.as_ref().unwrap().effective_path(),
+            fs::canonicalize(&worktree).unwrap().to_str().unwrap()
+        );
+        assert_eq!(
+            evidence.head_state,
+            Some(HeadState::Branch {
+                name: "agent-work".to_string()
+            })
+        );
+        assert_eq!(
+            read_head_state(&fixture.root),
+            Some(HeadState::Branch {
+                name: "main".to_string()
+            })
+        );
+
+        fixture.git(&["-C", worktree_arg, "checkout", "--detach", &fixture.commit]);
+        assert!(child.child.try_wait().unwrap().is_none());
+        let detached = resolve_workspace_for_pid(child.child.id());
+        assert_eq!(
+            detached.head_state,
+            Some(HeadState::Detached {
+                commit_prefix: fixture.commit[..7].to_string()
+            })
+        );
+        assert_eq!(
+            read_head_state(&fixture.root),
+            Some(HeadState::Branch {
+                name: "main".to_string()
             })
         );
     }

@@ -7,8 +7,8 @@ license = "MIT"
 
 [dependencies]
 # Arrow/Parquet
-arrow = { version = "53", features = ["prettyprint"] }
-parquet = { version = "53", features = ["zstd", "snap", "async"] }
+arrow = { version = "60", features = ["prettyprint", "chrono-tz"] }
+parquet = { version = "60", features = ["zstd", "async"] }
 
 # Core dependencies
 serde.workspace = true
@@ -16,13 +16,16 @@ serde_json.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 thiserror.workspace = true
 tracing = "0.1"
+tempfile = "3"
 
-dirs = "5"
+dirs = "7"
 
 # Internal crates
-pt-common = { path = "../pt-common" }
+pt-redact = { path = "../pt-redact" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
 filetime = "0.2"
 serde_json.workspace = true  # Re-export for test assertions

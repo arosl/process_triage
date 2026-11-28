@@ -59,6 +59,9 @@
     "data_loss_gates": {
       "$ref": "#/$defs/data_loss_gates"
     },
+    "signal": {
+      "$ref": "#/$defs/signal"
+    },
     "load_aware": {
       "$ref": "#/$defs/load_aware"
     },
@@ -174,6 +177,13 @@
         },
         "require_confirmation": {
           "type": "boolean"
+        },
+        "agent_session_window_seconds": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615,
+          "default": 1800,
+          "description": "Recency window for a recognized agent's own open transcript; zero disables this observation without implying inactivity."
         }
       }
     },
@@ -222,14 +232,69 @@
       "required": ["enabled", "method", "alpha"],
       "properties": {
         "enabled": { "type": "boolean" },
-        "method": { "type": "string", "enum": ["bh", "by", "alpha_investing", "none"] },
+        "method": {
+          "type": "string",
+          "enum": ["bayesian", "bh", "by", "alpha_investing", "none"],
+          "default": "bayesian",
+          "description": "Bayesian mode enforces each kill target's model-estimated null probability. BH, BY and alpha investing require valid statistical evidence unavailable in posterior-only saved plans and refuse those kills."
+        },
         "alpha": { "type": "number", "minimum": 0, "maximum": 1 },
-        "min_candidates": { "type": "integer", "minimum": 1 },
+        "min_candidates": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Advisory batch size; never disables posterior-risk execution checks."
+        },
         "lfdr_null": {
           "type": "array",
-          "items": { "type": "string" }
+          "items": { "type": "string", "enum": ["useful", "useful_bad", "abandoned", "zombie"] },
+          "description": "Null hypothesis classes. Empty or omitted uses useful and useful_bad."
         },
         "alpha_investing": { "$ref": "#/$defs/alpha_investing" }
+      }
+    },
+    "signal": {
+      "type": "object",
+      "description": "Signal execution settings recorded with the approved plan policy",
+      "additionalProperties": false,
+      "properties": {
+        "term_grace_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 300000,
+          "default": 5000,
+          "description": "SIGTERM cleanup allowance in milliseconds. A shorter execution deadline times out without early SIGKILL; confirmed SIGTERM ignore may bypass the wait."
+        },
+        "max_parallel_kills": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "default": 4,
+          "description": "Maximum independent direct kills in flight. Safety checks and durable accounting stay serial; stages, related targets, other actions and abort-on-unknown require barriers."
+        },
+        "adaptive_term_grace": {
+          "type": "object",
+          "description": "Opt-in timing adaptation for newly created plans from verified executions of the exact command. Does not change termination eligibility.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "default": false
+            },
+            "min_grace_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300000,
+              "default": 1000,
+              "description": "Minimum learned cleanup allowance, clamped to term_grace_ms."
+            },
+            "min_samples": {
+              "type": "integer",
+              "minimum": 8,
+              "maximum": 64,
+              "default": 8
+            }
+          }
+        }
       }
     },
     "data_loss_gates": {
@@ -265,9 +330,25 @@
         "risky_max": { "type": "number", "minimum": 0 }
       }
     },
+    "pressure_loss": {
+      "type": "object",
+      "description": "Additive pressure cost and explicit heuristic relief fractions",
+      "additionalProperties": false,
+      "properties": {
+        "kappa": { "type": "number", "minimum": 0, "default": 1 },
+        "renice_cpu_relief": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+        "pause_cpu_relief": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 },
+        "pause_io_relief": {
+          "type": "number", "minimum": 0, "maximum": 1, "default": 0,
+          "description": "Opt-in reduction in new I/O submissions while paused or frozen; pending I/O and writeback may continue"
+        },
+        "throttle_cpu_relief": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.5 },
+        "cap_memory_relief": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.1 }
+      }
+    },
     "load_aware": {
       "type": "object",
-      "description": "Load-aware decision tuning for adaptive thresholds",
+      "description": "Additive pressure costs; legacy threshold fields remain parseable",
       "additionalProperties": false,
       "required": ["enabled"],
       "properties": {
@@ -277,7 +358,8 @@
         "memory_used_fraction_high": { "type": "number", "minimum": 0, "maximum": 1 },
         "psi_avg10_high": { "type": "number", "minimum": 0 },
         "weights": { "$ref": "#/$defs/load_weights" },
-        "multipliers": { "$ref": "#/$defs/load_multipliers" }
+        "multipliers": { "$ref": "#/$defs/load_multipliers" },
+        "pressure": { "$ref": "#/$defs/pressure_loss" }
       }
     }
   }

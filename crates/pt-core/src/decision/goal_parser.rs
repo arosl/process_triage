@@ -3,11 +3,15 @@
 //! Parses human-readable goal strings like "free 4GB RAM" or "release port 3000"
 //! into structured goal ASTs for the goal-oriented optimizer.
 
+use super::relief::ReliefGoal;
 use serde::{Deserialize, Serialize};
 
 /// A parsed resource goal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Goal {
+    /// Choose the least disruptive available tier of pressure remedies.
+    /// This is an observed-pressure request, not a quantitative resource target.
+    Relieve(ReliefGoal),
     /// A single resource target.
     Target(ResourceTarget),
     /// Conjunction: all sub-goals must be met.
@@ -17,9 +21,20 @@ pub enum Goal {
 }
 
 impl Goal {
+    /// Disk recovery and verification use one explicitly resolved filesystem.
+    /// Validate typed/deserialized goals too, not just the command parser.
+    pub fn disk_target(&self) -> Result<Option<&ResourceTarget>, GoalParseError> {
+        match self {
+            Self::Target(target) => Ok((target.metric == Metric::Disk).then_some(target)),
+            Self::Relieve(_) => Ok(None),
+            Self::And(parts) | Self::Or(parts) => disk_target_in(parts),
+        }
+    }
+
     /// Canonical string representation for telemetry/caching.
     pub fn canonical(&self) -> String {
         match self {
+            Goal::Relieve(scope) => scope.canonical().to_string(),
             Goal::Target(t) => t.canonical(),
             Goal::And(goals) => {
                 let parts: Vec<String> = goals.iter().map(|g| g.canonical()).collect();
@@ -44,6 +59,11 @@ pub struct ResourceTarget {
     pub comparator: Comparator,
     /// Optional: specific port number for port goals.
     pub port: Option<u16>,
+    /// A directory on the filesystem to reclaim. None selects the filesystem
+    /// containing the caller's current directory, resolved during observation.
+    /// Omit absent fields so older saved goals retain their canonical hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_path: Option<String>,
 }
 
 impl ResourceTarget {
@@ -53,6 +73,15 @@ impl ResourceTarget {
             Metric::Cpu => format!("cpu {} {:.2}%", self.comparator, self.value * 100.0),
             Metric::Port => format!("release port {}", self.port.unwrap_or(0)),
             Metric::FileDescriptors => format!("fds {} {:.0}", self.comparator, self.value),
+            Metric::ProcessCount => {
+                format!("processes {} {:.0}", self.comparator, self.value)
+            }
+            Metric::Disk => {
+                let scope = self.disk_path.as_ref().map_or_else(String::new, |path| {
+                    format!(" on {}", serde_json::Value::String(path.clone()))
+                });
+                format!("free-disk {:.0}B{scope}", self.value)
+            }
         }
     }
 }
@@ -64,6 +93,8 @@ pub enum Metric {
     Cpu,
     Port,
     FileDescriptors,
+    ProcessCount,
+    Disk,
 }
 
 /// Goal comparator.
@@ -100,6 +131,8 @@ pub enum GoalParseError {
     InvalidNumber(String),
     /// Invalid port number.
     InvalidPort(String),
+    /// Disk scope is not a valid absolute directory path.
+    InvalidDiskPath(String),
     /// Ambiguous input.
     Ambiguous(String),
 }
@@ -109,11 +142,15 @@ impl std::fmt::Display for GoalParseError {
         match self {
             Self::EmptyInput => write!(f, "Empty goal string"),
             Self::UnrecognizedFormat(s) => {
-                write!(f, "Unrecognized goal format: \"{}\". Try: \"free 4GB RAM\", \"reduce CPU below 50%\", \"release port 3000\", \"free 100 FDs\"", s)
+                write!(f, "Unrecognized goal format: \"{}\". Try: \"relieve\", \"cpu-pressure\", \"mem-pressure\", \"io-pressure\", \"free 4GB RAM\", \"free-disk 4GB on /data\", \"reduce CPU below 50%\", \"release port 3000\", \"free 100 FDs\", \"free 10 processes\", \"processes < 100\"", s)
             }
             Self::InvalidUnit(u) => write!(f, "Invalid unit: \"{}\". Use: B, KB, MB, GB, TB", u),
             Self::InvalidNumber(n) => write!(f, "Invalid number: \"{}\"", n),
             Self::InvalidPort(p) => write!(f, "Invalid port: \"{}\" (must be 1-65535)", p),
+            Self::InvalidDiskPath(path) => write!(
+                f,
+                "Invalid disk path: {path:?}; use an absolute directory path, optionally JSON-quoted"
+            ),
             Self::Ambiguous(s) => write!(f, "Ambiguous goal: \"{}\"", s),
         }
     }
@@ -122,61 +159,140 @@ impl std::fmt::Display for GoalParseError {
 /// Parse a goal string into a structured Goal.
 ///
 /// Supported formats:
+/// - "relieve", "cpu-pressure", "mem-pressure", "io-pressure"
 /// - "free 4GB RAM"
 /// - "free 500MB memory"
 /// - "reduce CPU below 50%"
+/// - "CPU < 50%" or "CPU <= 50%" (whole-host capacity)
 /// - "free 20% CPU"
 /// - "release port 3000"
+/// - "free port 3000"
 /// - "free 100 FDs"
 /// - "free 50 file descriptors"
+/// - "free 10 processes" (departures from the observed process table)
+/// - "processes < 100" or "processes <= 100" (full census, including protected processes)
+/// - "reduce processes below 100"
+/// - "free-disk 4GB" (filesystem containing the current directory)
+/// - "free-disk 4 GB on /data" (one filesystem per goal request)
 /// - Composition: "free 4GB RAM AND release port 3000"
+///
+/// Composition uses only AND or only OR in a request; mixed operators and
+/// parenthesized expressions are unsupported. Every target consumes its full
+/// input, so unknown qualifiers cannot silently change the requested cleanup.
 pub fn parse_goal(input: &str) -> Result<Goal, GoalParseError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(GoalParseError::EmptyInput);
     }
 
-    // Check for composition.
-    // Split on " AND " or " OR " (case insensitive).
-    let upper = trimmed.to_uppercase();
-
-    if upper.contains(" AND ") {
-        let parts = split_preserving_case(trimmed, " AND ");
-        let goals: Result<Vec<Goal>, GoalParseError> = parts
-            .iter()
-            .map(|p| parse_single_goal(p.trim()).map(Goal::Target))
-            .collect();
-        return Ok(Goal::And(goals?));
+    let relief = match trimmed.to_ascii_lowercase().as_str() {
+        "relieve" => Some(ReliefGoal::All),
+        "cpu-pressure" => Some(ReliefGoal::Cpu),
+        "mem-pressure" => Some(ReliefGoal::Memory),
+        "io-pressure" => Some(ReliefGoal::Io),
+        _ => None,
+    };
+    if let Some(scope) = relief {
+        return Ok(Goal::Relieve(scope));
     }
 
-    if upper.contains(" OR ") {
-        let parts = split_preserving_case(trimmed, " OR ");
-        let goals: Result<Vec<Goal>, GoalParseError> = parts
+    // Only flat conjunctions or flat disjunctions have defined optimizer
+    // semantics. Never resolve mixed operators by silently dropping a branch.
+    // Quoted disk paths may contain either word without composing the goal.
+    let and_parts = split_preserving_case(trimmed, " AND ");
+    let or_parts = split_preserving_case(trimmed, " OR ");
+    if and_parts.len() > 1 && or_parts.len() > 1 {
+        return Err(GoalParseError::Ambiguous(
+            "Mixed AND/OR goals are unsupported; use only AND or only OR in a request".to_string(),
+        ));
+    }
+    if and_parts.len() > 1 {
+        let goals: Result<Vec<Goal>, GoalParseError> = and_parts
             .iter()
             .map(|p| parse_single_goal(p.trim()).map(Goal::Target))
             .collect();
-        return Ok(Goal::Or(goals?));
+        let goals = goals?;
+        validate_disk_target_count(&goals)?;
+        return Ok(Goal::And(goals));
+    }
+
+    if or_parts.len() > 1 {
+        let goals: Result<Vec<Goal>, GoalParseError> = or_parts
+            .iter()
+            .map(|p| parse_single_goal(p.trim()).map(Goal::Target))
+            .collect();
+        let goals = goals?;
+        validate_disk_target_count(&goals)?;
+        return Ok(Goal::Or(goals));
     }
 
     parse_single_goal(trimmed).map(Goal::Target)
 }
 
+fn validate_disk_target_count(goals: &[Goal]) -> Result<(), GoalParseError> {
+    disk_target_in(goals).map(|_| ())
+}
+
+fn disk_target_in(goals: &[Goal]) -> Result<Option<&ResourceTarget>, GoalParseError> {
+    let mut found = None;
+    for goal in goals {
+        if let Some(target) = goal.disk_target()? {
+            if found.is_some() {
+                return Err(GoalParseError::Ambiguous(
+                    "Use one disk target per request so planned and measured recovery share one filesystem"
+                        .to_string(),
+                ));
+            }
+            found = Some(target);
+        }
+    }
+    Ok(found)
+}
+
 /// Split a string on a separator (case-insensitive) but preserve original case.
 fn split_preserving_case<'a>(input: &'a str, sep: &str) -> Vec<&'a str> {
-    let upper_input = input.to_uppercase();
-    let upper_sep = sep.to_uppercase();
+    // Preserve byte offsets into the original string. Unicode case folding can
+    // change its length (for example, the ligature ﬃ becomes three letters).
+    let upper_input = input.to_ascii_uppercase();
+    let upper_sep = sep.to_ascii_uppercase();
     let mut parts = Vec::new();
     let mut start = 0;
 
-    while let Some(pos) = upper_input[start..].find(&upper_sep) {
-        parts.push(&input[start..start + pos]);
-        start += pos + sep.len();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (pos, byte) in input.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if quoted && byte == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if byte == b'"' {
+            quoted = !quoted;
+            continue;
+        }
+        if !quoted
+            && pos >= start
+            && upper_input.as_bytes().get(pos..pos + upper_sep.len()) == Some(upper_sep.as_bytes())
+        {
+            parts.push(&input[start..pos]);
+            start = pos + sep.len();
+        }
     }
     parts.push(&input[start..]);
     parts
 }
 
 fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
+    if input
+        .split_whitespace()
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("free-disk"))
+    {
+        return parse_disk_goal(input);
+    }
     let lower = input.to_lowercase();
     let tokens: Vec<&str> = lower.split_whitespace().collect();
 
@@ -184,8 +300,8 @@ fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
         return Err(GoalParseError::EmptyInput);
     }
 
-    // "release port <N>"
-    if tokens.len() >= 3 && tokens[0] == "release" && tokens[1] == "port" {
+    // "release port <N>" / "free port <N>"
+    if tokens.len() == 3 && matches!(tokens[0], "release" | "free") && tokens[1] == "port" {
         let port_str = tokens[2];
         let port: u16 = port_str
             .parse()
@@ -198,20 +314,51 @@ fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
             value: port as f64,
             comparator: Comparator::Release,
             port: Some(port),
+            disk_path: None,
         });
     }
 
+    // "CPU < <N>%" / "CPU <= <N>%", including compact forms.
+    if let Some(rest) = lower.strip_prefix("cpu") {
+        let rest = rest.trim_start();
+        if let Some(amount) = rest.strip_prefix("<=").or_else(|| rest.strip_prefix('<')) {
+            return Ok(ResourceTarget {
+                metric: Metric::Cpu,
+                value: parse_cpu_fraction(amount.trim())?,
+                comparator: Comparator::ReduceBelow,
+                port: None,
+                disk_path: None,
+            });
+        }
+    }
+
+    // Process counts are discrete: < N means at most N - 1. Preserve that
+    // distinction when converting to the optimizer's inclusive upper bound.
+    if let Some(rest) = lower.strip_prefix("processes") {
+        let rest = rest.trim_start();
+        if let Some(amount) = rest.strip_prefix("<=") {
+            return process_count_target(amount.trim(), Comparator::ReduceBelow, false);
+        }
+        if let Some(amount) = rest.strip_prefix('<') {
+            return process_count_target(amount.trim(), Comparator::ReduceBelow, true);
+        }
+    }
+    if tokens.len() == 4
+        && tokens[0] == "reduce"
+        && tokens[1] == "processes"
+        && tokens[2] == "below"
+    {
+        return process_count_target(tokens[3], Comparator::ReduceBelow, true);
+    }
+
     // "reduce CPU below <N>%"
-    if tokens.len() >= 4 && tokens[0] == "reduce" && tokens[1] == "cpu" && tokens[2] == "below" {
-        let pct_str = tokens[3].trim_end_matches('%');
-        let pct: f64 = pct_str
-            .parse()
-            .map_err(|_| GoalParseError::InvalidNumber(pct_str.to_string()))?;
+    if tokens.len() == 4 && tokens[0] == "reduce" && tokens[1] == "cpu" && tokens[2] == "below" {
         return Ok(ResourceTarget {
             metric: Metric::Cpu,
-            value: pct / 100.0,
+            value: parse_cpu_fraction(tokens[3])?,
             comparator: Comparator::ReduceBelow,
             port: None,
+            disk_path: None,
         });
     }
 
@@ -219,24 +366,24 @@ fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
     if tokens.len() >= 3 && tokens[0] == "free" {
         let amount_str = tokens[1];
 
+        if tokens.len() == 3 && matches!(tokens[2], "process" | "processes") {
+            return process_count_target(amount_str, Comparator::FreeAtLeast, false);
+        }
+
         // CPU percentage: "free 20% CPU"
-        if amount_str.ends_with('%') && (tokens[2] == "cpu") {
-            let pct_str = amount_str.trim_end_matches('%');
-            let pct: f64 = pct_str
-                .parse()
-                .map_err(|_| GoalParseError::InvalidNumber(pct_str.to_string()))?;
+        if tokens.len() == 3 && amount_str.ends_with('%') && tokens[2] == "cpu" {
             return Ok(ResourceTarget {
                 metric: Metric::Cpu,
-                value: pct / 100.0,
+                value: parse_cpu_fraction(amount_str)?,
                 comparator: Comparator::FreeAtLeast,
                 port: None,
+                disk_path: None,
             });
         }
 
         // FDs: "free 100 FDs" or "free 100 file descriptors"
-        if tokens[2] == "fds"
-            || tokens[2] == "fd"
-            || (tokens.len() >= 4 && tokens[2] == "file" && tokens[3] == "descriptors")
+        if (tokens.len() == 3 && matches!(tokens[2], "fds" | "fd"))
+            || (tokens.len() == 4 && tokens[2] == "file" && tokens[3] == "descriptors")
         {
             let n: f64 = amount_str
                 .parse()
@@ -246,17 +393,19 @@ fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
                 value: n,
                 comparator: Comparator::FreeAtLeast,
                 port: None,
+                disk_path: None,
             });
         }
 
         // Memory: "free 4GB RAM" or "free 500MB memory"
-        if tokens[2] == "ram" || tokens[2] == "memory" || tokens[2] == "mem" {
+        if tokens.len() == 3 && matches!(tokens[2], "ram" | "memory" | "mem") {
             let bytes = parse_memory_amount(amount_str)?;
             return Ok(ResourceTarget {
                 metric: Metric::Memory,
                 value: bytes,
                 comparator: Comparator::FreeAtLeast,
                 port: None,
+                disk_path: None,
             });
         }
 
@@ -271,6 +420,88 @@ fn parse_single_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
     }
 
     Err(GoalParseError::UnrecognizedFormat(input.to_string()))
+}
+
+fn process_count_target(
+    amount: &str,
+    comparator: Comparator,
+    strict_upper_bound: bool,
+) -> Result<ResourceTarget, GoalParseError> {
+    // A process count is an integer bounded by the PID representation; this
+    // also rejects NaN, infinity, fractional counts and lossy f64 rounding.
+    let invalid = || GoalParseError::InvalidNumber(amount.to_string());
+    let count = amount.parse::<u32>().map_err(|_| invalid())?;
+    let count = if strict_upper_bound {
+        count.checked_sub(1).ok_or_else(invalid)?
+    } else {
+        count
+    };
+    Ok(ResourceTarget {
+        metric: Metric::ProcessCount,
+        value: f64::from(count),
+        comparator,
+        port: None,
+        disk_path: None,
+    })
+}
+
+fn parse_disk_goal(input: &str) -> Result<ResourceTarget, GoalParseError> {
+    let rest = input
+        .split_once(char::is_whitespace)
+        .map(|(_, rest)| rest.trim())
+        .ok_or_else(|| GoalParseError::UnrecognizedFormat(input.to_string()))?;
+    let lower = rest.to_ascii_lowercase();
+    let (amount, path) = match lower.find(" on ") {
+        Some(at) => (&rest[..at], Some(rest[at + 4..].trim())),
+        None => (rest, None),
+    };
+    let words: Vec<_> = amount.split_whitespace().collect();
+    if words.is_empty() || words.len() > 2 {
+        return Err(GoalParseError::UnrecognizedFormat(input.to_string()));
+    }
+    if words.len() == 2 && !words[1].bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Err(GoalParseError::InvalidUnit(words[1].to_string()));
+    }
+    let amount = words.join("");
+    let bytes = parse_memory_amount(&amount)?;
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= u64::MAX as f64 {
+        return Err(GoalParseError::InvalidNumber(amount));
+    }
+    let disk_path = path
+        .map(|path| {
+            let decoded = if path.starts_with('"') {
+                serde_json::from_str::<String>(path)
+                    .map_err(|_| GoalParseError::InvalidDiskPath(path.to_string()))?
+            } else {
+                path.to_string()
+            };
+            if !decoded.starts_with('/')
+                || decoded.chars().any(char::is_control)
+                || decoded.len() > 4096
+            {
+                return Err(GoalParseError::InvalidDiskPath(decoded));
+            }
+            Ok(decoded)
+        })
+        .transpose()?;
+    Ok(ResourceTarget {
+        metric: Metric::Disk,
+        value: bytes.ceil(),
+        comparator: Comparator::FreeAtLeast,
+        port: None,
+        disk_path,
+    })
+}
+
+/// CPU goals are fractions of the whole host, not percentages of one core.
+fn parse_cpu_fraction(amount: &str) -> Result<f64, GoalParseError> {
+    let number = amount.strip_suffix('%').unwrap_or(amount);
+    let percent = number
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && (0.0..=100.0).contains(value))
+        .ok_or_else(|| GoalParseError::InvalidNumber(amount.to_string()))?;
+    Ok(percent / 100.0)
 }
 
 /// Parse a memory amount string like "4GB", "500MB", "1024B" into bytes.
@@ -308,6 +539,102 @@ fn parse_memory_amount(s: &str) -> Result<f64, GoalParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_goals_bind_one_preserved_path_and_roundtrip() {
+        for (input, expected_bytes, path) in [
+            ("free-disk 1.5GB", 1_610_612_736.0, None),
+            (
+                "FREE-DISK 2 GiB on /Data/Builds",
+                2_147_483_648.0,
+                Some("/Data/Builds"),
+            ),
+            ("free-disk 0B on /", 0.0, Some("/")),
+            (
+                r#"free-disk 1MB on "/dåta/Build AND Cache""#,
+                1_048_576.0,
+                Some("/dåta/Build AND Cache"),
+            ),
+        ] {
+            let goal = parse_goal(input).unwrap();
+            let target = goal.disk_target().unwrap().unwrap();
+            assert_eq!(target.metric, Metric::Disk);
+            assert_eq!(target.value, expected_bytes);
+            assert_eq!(target.disk_path.as_deref(), path);
+            assert_eq!(target.port, None);
+            assert_eq!(parse_goal(&goal.canonical()).unwrap(), goal);
+            assert_eq!(
+                serde_json::from_str::<Goal>(&serde_json::to_string(&goal).unwrap()).unwrap(),
+                goal
+            );
+        }
+    }
+
+    #[test]
+    fn disk_composition_keeps_filesystem_scope_unambiguous() {
+        let goal = parse_goal(r#"free-disk 1GB on "/Build AND Cache" AND free 2GB RAM"#).unwrap();
+        assert_eq!(
+            goal.disk_target().unwrap().unwrap().disk_path.as_deref(),
+            Some("/Build AND Cache")
+        );
+        for input in [
+            "free-disk 1GB on /data AND free-disk 2GB on /other",
+            "free-disk 1GB OR free-disk 2GB",
+            "free-disk -1GB",
+            "free-disk NaNGB",
+            "free-disk 18446744073709551616B",
+            "free-disk 1 2GB",
+            "free-disk 1GB on relative",
+            "free-disk 1GB on",
+            r#"free-disk 1GB on "/data" trailing"#,
+            "free-disk 1GB on /bad\npath",
+        ] {
+            assert!(parse_goal(input).is_err(), "accepted {input:?}");
+        }
+        let typed = Goal::And(vec![
+            parse_goal("free-disk 1GB").unwrap(),
+            parse_goal("free-disk 2GB").unwrap(),
+        ]);
+        assert!(typed.disk_target().is_err());
+    }
+
+    #[test]
+    fn older_goal_json_does_not_gain_an_empty_disk_scope() {
+        let original = serde_json::json!({
+            "metric": "Memory", "value": 4096.0,
+            "comparator": "FreeAtLeast", "port": null,
+        });
+        let target: ResourceTarget = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(target.disk_path, None);
+        assert_eq!(serde_json::to_value(target).unwrap(), original);
+    }
+
+    #[test]
+    fn pressure_goals_round_trip_without_implying_resource_targets() {
+        for (input, scope) in [
+            ("relieve", ReliefGoal::All),
+            ("cpu-pressure", ReliefGoal::Cpu),
+            ("mem-pressure", ReliefGoal::Memory),
+            ("io-pressure", ReliefGoal::Io),
+        ] {
+            let goal = Goal::Relieve(scope);
+            assert_eq!(
+                parse_goal(&format!("  {}  ", input.to_ascii_uppercase())),
+                Ok(goal.clone())
+            );
+            assert_eq!(parse_goal(&goal.canonical()), Ok(goal.clone()));
+            let encoded = serde_json::to_string(&goal).unwrap();
+            assert_eq!(serde_json::from_str::<Goal>(&encoded).unwrap(), goal);
+        }
+        for input in [
+            "relieve AND free 4GB RAM",
+            "cpu-pressure OR free 10% CPU",
+            "relieve extra",
+            "io-pressure 10%",
+        ] {
+            assert!(parse_goal(input).is_err(), "{input}");
+        }
+    }
 
     #[test]
     fn test_free_memory() {
@@ -357,6 +684,34 @@ mod tests {
     }
 
     #[test]
+    fn cpu_threshold_aliases_and_canonical_form_round_trip() {
+        let expected = parse_goal("reduce CPU below 50%").unwrap();
+        for input in ["CPU < 50%", "cpu<=50%", "CpU <= 50%"] {
+            assert_eq!(parse_goal(input).unwrap(), expected, "{input}");
+        }
+        assert_eq!(parse_goal(&expected.canonical()).unwrap(), expected);
+        let combined = parse_goal("CPU < 80% AND free 4GB RAM").unwrap();
+        assert!(matches!(combined, Goal::And(parts) if parts.len() == 2));
+    }
+
+    #[test]
+    fn cpu_targets_are_finite_whole_host_percentages() {
+        for amount in ["-1", "100.1", "NaN", "inf", "1e309", "20%", "20 extra"] {
+            for input in [
+                format!("CPU < {amount}%"),
+                format!("reduce CPU below {amount}%"),
+                format!("free {amount}% CPU"),
+            ] {
+                assert!(parse_goal(&input).is_err(), "{input}");
+            }
+        }
+        assert!(parse_goal("CPU <= 0%").is_ok());
+        assert!(parse_goal("CPU <= 100%").is_ok());
+        assert!(parse_goal("reduce CPU below 50% extra").is_err());
+        assert!(parse_goal("free 20% CPU extra").is_err());
+    }
+
+    #[test]
     fn test_release_port() {
         let goal = parse_goal("release port 3000").unwrap();
         if let Goal::Target(t) = goal {
@@ -365,6 +720,86 @@ mod tests {
         } else {
             panic!("Expected Target");
         }
+    }
+
+    #[test]
+    fn free_port_is_the_same_goal_as_release_port() {
+        for port in [1, 3000, 65535] {
+            assert_eq!(
+                parse_goal(&format!("FrEe PoRt {port}")),
+                parse_goal(&format!("release port {port}")),
+            );
+        }
+        assert!(parse_goal("free port 0").is_err());
+        assert!(parse_goal("free port 65536").is_err());
+        assert!(parse_goal("free port 3000 extra").is_err());
+        let goal = parse_goal("free 10 FDs AND free port 3000").unwrap();
+        assert!(matches!(goal, Goal::And(parts) if parts.len() == 2));
+    }
+
+    #[test]
+    fn composite_invalid_unicode_does_not_corrupt_byte_offsets() {
+        for input in ["ﬃ AND free port 3000", "ſ OR free port 3000"] {
+            assert!(parse_goal(input).is_err());
+        }
+    }
+
+    #[test]
+    fn process_count_goals_preserve_discrete_upper_bounds() {
+        for (input, comparator, value) in [
+            ("free 10 processes", Comparator::FreeAtLeast, 10.0),
+            ("FrEe 1 PrOcEsS", Comparator::FreeAtLeast, 1.0),
+            ("free 0 processes", Comparator::FreeAtLeast, 0.0),
+            ("processes < 100", Comparator::ReduceBelow, 99.0),
+            ("processes<=100", Comparator::ReduceBelow, 100.0),
+            ("reduce processes below 1", Comparator::ReduceBelow, 0.0),
+            ("processes <= 0", Comparator::ReduceBelow, 0.0),
+        ] {
+            let Goal::Target(target) = parse_goal(input).unwrap() else {
+                panic!("expected process-count target for {input}");
+            };
+            assert_eq!(target.metric, Metric::ProcessCount, "{input}");
+            assert_eq!(target.comparator, comparator, "{input}");
+            assert_eq!(target.value, value, "{input}");
+            assert!(target.port.is_none());
+            assert!(target.disk_path.is_none());
+        }
+        assert_eq!(
+            parse_goal("processes < 100").unwrap().canonical(),
+            "processes <= 99"
+        );
+        assert!(matches!(
+            parse_goal("free 2 processes AND free 1GB RAM"),
+            Ok(Goal::And(parts)) if parts.len() == 2
+        ));
+        assert!(matches!(
+            parse_goal("processes < 100 OR free 20 FDs"),
+            Ok(Goal::Or(parts)) if parts.len() == 2
+        ));
+    }
+
+    #[test]
+    fn process_count_goals_reject_impossible_and_inexact_counts() {
+        for input in [
+            "processes < 0",
+            "reduce processes below 0",
+            "free -1 processes",
+            "free 1.5 processes",
+            "free 1e3 processes",
+            "free NaN processes",
+            "free inf processes",
+            "free 4294967296 processes",
+            "processes <= -1",
+            "processes < 1.5",
+            "free 2 processes extra",
+            "processes <= 2 extra",
+        ] {
+            assert!(parse_goal(input).is_err(), "{input}");
+        }
+        let Goal::Target(target) = parse_goal("free 4294967295 processes").unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(target.value, f64::from(u32::MAX));
     }
 
     #[test]
@@ -386,6 +821,105 @@ mod tests {
             assert!((t.value - 50.0).abs() < 0.01);
         } else {
             panic!("Expected Target");
+        }
+    }
+
+    #[test]
+    fn memory_and_fd_targets_consume_every_token() {
+        for target in [
+            "free 4GB RAM",
+            "free 500MB memory",
+            "free 256B mem",
+            "free 100 FDs",
+            "free 1 fd",
+            "free 50 file descriptors",
+        ] {
+            assert!(parse_goal(target).is_ok(), "valid target: {target}");
+            for suffix in [
+                " extra",
+                " except important workloads",
+                " on /data",
+                " AND",
+                " OR",
+                " && release port 3000",
+                " || release port 3000",
+                "\tAND\trelease port 3000",
+            ] {
+                let input = format!("{target}{suffix}");
+                assert!(parse_goal(&input).is_err(), "accepted {input:?}");
+            }
+        }
+
+        // Exact matching must retain documented aliases, case folding and
+        // whitespace within an individual target.
+        let memory = parse_goal("free 4GB RAM").unwrap();
+        for input in ["FrEe 4gb MeMoRy", " free\t4GB\tmem "] {
+            assert_eq!(parse_goal(input), Ok(memory.clone()), "{input:?}");
+        }
+        let fds = parse_goal("free 50 FDs").unwrap();
+        for input in ["free 50 fd", " FrEe\t50\tFiLe\tDeScRiPtOrS "] {
+            assert_eq!(parse_goal(input), Ok(fds.clone()), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn mixed_boolean_goals_never_discard_a_branch() {
+        for input in [
+            "free 4GB RAM OR release port 3000 AND free 100 FDs",
+            "free 50 file descriptors OR free 20% CPU AND free 4GB RAM",
+            "release port 3000 AND free 100 FDs OR free 4GB RAM",
+            "free 4GB RAM and release port 3000 or free 100 FDs",
+            "free 4GB RAM OR (release port 3000 AND free 100 FDs)",
+        ] {
+            assert!(
+                matches!(parse_goal(input), Err(GoalParseError::Ambiguous(_))),
+                "mixed operators need an explicit refusal: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn flat_compositions_preserve_all_targets_and_quoted_disk_paths() {
+        let targets = ["free 4GB RAM", "release port 3000", "free 100 FDs"];
+        let expected: Vec<_> = targets
+            .iter()
+            .map(|input| parse_goal(input).unwrap())
+            .collect();
+        assert_eq!(
+            parse_goal(&targets.join(" AND ")),
+            Ok(Goal::And(expected.clone()))
+        );
+        assert_eq!(parse_goal(&targets.join(" or ")), Ok(Goal::Or(expected)));
+
+        let disk = r#"free-disk 1GB on "/Data/Build AND Cache OR Scratch""#;
+        let expected = vec![
+            parse_goal(disk).unwrap(),
+            parse_goal("free 100 file descriptors").unwrap(),
+        ];
+        assert_eq!(
+            parse_goal(&format!("{disk} AND free 100 file descriptors")),
+            Ok(Goal::And(expected.clone()))
+        );
+        assert_eq!(
+            parse_goal(&format!("{disk} OR free 100 file descriptors")),
+            Ok(Goal::Or(expected))
+        );
+    }
+
+    #[test]
+    fn malformed_compositions_never_leave_an_executable_prefix() {
+        for input in [
+            "AND free 4GB RAM",
+            "OR free 100 FDs",
+            "free 4GB RAM AND AND free 100 FDs",
+            "free 100 FDs OR OR free 4GB RAM",
+            "free 4GB RAM AND OR release port 3000",
+            "free 4GB RAM AND (free 100 FDs)",
+            "(free 4GB RAM OR free 100 FDs)",
+            "free 4GB RAM garbage AND free 100 FDs",
+            "release port 3000 OR free 100 file descriptors trailing",
+        ] {
+            assert!(parse_goal(input).is_err(), "accepted {input:?}");
         }
     }
 

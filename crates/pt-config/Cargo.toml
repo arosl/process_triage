@@ -8,12 +8,12 @@ license = "MIT"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-schemars = { version = "1.2.2", features = ["chrono04"] }
+schemars = { version = "1.2.3", features = ["chrono04"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror.workspace = true
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
-dirs = "5"
+dirs = "7"
 hostname = "0.4"
 
 # Internal crates

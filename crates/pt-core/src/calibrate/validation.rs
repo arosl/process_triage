@@ -1,15 +1,14 @@
 //! Model validation framework for shadow mode.
 //!
-//! Tracks predictions against ground truth outcomes to evaluate model accuracy.
-//! When a process eventually terminates (user kill, natural exit, crash, etc.),
-//! this module compares the prediction with the actual outcome.
+//! Tracks predictions against explicit human verdicts to evaluate model accuracy.
+//! Process exit causes are retained for diagnosis, but do not by themselves
+//! establish whether a process was abandoned or useful.
 //!
 //! # Ground Truth Sources
 //!
-//! - **User action**: Confirmed kill (validates prediction) or spare (rejects it)
-//! - **Natural exit**: Normal completion after expected lifetime
-//! - **Crash**: Non-zero exit code or signal
-//! - **Timeout**: Process exceeded maximum tracking window without resolution
+//! - **Human verdict**: Explicit kill or spare judgment, independent of the model
+//! - **Unlabeled outcome**: Normal exit, crash, external/OOM kill, shutdown,
+//!   disappearance, or expiration without a human verdict
 //!
 //! # Feedback Loop
 //!
@@ -23,10 +22,11 @@ use chrono::{DateTime, Utc};
 use pt_telemetry::shadow::{EventType, Observation, ProcessEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     bias::{analyze_bias, BiasAnalysis},
+    curve::CalibrationCurve,
     metrics::{compute_metrics, CalibrationMetrics},
     report::CalibrationReport,
     CalibrationData, CalibrationError, CalibrationQuality,
@@ -36,12 +36,12 @@ use super::{
 /// computes calibration metrics.
 pub const MIN_LABELS_PER_CLASS: usize = 5;
 
-/// How a process actually terminated.
+/// An explicit human verdict or an observed process outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GroundTruth {
-    /// User confirmed kill via pt (prediction validated).
+    /// Explicit human kill verdict, not inferred from a successful action.
     UserKilled,
-    /// User explicitly spared the process (prediction rejected for kill recs).
+    /// Explicit human spare verdict, not inferred from continued execution.
     UserSpared,
     /// Process exited normally (exit code 0).
     NormalExit,
@@ -62,20 +62,34 @@ pub enum GroundTruth {
 }
 
 impl GroundTruth {
-    /// Whether this ground truth indicates the process was truly abandoned.
+    /// A supported abandonment label, when independent evidence supplies one.
     ///
-    /// Conservative: only `UserKilled` and `ExternalKill` count as confirmed
-    /// abandoned. `Crash` is ambiguous (could be a bug in a useful process).
-    pub fn is_abandoned(&self) -> bool {
-        matches!(self, GroundTruth::UserKilled | GroundTruth::ExternalKill)
+    /// An external kill (including OOM), crash or shutdown can end either useful
+    /// or abandoned work. Even exit code zero says only how the process ended.
+    /// Keep those outcomes unknown instead of turning them into training labels.
+    pub fn abandonment_label(&self) -> Option<bool> {
+        match self {
+            Self::UserKilled => Some(true),
+            Self::UserSpared => Some(false),
+            Self::NormalExit
+            | Self::Crash
+            | Self::ExternalKill
+            | Self::SystemShutdown
+            | Self::StillRunning
+            | Self::Expired
+            | Self::Vanished => None,
+        }
     }
 
-    /// Whether this outcome is resolved (not pending).
+    /// Whether an explicit verdict supports abandonment. False also includes
+    /// unknown outcomes; use `abandonment_label` when a negative label is needed.
+    pub fn is_abandoned(&self) -> bool {
+        self.abandonment_label() == Some(true)
+    }
+
+    /// Whether the abandonment judgment is resolved, not merely the process exit.
     pub fn is_resolved(&self) -> bool {
-        !matches!(
-            self,
-            GroundTruth::StillRunning | GroundTruth::Expired | GroundTruth::Vanished
-        )
+        self.abandonment_label().is_some()
     }
 }
 
@@ -97,10 +111,10 @@ pub struct ValidationRecord {
     pub comm: String,
     /// Timestamp of the prediction.
     pub predicted_at: DateTime<Utc>,
-    /// Ground truth outcome (None if not yet resolved).
+    /// Recorded verdict or process outcome (None if not yet observed).
     #[serde(default)]
     pub ground_truth: Option<GroundTruth>,
-    /// Timestamp of resolution (None if not yet resolved).
+    /// Time the outcome was recorded, including outcomes without a label.
     #[serde(default)]
     pub resolved_at: Option<DateTime<Utc>>,
     /// Process exit code if available.
@@ -118,15 +132,13 @@ pub struct ValidationRecord {
 }
 
 impl ValidationRecord {
-    /// Convert to CalibrationData if resolved.
+    /// Convert only supported labels to calibration data. An observed exit cause
+    /// without a verdict remains available in this record, but is not training data.
     pub fn to_calibration_data(&self) -> Option<CalibrationData> {
-        let gt = self.ground_truth?;
-        if !gt.is_resolved() {
-            return None;
-        }
+        let actual = self.ground_truth?.abandonment_label()?;
         Some(CalibrationData {
             predicted: self.predicted_abandoned,
-            actual: gt.is_abandoned(),
+            actual,
             proc_type: self.proc_type.clone(),
             score: Some(self.predicted_abandoned * 100.0),
             timestamp: Some(self.predicted_at.timestamp()),
@@ -142,8 +154,28 @@ pub struct CategoryValidation {
     pub category: String,
     /// Total predictions in this category.
     pub total: usize,
-    /// Resolved predictions.
+    /// Predictions with supported labels.
     pub resolved: usize,
+    /// Explicit kill and spare verdicts for predictions made in this category.
+    #[serde(default)]
+    pub positive_labels: usize,
+    #[serde(default)]
+    pub negative_labels: usize,
+    /// Recorded outcomes without a supported abandonment verdict.
+    #[serde(default)]
+    pub unlabeled_outcomes: usize,
+    /// Predictions awaiting an outcome or verdict.
+    #[serde(default)]
+    pub pending_predictions: usize,
+    /// Reliability metrics require at least `MIN_LABELS_PER_CLASS` labels of
+    /// each class in this category, independent of support in other categories.
+    #[serde(default)]
+    pub metrics: Option<CalibrationMetrics>,
+    #[serde(default)]
+    pub quality: Option<CalibrationQuality>,
+    /// Reliability diagram bins from exactly the same supported labels as metrics.
+    #[serde(default)]
+    pub curve: Option<CalibrationCurve>,
     /// True positives (predicted abandoned, actually abandoned).
     pub true_positives: usize,
     /// False positives (predicted abandoned, actually useful).
@@ -152,11 +184,11 @@ pub struct CategoryValidation {
     pub true_negatives: usize,
     /// False negatives (predicted useful, actually abandoned).
     pub false_negatives: usize,
-    /// Accuracy rate.
+    /// Observed accuracy among supported labels (a descriptive frequency).
     pub accuracy: f64,
-    /// Precision for kill recommendations.
+    /// Observed precision for kill recommendations.
     pub precision: f64,
-    /// Recall for kill recommendations.
+    /// Observed recall for kill recommendations.
     pub recall: f64,
 }
 
@@ -168,7 +200,7 @@ pub struct ValidationReport {
     pub to: DateTime<Utc>,
     /// Total predictions tracked.
     pub total_predictions: usize,
-    /// Predictions with resolved outcomes.
+    /// Predictions with supported abandonment labels.
     pub resolved_predictions: usize,
     /// Predictions still pending.
     pub pending_predictions: usize,
@@ -177,11 +209,11 @@ pub struct ValidationReport {
     pub positive_labels: usize,
     #[serde(default)]
     pub negative_labels: usize,
-    /// Predictions whose process ended without an observable outcome (e.g. it
-    /// vanished between shadow samples): closed, but not labels.
+    /// Recorded outcomes without a supported abandonment label, including
+    /// known exit causes and processes that vanished between shadow samples.
     #[serde(default)]
     pub unlabeled_outcomes: usize,
-    /// Overall calibration metrics (from resolved data). `None` until both classes
+    /// Overall calibration metrics (from supported labels). `None` until both classes
     /// have at least `MIN_LABELS_PER_CLASS` labels: with one class only, calibration
     /// figures are meaningless.
     pub metrics: Option<CalibrationMetrics>,
@@ -197,6 +229,57 @@ pub struct ValidationReport {
     pub top_false_negatives: Vec<FalseOutcome>,
     /// Prior adjustment recommendations.
     pub recommendations: Vec<PriorAdjustment>,
+}
+
+impl ValidationReport {
+    /// A readable category appendix, including categories that do not yet have
+    /// enough independent labels for calibration. The structured report also
+    /// retains the full reliability-curve bins for supported categories.
+    pub fn category_summary(&self) -> String {
+        if self.by_category.is_empty() {
+            return String::new();
+        }
+        let mut output = String::from("Calibration by signature category\n");
+        for category in &self.by_category {
+            output.push_str(&format!(
+                "  {}: {} predictions; {} kill labels, {} spare labels; {} unlabeled outcomes, {} pending\n",
+                category.category,
+                category.total,
+                category.positive_labels,
+                category.negative_labels,
+                category.unlabeled_outcomes,
+                category.pending_predictions,
+            ));
+            if let Some(metrics) = &category.metrics {
+                output.push_str(&format!(
+                    "    ECE {:.4}; Brier {:.4}; log loss {:.4}; AUC-ROC {:.4} (n={})\n",
+                    metrics.ece,
+                    metrics.brier_score,
+                    metrics.log_loss,
+                    metrics.auc_roc,
+                    metrics.sample_count,
+                ));
+                if let Some(curve) = &category.curve {
+                    for bin in curve.bins.iter().filter(|bin| bin.count > 0) {
+                        output.push_str(&format!(
+                            "    {:>3.0}-{:>3.0}%: predicted {:>5.1}%, observed {:>5.1}% (n={})\n",
+                            bin.lower * 100.0,
+                            bin.upper * 100.0,
+                            bin.mean_predicted * 100.0,
+                            bin.actual_rate * 100.0,
+                            bin.count,
+                        ));
+                    }
+                }
+            } else {
+                output.push_str(&format!(
+                    "    Calibration unavailable; requires at least {} kill and {} spare labels in this category.\n",
+                    MIN_LABELS_PER_CLASS, MIN_LABELS_PER_CLASS,
+                ));
+            }
+        }
+        output
+    }
 }
 
 /// A false prediction for reporting.
@@ -367,7 +450,7 @@ impl ValidationEngine {
         &self.records
     }
 
-    /// Get resolved records only.
+    /// Get records with supported abandonment labels only.
     pub fn resolved_records(&self) -> Vec<&ValidationRecord> {
         self.records
             .iter()
@@ -387,22 +470,120 @@ impl ValidationEngine {
     ///
     /// The prediction calibrated is P(abandoned or zombie), the quantity pt displays
     /// as its score and gates robot kills on (not P(abandoned) alone).
+    /// Only the first valid human verdict for a process incarnation may supply a
+    /// label. Later predictions may already incorporate that verdict in their
+    /// learned prior, even when no prediction existed before the first verdict.
+    /// Legacy explicit verdicts carried by exit-event hints follow the same rule.
     pub fn from_shadow_observations(observations: &[Observation], threshold: f64) -> Self {
         let predicted = |obs: &Observation| {
             f64::from(obs.belief.p_abandoned + obs.belief.p_zombie).clamp(0.0, 1.0)
         };
         let mut engine = ValidationEngine::new(threshold);
-        let mut ordered: Vec<&Observation> = observations.iter().collect();
-        ordered.sort_by_key(|a| a.timestamp);
-
-        for obs in ordered {
-            let exit_event = obs
+        let mut ordered = Vec::new();
+        for obs in observations {
+            if obs
                 .events
                 .iter()
-                .find(|event| event.event_type == EventType::ProcessExit);
+                .any(|event| event.event_type == EventType::HumanVerdict)
+            {
+                // Verdict observations have no prediction. Even an invalid verdict
+                // must not turn their default belief into a calibration sample.
+                for event in &obs.events {
+                    if event.event_type == EventType::HumanVerdict
+                        && event.timestamp <= obs.timestamp
+                    {
+                        ordered.push((event.timestamp, 0, obs, Some(event)));
+                    }
+                }
+            } else {
+                let exit_event = obs
+                    .events
+                    .iter()
+                    .find(|event| event.event_type == EventType::ProcessExit);
+                let at = exit_event.map_or(obs.timestamp, |event| event.timestamp);
+                if at <= obs.timestamp {
+                    let order = if exit_event.is_some_and(is_explicit_shadow_verdict) {
+                        0
+                    } else {
+                        1
+                    };
+                    ordered.push((at, order, obs, exit_event));
+                }
+            }
+        }
+        // Replay by event time even when a verdict was flushed after a newer
+        // prediction. Verdicts precede equal-time predictions: a label must be
+        // strictly later than the prediction it evaluates.
+        ordered.sort_by_key(|(at, order, _, _)| (*at, *order));
+        let mut latest_predictions: HashMap<(String, u32), usize> = HashMap::new();
+        let mut verdict_identities = HashSet::new();
 
-            if let Some(exit_event) = exit_event {
-                if !engine.has_unresolved_identity(&obs.identity_hash) {
+        for (_, _, obs, event) in ordered {
+            let key = (obs.identity_hash.clone(), obs.pid);
+            if let Some((event, (ground_truth, exit_code, exit_signal, outcome_source))) =
+                event.and_then(|event| map_explicit_verdict(event).map(|outcome| (event, outcome)))
+            {
+                if obs.identity_hash.is_empty() || !verdict_identities.insert(key.clone()) {
+                    continue;
+                }
+                // Reserve the incarnation before looking for a prior prediction.
+                // A repeated label must never evaluate an in-sample prediction
+                // that learned from the first label.
+                let Some(&index) = latest_predictions.get(&key) else {
+                    continue;
+                };
+                let record: &mut ValidationRecord = &mut engine.records[index];
+                if record.predicted_at >= event.timestamp
+                    || record.predicted_at >= obs.timestamp
+                    || record.ground_truth.is_some_and(|truth| truth.is_resolved())
+                {
+                    continue;
+                }
+                record.ground_truth = Some(ground_truth);
+                record.resolved_at = Some(event.timestamp);
+                record.exit_code = exit_code.or(record.exit_code);
+                record.exit_signal = exit_signal.or(record.exit_signal);
+                record.outcome_source = outcome_source;
+                continue;
+            }
+            if event.is_some_and(|event| event.event_type == EventType::HumanVerdict) {
+                // Malformed/unsupported verdicts are neither labels nor predictions.
+                continue;
+            }
+
+            if let Some(exit_event) = event {
+                if obs.belief.recommendation == "observed_exit" {
+                    // Kernel exit observations are events, not predictions.
+                    // They may refine a prior disappearance, but neither a
+                    // successful exit nor a signal is a human verdict.
+                    let Some(&index) = latest_predictions.get(&key) else {
+                        continue;
+                    };
+                    let record: &mut ValidationRecord = &mut engine.records[index];
+                    if record.predicted_at >= exit_event.timestamp {
+                        continue;
+                    }
+                    let (truth, code, signal, source) = map_exit_event(exit_event);
+                    record.exit_code = code.or(record.exit_code);
+                    record.exit_signal = signal.or(record.exit_signal);
+                    if record.ground_truth.is_none()
+                        || record.ground_truth == Some(GroundTruth::Vanished)
+                    {
+                        record.ground_truth = Some(truth);
+                        record.resolved_at = Some(exit_event.timestamp);
+                        record.outcome_source = source;
+                    }
+                    continue;
+                }
+                if latest_predictions
+                    .get(&key)
+                    .is_some_and(|&index| engine.records[index].ground_truth.is_some())
+                {
+                    // Repeated or later censored exit observations cannot
+                    // manufacture another prediction after a known outcome.
+                    continue;
+                }
+                if !engine.has_unresolved_identity(&obs.identity_hash, obs.pid) {
                     let comm = extract_comm_from_events(&obs.events)
                         .unwrap_or_else(|| "unknown".to_string());
                     engine.upsert_prediction(
@@ -419,34 +600,40 @@ impl ValidationEngine {
 
                 let (ground_truth, exit_code, exit_signal, outcome_source) =
                     map_exit_event(exit_event);
-                engine.record_outcome_with_source(
-                    &obs.identity_hash,
-                    ground_truth,
-                    exit_code,
-                    exit_signal,
-                    outcome_source,
-                );
+                if let Some(record) = engine.records.iter_mut().rev().find(|record| {
+                    record.identity_hash == obs.identity_hash
+                        && record.pid == obs.pid
+                        && record.ground_truth.is_none()
+                }) {
+                    record.ground_truth = Some(ground_truth);
+                    record.resolved_at = Some(exit_event.timestamp);
+                    record.exit_code = exit_code;
+                    record.exit_signal = exit_signal;
+                    record.outcome_source = outcome_source;
+                }
                 continue;
             }
 
+            let (proc_type, host_id) = extract_prediction_metadata(obs);
             let comm =
                 extract_comm_from_events(&obs.events).unwrap_or_else(|| "unknown".to_string());
-            engine.upsert_prediction(
+            let index = engine.upsert_prediction(
                 obs.identity_hash.clone(),
                 obs.pid,
                 predicted(obs),
                 obs.belief.recommendation.clone(),
-                None,
+                proc_type,
                 comm,
-                None,
+                host_id,
                 obs.timestamp,
             );
+            latest_predictions.insert(key, index);
         }
 
         engine
     }
 
-    /// Convert resolved records to calibration data.
+    /// Convert supported labels to calibration data.
     fn to_calibration_data(&self) -> Vec<CalibrationData> {
         self.records
             .iter()
@@ -454,11 +641,11 @@ impl ValidationEngine {
             .collect()
     }
 
-    fn has_unresolved_identity(&self, identity_hash: &str) -> bool {
+    fn has_unresolved_identity(&self, identity_hash: &str, pid: u32) -> bool {
         self.records
             .iter()
             .rev()
-            .any(|r| r.identity_hash == identity_hash && r.ground_truth.is_none())
+            .any(|r| r.identity_hash == identity_hash && r.pid == pid && r.ground_truth.is_none())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -472,13 +659,10 @@ impl ValidationEngine {
         comm: String,
         host_id: Option<String>,
         predicted_at: DateTime<Utc>,
-    ) {
-        if let Some(record) = self
-            .records
-            .iter_mut()
-            .rev()
-            .find(|r| r.identity_hash == identity_hash && r.ground_truth.is_none())
-        {
+    ) -> usize {
+        if let Some((index, record)) = self.records.iter_mut().enumerate().rev().find(|(_, r)| {
+            r.identity_hash == identity_hash && r.pid == pid && r.ground_truth.is_none()
+        }) {
             record.pid = pid;
             record.predicted_abandoned = predicted_abandoned;
             record.recommended_action = recommended_action;
@@ -486,7 +670,7 @@ impl ValidationEngine {
             record.comm = comm;
             record.predicted_at = predicted_at;
             record.host_id = host_id;
-            return;
+            return index;
         }
 
         self.records.push(ValidationRecord {
@@ -504,6 +688,7 @@ impl ValidationEngine {
             outcome_source: None,
             host_id,
         });
+        self.records.len() - 1
     }
 
     /// Generate a full validation report.
@@ -546,7 +731,7 @@ impl ValidationEngine {
             None
         };
 
-        let by_category = self.compute_category_validation(&resolved);
+        let by_category = self.compute_category_validation();
         let (top_false_positives, top_false_negatives) = self.compute_false_outcomes(&resolved);
         let recommendations = self.compute_prior_adjustments(&bias, &by_category);
 
@@ -569,21 +754,28 @@ impl ValidationEngine {
         })
     }
 
-    /// Generate a full calibration report from resolved data.
+    /// Generate a full calibration report from supported labels, requiring the
+    /// same minimum representation of both classes as the structured report.
     pub fn calibration_report(&self) -> Result<CalibrationReport, CalibrationError> {
         let cal_data = self.to_calibration_data();
         if cal_data.is_empty() {
             return Err(CalibrationError::NoData);
         }
+        let positive_labels = cal_data.iter().filter(|datum| datum.actual).count();
+        let negative_labels = cal_data.len() - positive_labels;
+        let minority_labels = positive_labels.min(negative_labels);
+        if minority_labels < MIN_LABELS_PER_CLASS {
+            return Err(CalibrationError::InsufficientData {
+                count: minority_labels,
+                min_required: MIN_LABELS_PER_CLASS,
+            });
+        }
         CalibrationReport::from_data(&cal_data, 10, self.threshold)
     }
 
-    fn compute_category_validation(
-        &self,
-        resolved: &[&ValidationRecord],
-    ) -> Vec<CategoryValidation> {
+    fn compute_category_validation(&self) -> Vec<CategoryValidation> {
         let mut by_cat: HashMap<String, Vec<&ValidationRecord>> = HashMap::new();
-        for r in resolved {
+        for r in &self.records {
             let cat = r.proc_type.clone().unwrap_or_else(|| "unknown".to_string());
             by_cat.entry(cat).or_default().push(r);
         }
@@ -591,23 +783,40 @@ impl ValidationEngine {
         let mut results: Vec<CategoryValidation> = by_cat
             .into_iter()
             .map(|(category, records)| {
-                let total = self
-                    .records
+                let total = records.len();
+                let cal_data: Vec<_> = records
                     .iter()
-                    .filter(|r| {
-                        r.proc_type.as_deref() == Some(category.as_str())
-                            || (r.proc_type.is_none() && category == "unknown")
-                    })
+                    .filter_map(|record| record.to_calibration_data())
+                    .collect();
+                let positive_labels = cal_data.iter().filter(|datum| datum.actual).count();
+                let negative_labels = cal_data.len() - positive_labels;
+                let pending_predictions = records
+                    .iter()
+                    .filter(|record| record.ground_truth.is_none())
                     .count();
+                let unlabeled_outcomes = total - cal_data.len() - pending_predictions;
+                let metrics = if positive_labels >= MIN_LABELS_PER_CLASS
+                    && negative_labels >= MIN_LABELS_PER_CLASS
+                {
+                    compute_metrics(&cal_data, self.threshold).ok()
+                } else {
+                    None
+                };
+                let quality = metrics
+                    .as_ref()
+                    .map(|m| CalibrationQuality::from_metrics(m.ece, m.brier_score));
+                let curve = metrics
+                    .as_ref()
+                    .map(|_| CalibrationCurve::from_data(&cal_data, 10));
 
                 let mut tp = 0usize;
                 let mut fp = 0usize;
                 let mut tn = 0usize;
                 let mut fn_ = 0usize;
 
-                for r in &records {
-                    let predicted_kill = r.predicted_abandoned >= self.threshold;
-                    let actually_abandoned = r.ground_truth.is_some_and(|gt| gt.is_abandoned());
+                for datum in &cal_data {
+                    let predicted_kill = datum.predicted >= self.threshold;
+                    let actually_abandoned = datum.actual;
 
                     match (predicted_kill, actually_abandoned) {
                         (true, true) => tp += 1,
@@ -617,7 +826,7 @@ impl ValidationEngine {
                     }
                 }
 
-                let resolved_count = records.len();
+                let resolved_count = cal_data.len();
                 let total_classified = tp + fp + tn + fn_;
                 let accuracy = if total_classified > 0 {
                     (tp + tn) as f64 / total_classified as f64
@@ -639,6 +848,13 @@ impl ValidationEngine {
                     category,
                     total,
                     resolved: resolved_count,
+                    positive_labels,
+                    negative_labels,
+                    unlabeled_outcomes,
+                    pending_predictions,
+                    metrics,
+                    quality,
+                    curve,
                     true_positives: tp,
                     false_positives: fp,
                     true_negatives: tn,
@@ -650,7 +866,11 @@ impl ValidationEngine {
             })
             .collect();
 
-        results.sort_by_key(|b| std::cmp::Reverse(b.resolved));
+        results.sort_by(|a, b| {
+            b.resolved
+                .cmp(&a.resolved)
+                .then_with(|| a.category.cmp(&b.category))
+        });
         results
     }
 
@@ -768,6 +988,34 @@ impl ValidationEngine {
     }
 }
 
+/// Read metadata only from the evidence snapshot accompanying this prediction.
+/// Older observations without these fields remain unclassified. Exit/verdict
+/// observations are handled before this helper is called, so neither can
+/// retroactively classify a prediction.
+fn extract_prediction_metadata(obs: &Observation) -> (Option<String>, Option<String>) {
+    let snapshot = obs
+        .events
+        .iter()
+        .filter(|event| {
+            event.event_type == EventType::EvidenceSnapshot && event.timestamp <= obs.timestamp
+        })
+        .max_by_key(|event| event.timestamp)
+        .and_then(|event| event.details.as_deref())
+        .and_then(|details| serde_json::from_str::<JsonValue>(details).ok());
+    let metadata = |key: &str| {
+        snapshot
+            .as_ref()?
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let category = metadata("signature_category");
+    let host_id = metadata("host_id").filter(|host| host != "unknown");
+    (category, host_id)
+}
+
 fn extract_comm_from_events(events: &[ProcessEvent]) -> Option<String> {
     let mut preferred: Option<String> = None;
 
@@ -786,6 +1034,49 @@ fn extract_comm_from_events(events: &[ProcessEvent]) -> Option<String> {
     }
 
     preferred
+}
+
+/// Whether an event carries an explicit human verdict that must survive a
+/// prediction-window limit. Both formats share one process-incarnation guard:
+/// a first verdict with no preceding prediction still excludes later predictions
+/// from evaluation against repeated labels. Event time and identity checks are
+/// applied separately when replaying the observations.
+pub fn is_explicit_shadow_verdict(event: &ProcessEvent) -> bool {
+    map_explicit_verdict(event).is_some()
+}
+
+type ExplicitVerdict = (GroundTruth, Option<i32>, Option<i32>, Option<String>);
+
+fn map_explicit_verdict(event: &ProcessEvent) -> Option<ExplicitVerdict> {
+    match event.event_type {
+        EventType::HumanVerdict => {
+            let (verdict, source) = map_human_verdict(event)?;
+            Some((
+                verdict,
+                None,
+                None,
+                Some(format!("human:{}", source.as_str())),
+            ))
+        }
+        EventType::ProcessExit => {
+            let outcome = map_exit_event(event);
+            outcome.0.is_resolved().then_some(outcome)
+        }
+        _ => None,
+    }
+}
+
+fn map_human_verdict(
+    event: &ProcessEvent,
+) -> Option<(GroundTruth, crate::shadow::HumanVerdictSource)> {
+    let details = serde_json::from_str::<JsonValue>(event.details.as_deref()?).ok()?;
+    let source = serde_json::from_value(details.get("source")?.clone()).ok()?;
+    let verdict = match details.get("verdict")?.as_str()? {
+        "kill" => GroundTruth::UserKilled,
+        "spare" => GroundTruth::UserSpared,
+        _ => return None,
+    };
+    Some((verdict, source))
 }
 
 fn map_exit_event(event: &ProcessEvent) -> (GroundTruth, Option<i32>, Option<i32>, Option<String>) {
@@ -906,12 +1197,13 @@ mod tests {
             None,
         );
 
-        // Record outcomes.
+        // Record explicit verdicts for the known classification outcomes.
         engine.record_outcome("hash_a", GroundTruth::UserKilled, None, None);
-        engine.record_outcome("hash_b", GroundTruth::NormalExit, None, Some(0));
-        engine.record_outcome("hash_c", GroundTruth::NormalExit, None, Some(0)); // false positive
-        engine.record_outcome("hash_d", GroundTruth::ExternalKill, None, None); // false negative
-                                                                                // hash_e left unresolved
+        engine.record_outcome("hash_b", GroundTruth::UserSpared, None, None);
+        engine.record_outcome("hash_c", GroundTruth::UserSpared, None, None); // false positive
+        engine.record_outcome("hash_d", GroundTruth::UserKilled, None, None); // false negative
+
+        // hash_e left unresolved
 
         engine
     }
@@ -927,7 +1219,7 @@ mod tests {
     #[test]
     fn test_ground_truth_is_abandoned() {
         assert!(GroundTruth::UserKilled.is_abandoned());
-        assert!(GroundTruth::ExternalKill.is_abandoned());
+        assert!(!GroundTruth::ExternalKill.is_abandoned());
         assert!(!GroundTruth::NormalExit.is_abandoned());
         assert!(!GroundTruth::Crash.is_abandoned());
         assert!(!GroundTruth::UserSpared.is_abandoned());
@@ -937,7 +1229,8 @@ mod tests {
     #[test]
     fn test_ground_truth_is_resolved() {
         assert!(GroundTruth::UserKilled.is_resolved());
-        assert!(GroundTruth::NormalExit.is_resolved());
+        assert!(GroundTruth::UserSpared.is_resolved());
+        assert!(!GroundTruth::NormalExit.is_resolved());
         assert!(!GroundTruth::StillRunning.is_resolved());
         assert!(!GroundTruth::Expired.is_resolved());
     }
@@ -955,7 +1248,7 @@ mod tests {
         // hash_a: predicted 0.9, actual=true (UserKilled is abandoned)
         assert!((cal_data[0].predicted - 0.9).abs() < 1e-9);
         assert!(cal_data[0].actual);
-        // hash_b: predicted 0.3, actual=false (NormalExit is not abandoned)
+        // hash_b: predicted 0.3, actual=false (explicit spare verdict)
         assert!((cal_data[1].predicted - 0.3).abs() < 1e-9);
         assert!(!cal_data[1].actual);
     }
@@ -992,9 +1285,9 @@ mod tests {
         );
 
         assert!(engine.record_outcome_by_pid(42, GroundTruth::Crash, Some(1), None));
-        let resolved = engine.resolved_records();
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].exit_code, Some(1));
+        assert!(engine.resolved_records().is_empty());
+        assert_eq!(engine.records()[0].exit_code, Some(1));
+        assert!(engine.records()[0].to_calibration_data().is_none());
     }
 
     #[test]
@@ -1021,7 +1314,7 @@ mod tests {
             let gt = if actual_abandoned {
                 GroundTruth::UserKilled
             } else {
-                GroundTruth::NormalExit
+                GroundTruth::UserSpared
             };
 
             engine.track_prediction(
@@ -1066,13 +1359,13 @@ mod tests {
         let engine = make_engine_with_data();
         let report = engine.compute_report().unwrap();
 
-        // hash_c (pytest) is a false positive: predicted kill but NormalExit.
+        // hash_c (pytest) is a false positive: predicted kill but explicit spare.
         assert!(!report.top_false_positives.is_empty());
         let fp = &report.top_false_positives[0];
         assert_eq!(fp.pattern, "pytest");
         assert_eq!(fp.count, 1);
 
-        // hash_d (vite) is a false negative: predicted keep but ExternalKill.
+        // hash_d (vite) is a false negative: predicted keep but explicit kill.
         assert!(!report.top_false_negatives.is_empty());
         let fn_ = &report.top_false_negatives[0];
         assert_eq!(fn_.pattern, "vite");
@@ -1144,6 +1437,9 @@ mod tests {
             }],
             belief: BeliefState {
                 p_abandoned: 0.8,
+                p_legitimate: 0.2,
+                p_zombie: 0.0,
+                p_useful_but_bad: 0.0,
                 recommendation: "kill".to_string(),
                 ..BeliefState::default()
             },
@@ -1167,6 +1463,9 @@ mod tests {
             }],
             belief: BeliefState {
                 p_abandoned: 0.8,
+                p_legitimate: 0.2,
+                p_zombie: 0.0,
+                p_useful_but_bad: 0.0,
                 recommendation: "kill".to_string(),
                 ..BeliefState::default()
             },
@@ -1197,7 +1496,9 @@ mod tests {
             events: vec![],
             belief: BeliefState {
                 p_abandoned: 0.5,
+                p_legitimate: 0.2,
                 p_zombie: 0.3,
+                p_useful_but_bad: 0.0,
                 recommendation: "kill".to_string(),
                 ..BeliefState::default()
             },
@@ -1205,6 +1506,788 @@ mod tests {
         let engine = ValidationEngine::from_shadow_observations(&[obs], 0.5);
         let record = &engine.pending_records()[0];
         assert!((record.predicted_abandoned - 0.8).abs() < 1e-6);
+    }
+
+    fn human_label_prediction(
+        at: DateTime<Utc>,
+        pid: u32,
+        identity: &str,
+        probability: f32,
+    ) -> Observation {
+        Observation {
+            timestamp: at,
+            pid,
+            identity_hash: identity.to_string(),
+            state: StateSnapshot::default(),
+            events: vec![ProcessEvent {
+                timestamp: at,
+                event_type: EventType::EvidenceSnapshot,
+                details: Some(serde_json::json!({"comm": "test-worker"}).to_string()),
+            }],
+            belief: BeliefState {
+                p_abandoned: probability,
+                p_legitimate: 1.0 - probability,
+                p_zombie: 0.0,
+                p_useful_but_bad: 0.0,
+                recommendation: "review".to_string(),
+                ..BeliefState::default()
+            },
+        }
+    }
+
+    fn human_label_observation(
+        at: DateTime<Utc>,
+        pid: u32,
+        identity: &str,
+        verdict: &str,
+    ) -> Observation {
+        Observation {
+            timestamp: at,
+            pid,
+            identity_hash: identity.to_string(),
+            state: StateSnapshot::default(),
+            events: vec![ProcessEvent {
+                timestamp: at,
+                event_type: EventType::HumanVerdict,
+                details: Some(
+                    serde_json::json!({
+                        "verdict": verdict,
+                        "source": "agent_label",
+                        "comm": "test-worker"
+                    })
+                    .to_string(),
+                ),
+            }],
+            belief: BeliefState {
+                p_abandoned: 0.0,
+                p_legitimate: 0.0,
+                p_zombie: 0.0,
+                p_useful_but_bad: 0.0,
+                recommendation: "human_verdict".to_string(),
+                ..BeliefState::default()
+            },
+        }
+    }
+
+    fn hinted_exit_observation(
+        at: DateTime<Utc>,
+        pid: u32,
+        identity: &str,
+        hint: &str,
+    ) -> Observation {
+        let mut observation = human_label_prediction(at, pid, identity, 0.1);
+        observation.events = vec![ProcessEvent {
+            timestamp: at,
+            event_type: EventType::ProcessExit,
+            details: Some(serde_json::json!({"outcome_hint": hint}).to_string()),
+        }];
+        observation
+    }
+
+    fn categorized_prediction(
+        at: DateTime<Utc>,
+        pid: u32,
+        identity: &str,
+        probability: f32,
+        category: &str,
+    ) -> Observation {
+        let mut observation = human_label_prediction(at, pid, identity, probability);
+        observation.events[0].details = Some(
+            serde_json::json!({
+                "comm": "test-worker",
+                "signature_category": category,
+                "host_id": "prediction-host"
+            })
+            .to_string(),
+        );
+        observation
+    }
+
+    #[test]
+    fn category_metadata_belongs_to_the_labeled_prediction_not_later_events() {
+        let at = Utc::now() - Duration::days(1);
+        let older = categorized_prediction(at, 101, "worker", 0.1, "OldCategory");
+        let latest =
+            categorized_prediction(at + Duration::seconds(1), 101, "worker", 0.8, "TestRunner");
+        let mut verdict = human_label_observation(at + Duration::seconds(2), 101, "worker", "kill");
+        verdict.events[0].details = Some(
+            serde_json::json!({
+                "verdict": "kill", "source": "agent_label", "comm": "different-command",
+                "signature_category": "VerdictCategory", "host_id": "verdict-host"
+            })
+            .to_string(),
+        );
+        // Even an evidence-shaped event attached to a verdict cannot supply
+        // prediction metadata retroactively.
+        verdict.events.push(ProcessEvent {
+            timestamp: verdict.timestamp,
+            event_type: EventType::EvidenceSnapshot,
+            details: Some(
+                serde_json::json!({
+                    "signature_category": "VerdictCategory", "host_id": "verdict-host"
+                })
+                .to_string(),
+            ),
+        });
+        let future = categorized_prediction(
+            at + Duration::seconds(3),
+            101,
+            "worker",
+            0.9,
+            "LaterCategory",
+        );
+        let duplicate = human_label_observation(at + Duration::seconds(4), 101, "worker", "spare");
+        let engine = ValidationEngine::from_shadow_observations(
+            &[duplicate, latest, verdict, future, older],
+            0.5,
+        );
+        let labeled = engine.resolved_records();
+        assert_eq!(labeled.len(), 1);
+        assert_eq!(labeled[0].proc_type.as_deref(), Some("TestRunner"));
+        assert_eq!(labeled[0].host_id.as_deref(), Some("prediction-host"));
+        assert_eq!(labeled[0].predicted_at, at + Duration::seconds(1));
+        assert_eq!(labeled[0].ground_truth, Some(GroundTruth::UserKilled));
+        let pending = engine.pending_records();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].proc_type.as_deref(), Some("LaterCategory"));
+        let report = engine.compute_report().unwrap();
+        assert_eq!(report.by_category.len(), 2);
+        assert_eq!(report.by_category[0].category, "TestRunner");
+        assert_eq!(report.by_category[0].positive_labels, 1);
+        assert_eq!(report.by_category[1].pending_predictions, 1);
+    }
+
+    #[test]
+    fn old_predictions_and_exit_only_records_do_not_gain_later_metadata() {
+        let at = Utc::now() - Duration::days(1);
+        let mut prediction = human_label_prediction(at, 102, "old-record", 0.8);
+        // A recognizable command is not a recorded signature match.
+        prediction.events[0].details = Some(serde_json::json!({"comm": "pytest"}).to_string());
+        prediction.events.push(ProcessEvent {
+            timestamp: at,
+            event_type: EventType::SupervisorDetected,
+            details: Some(
+                serde_json::json!({
+                    "signature_category": "WrongEvent", "host_id": "wrong-host"
+                })
+                .to_string(),
+            ),
+        });
+        prediction.events.push(ProcessEvent {
+            timestamp: at + Duration::seconds(1),
+            event_type: EventType::EvidenceSnapshot,
+            details: Some(
+                serde_json::json!({
+                    "signature_category": "FutureEvent", "host_id": "future-host"
+                })
+                .to_string(),
+            ),
+        });
+        let mut verdict =
+            human_label_observation(at + Duration::seconds(2), 102, "old-record", "spare");
+        verdict.events[0].details = Some(
+            serde_json::json!({
+                "verdict": "spare", "source": "agent_label",
+                "signature_category": "TestRunner", "host_id": "verdict-host"
+            })
+            .to_string(),
+        );
+        let mut exit_only = categorized_prediction(at, 103, "exit-only", 0.9, "ExitCategory");
+        exit_only.events.push(ProcessEvent {
+            timestamp: at,
+            event_type: EventType::ProcessExit,
+            details: Some(serde_json::json!({"exit_code": 0}).to_string()),
+        });
+        let engine =
+            ValidationEngine::from_shadow_observations(&[prediction, verdict, exit_only], 0.5);
+        assert_eq!(engine.records().len(), 2);
+        for record in engine.records() {
+            assert!(record.proc_type.is_none());
+            assert!(record.host_id.is_none());
+        }
+        let report = engine.compute_report().unwrap();
+        assert_eq!(report.by_category.len(), 1);
+        let category = &report.by_category[0];
+        assert_eq!(category.category, "unknown");
+        assert_eq!((category.positive_labels, category.negative_labels), (0, 1));
+        assert_eq!(category.unlabeled_outcomes, 1);
+        assert!(category.metrics.is_none());
+        assert!(category.curve.is_none());
+    }
+
+    #[test]
+    fn category_calibration_uses_only_its_own_independent_labels() {
+        let at = Utc::now() - Duration::days(1);
+        let mut observations = Vec::new();
+        for (category_index, category) in ["Accurate", "Inaccurate"].into_iter().enumerate() {
+            for index in 0..10 {
+                let pid = 1000 + category_index as u32 * 10 + index;
+                let identity = format!("process-{pid}");
+                let positive = index < 5;
+                let probability = if positive == (category == "Accurate") {
+                    0.8
+                } else {
+                    0.2
+                };
+                observations.push(categorized_prediction(
+                    at,
+                    pid,
+                    &identity,
+                    probability,
+                    category,
+                ));
+                observations.push(human_label_observation(
+                    at + Duration::seconds(1),
+                    pid,
+                    &identity,
+                    if positive { "kill" } else { "spare" },
+                ));
+            }
+        }
+        observations.push(categorized_prediction(
+            at,
+            2000,
+            "pending",
+            0.4,
+            "AwaitingLabels",
+        ));
+        let report = ValidationEngine::from_shadow_observations(&observations, 0.5)
+            .compute_report()
+            .unwrap();
+        assert_eq!(report.by_category.len(), 3);
+        for (name, expected_ece, expected_brier) in
+            [("Accurate", 0.2, 0.04), ("Inaccurate", 0.8, 0.64)]
+        {
+            let category = report
+                .by_category
+                .iter()
+                .find(|c| c.category == name)
+                .unwrap();
+            assert_eq!((category.positive_labels, category.negative_labels), (5, 5));
+            let metrics = category.metrics.as_ref().unwrap();
+            assert_eq!(metrics.sample_count, 10);
+            assert!((metrics.ece - expected_ece).abs() < 1e-6);
+            assert!((metrics.brier_score - expected_brier).abs() < 1e-6);
+            let curve = category.curve.as_ref().unwrap();
+            assert_eq!(curve.bins.iter().map(|bin| bin.count).sum::<usize>(), 10);
+            assert!((curve.ece - metrics.ece).abs() < 1e-9);
+            assert!(category.quality.is_some());
+        }
+        let pending = report
+            .by_category
+            .iter()
+            .find(|c| c.category == "AwaitingLabels")
+            .unwrap();
+        assert_eq!(pending.pending_predictions, 1);
+        assert_eq!(pending.resolved, 0);
+        assert!(pending.metrics.is_none());
+        assert!(pending.curve.is_none());
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["by_category"][0]["metrics"]["sample_count"], 10);
+        assert!(json["by_category"][2]["metrics"].is_null());
+        let text = report.category_summary();
+        assert!(text.contains("Accurate: 10 predictions; 5 kill labels, 5 spare labels"));
+        assert!(text.contains("ECE 0.2000; Brier 0.0400"));
+        assert!(text.contains("ECE 0.8000; Brier 0.6400"));
+        assert!(text.contains("AwaitingLabels: 1 predictions; 0 kill labels, 0 spare labels"));
+        assert!(text.contains("requires at least 5 kill and 5 spare labels in this category"));
+    }
+
+    #[test]
+    fn category_metrics_require_five_labels_of_each_class_within_each_category() {
+        let mut engine = ValidationEngine::new(0.5);
+        for (category, positives, negatives) in [
+            ("ten_zero", 10, 0),
+            ("nine_one", 9, 1),
+            ("four_six", 4, 6),
+            ("five_five", 5, 5),
+        ] {
+            for index in 0..positives + negatives {
+                let identity = format!("{category}-{index}");
+                engine.track_prediction(
+                    identity.clone(),
+                    index,
+                    0.7,
+                    "review".into(),
+                    Some(category.into()),
+                    "worker".into(),
+                    None,
+                );
+                engine.record_outcome(
+                    &identity,
+                    if index < positives {
+                        GroundTruth::UserKilled
+                    } else {
+                        GroundTruth::UserSpared
+                    },
+                    None,
+                    None,
+                );
+            }
+        }
+        let report = engine.compute_report().unwrap();
+        assert!(
+            report.metrics.is_some(),
+            "pooled support does not supply category support"
+        );
+        for category in &report.by_category {
+            assert_eq!(category.resolved, 10);
+            assert_eq!(category.positive_labels + category.negative_labels, 10);
+            let supported = category.category == "five_five";
+            assert_eq!(
+                category.metrics.is_some(),
+                supported,
+                "{}",
+                category.category
+            );
+            assert_eq!(
+                category.quality.is_some(),
+                supported,
+                "{}",
+                category.category
+            );
+            assert_eq!(category.curve.is_some(), supported, "{}", category.category);
+        }
+    }
+
+    #[test]
+    fn human_verdicts_label_latest_earlier_prediction_of_each_class() {
+        let at = Utc::now() - Duration::days(2);
+        for (verdict, expected) in [
+            ("kill", GroundTruth::UserKilled),
+            ("spare", GroundTruth::UserSpared),
+        ] {
+            let older = human_label_prediction(at, 100, "worker", 0.1);
+            let mut latest = human_label_prediction(at + Duration::seconds(1), 100, "worker", 0.6);
+            latest.belief.p_zombie = 0.2;
+            latest.belief.p_legitimate = 0.2;
+            let label = human_label_observation(at + Duration::seconds(2), 100, "worker", verdict);
+            let engine = ValidationEngine::from_shadow_observations(&[label, older, latest], 0.5);
+            assert_eq!(engine.records().len(), 1);
+            let record = &engine.records()[0];
+            assert_eq!(record.ground_truth, Some(expected));
+            assert!((record.predicted_abandoned - 0.8).abs() < 1e-6);
+            assert_eq!(record.predicted_at, at + Duration::seconds(1));
+            assert_eq!(record.resolved_at, Some(at + Duration::seconds(2)));
+            assert_eq!(record.outcome_source.as_deref(), Some("human:agent_label"));
+            assert_eq!(record.comm, "test-worker");
+            assert_eq!(record.recommended_action, "review");
+        }
+    }
+
+    #[test]
+    fn human_verdicts_require_an_earlier_exact_process_prediction() {
+        let at = Utc::now();
+        let label = human_label_observation(at, 100, "worker", "kill");
+        let cases = [
+            Vec::new(),
+            vec![human_label_prediction(at, 100, "worker", 0.8)],
+            vec![human_label_prediction(
+                at + Duration::seconds(1),
+                100,
+                "worker",
+                0.8,
+            )],
+            vec![human_label_prediction(
+                at - Duration::seconds(1),
+                100,
+                "previous-incarnation",
+                0.8,
+            )],
+            vec![human_label_prediction(
+                at - Duration::seconds(1),
+                101,
+                "worker",
+                0.8,
+            )],
+        ];
+        for mut observations in cases {
+            let predictions = observations.len();
+            observations.push(label.clone());
+            let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+            assert!(engine.resolved_records().is_empty());
+            assert_eq!(
+                engine.records().len(),
+                predictions,
+                "verdict must not create a prediction"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_human_verdicts_do_not_overwrite_or_multiply_labels() {
+        let at = Utc::now();
+        let prediction = human_label_prediction(at, 100, "worker", 0.8);
+        let label = human_label_observation(at + Duration::seconds(1), 100, "worker", "kill");
+        let later_prediction =
+            human_label_prediction(at + Duration::seconds(2), 100, "worker", 0.2);
+        let repeated = human_label_observation(at + Duration::seconds(3), 100, "worker", "spare");
+        let engine = ValidationEngine::from_shadow_observations(
+            &[prediction, label.clone(), later_prediction, repeated, label],
+            0.5,
+        );
+        assert_eq!(engine.records().len(), 2);
+        assert_eq!(engine.resolved_records().len(), 1);
+        assert_eq!(
+            engine.resolved_records()[0].ground_truth,
+            Some(GroundTruth::UserKilled)
+        );
+        assert_eq!(
+            engine.resolved_records()[0].resolved_at,
+            Some(at + Duration::seconds(1))
+        );
+        assert_eq!(engine.pending_records().len(), 1);
+        assert_eq!(
+            engine.pending_records()[0].predicted_at,
+            at + Duration::seconds(2)
+        );
+    }
+
+    #[test]
+    fn first_verdict_without_prior_prediction_excludes_later_in_sample_labels() {
+        let at = Utc::now();
+        for prediction_delay in [Duration::zero(), Duration::seconds(1)] {
+            for repeated_verdict in ["kill", "spare"] {
+                for first in [
+                    human_label_observation(at, 100, "worker", "kill"),
+                    hinted_exit_observation(at, 100, "worker", "user_killed"),
+                ] {
+                    let hint = if repeated_verdict == "kill" {
+                        "user_kill"
+                    } else {
+                        "user_spare"
+                    };
+                    for repeated in [
+                        human_label_observation(
+                            at + Duration::seconds(2),
+                            100,
+                            "worker",
+                            repeated_verdict,
+                        ),
+                        hinted_exit_observation(at + Duration::seconds(2), 100, "worker", hint),
+                    ] {
+                        let prediction =
+                            human_label_prediction(at + prediction_delay, 100, "worker", 0.9);
+                        let engine = ValidationEngine::from_shadow_observations(
+                            &[repeated, prediction, first.clone()],
+                            0.5,
+                        );
+                        assert_eq!(engine.records().len(), 1);
+                        assert_eq!(engine.pending_records().len(), 1);
+                        assert!(engine.resolved_records().is_empty());
+                        assert!(engine.records()[0].to_calibration_data().is_none());
+                        assert_eq!(engine.records()[0].predicted_at, at + prediction_delay);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_verdict_storage_uses_event_time_without_labeling_later_predictions() {
+        let at = Utc::now();
+        let prediction = human_label_prediction(at, 100, "worker", 0.8);
+        let equal_time = human_label_prediction(at + Duration::seconds(1), 100, "worker", 0.5);
+        let later = human_label_prediction(at + Duration::seconds(2), 100, "worker", 0.2);
+        let mut label = human_label_observation(at + Duration::seconds(1), 100, "worker", "spare");
+        label.timestamp = at + Duration::seconds(10);
+        let engine = ValidationEngine::from_shadow_observations(
+            &[later, label, prediction, equal_time],
+            0.5,
+        );
+        assert_eq!(engine.resolved_records().len(), 1);
+        let labeled = engine.resolved_records()[0];
+        assert_eq!(labeled.predicted_at, at);
+        assert!((labeled.predicted_abandoned - 0.8).abs() < 1e-6);
+        assert_eq!(labeled.resolved_at, Some(at + Duration::seconds(1)));
+        assert_eq!(engine.pending_records().len(), 1);
+        assert_eq!(
+            engine.pending_records()[0].predicted_at,
+            at + Duration::seconds(2)
+        );
+    }
+
+    #[test]
+    fn human_verdict_can_upgrade_an_unknown_outcome_but_not_invent_a_prediction() {
+        let at = Utc::now();
+        let prediction = human_label_prediction(at, 100, "worker", 0.8);
+        let mut exit = human_label_prediction(at + Duration::seconds(1), 100, "worker", 0.1);
+        exit.events = vec![ProcessEvent {
+            timestamp: exit.timestamp,
+            event_type: EventType::ProcessExit,
+            details: Some(serde_json::json!({"reason": "missing"}).to_string()),
+        }];
+        let label = human_label_observation(at + Duration::seconds(2), 100, "worker", "kill");
+        let engine = ValidationEngine::from_shadow_observations(
+            &[prediction, exit.clone(), label.clone()],
+            0.5,
+        );
+        assert_eq!(engine.records().len(), 1);
+        assert_eq!(
+            engine.records()[0].ground_truth,
+            Some(GroundTruth::UserKilled)
+        );
+        assert_eq!(engine.records()[0].predicted_at, at);
+        assert_eq!(
+            engine.records()[0].resolved_at,
+            Some(at + Duration::seconds(2))
+        );
+
+        // An exit-only historical row carries a cached belief, not a separately
+        // recorded prediction. It may be shown as an outcome but earns no label.
+        let exit_only = ValidationEngine::from_shadow_observations(&[exit, label], 0.5);
+        assert!(exit_only.resolved_records().is_empty());
+        assert_eq!(
+            exit_only.records()[0].ground_truth,
+            Some(GroundTruth::Vanished)
+        );
+        assert_eq!(
+            exit_only.records()[0].resolved_at,
+            Some(at + Duration::seconds(1))
+        );
+    }
+
+    #[test]
+    fn cli_and_tui_verdicts_share_one_calibration_label_per_incarnation() {
+        let at = Utc::now();
+        for (first_source, later_source) in
+            [("agent_label", "tui_review"), ("tui_review", "agent_label")]
+        {
+            let prediction = human_label_prediction(at, 100, "worker", 0.8);
+            let learned_prediction =
+                human_label_prediction(at + Duration::seconds(2), 100, "worker", 0.1);
+            let mut first =
+                human_label_observation(at + Duration::seconds(1), 100, "worker", "spare");
+            first.events[0].details =
+                Some(serde_json::json!({"verdict": "spare", "source": first_source}).to_string());
+            let mut later =
+                human_label_observation(at + Duration::seconds(3), 100, "worker", "kill");
+            later.events[0].details =
+                Some(serde_json::json!({"verdict": "kill", "source": later_source}).to_string());
+            assert!(is_explicit_shadow_verdict(&first.events[0]));
+            assert!(is_explicit_shadow_verdict(&later.events[0]));
+            let engine = ValidationEngine::from_shadow_observations(
+                &[later, learned_prediction, first, prediction],
+                0.5,
+            );
+            let resolved = engine.resolved_records();
+            assert_eq!(resolved.len(), 1);
+            assert_eq!(resolved[0].ground_truth, Some(GroundTruth::UserSpared));
+            assert_eq!(resolved[0].predicted_at, at);
+            assert_eq!(
+                resolved[0].outcome_source,
+                Some(format!("human:{first_source}"))
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_tui_choices_are_not_explicit_calibration_labels() {
+        let at = Utc::now();
+        for source in [
+            "accepted_default",
+            "tui_default",
+            "agent_apply",
+            "automatic",
+        ] {
+            let prediction = human_label_prediction(at, 100, "worker", 0.8);
+            let mut label =
+                human_label_observation(at + Duration::seconds(1), 100, "worker", "kill");
+            label.events[0].details =
+                Some(serde_json::json!({"verdict": "kill", "source": source}).to_string());
+            assert!(!is_explicit_shadow_verdict(&label.events[0]));
+            let engine = ValidationEngine::from_shadow_observations(&[prediction, label], 0.5);
+            assert!(engine.resolved_records().is_empty(), "source {source}");
+            assert_eq!(engine.pending_records().len(), 1);
+        }
+    }
+
+    #[test]
+    fn invalid_human_verdicts_never_supply_predictions_or_labels() {
+        let at = Utc::now();
+        for invalid in 0..6 {
+            let prediction = human_label_prediction(at, 100, "worker", 0.8);
+            let mut label =
+                human_label_observation(at + Duration::seconds(1), 100, "worker", "kill");
+            match invalid {
+                0 => label.events[0].details = None,
+                1 => label.events[0].details = Some("malformed".to_string()),
+                2 => {
+                    label.events[0].details = Some(
+                        serde_json::json!({"verdict": "kill", "source": "automatic"}).to_string(),
+                    )
+                }
+                3 => {
+                    label.events[0].details = Some(
+                        serde_json::json!({"verdict": "review", "source": "agent_label"})
+                            .to_string(),
+                    )
+                }
+                4 => label.events[0].timestamp = at + Duration::seconds(2),
+                5 => label.identity_hash.clear(),
+                _ => unreachable!(),
+            }
+            let engine = ValidationEngine::from_shadow_observations(&[prediction, label], 0.5);
+            assert_eq!(engine.records().len(), 1, "case {invalid}");
+            assert!(engine.resolved_records().is_empty(), "case {invalid}");
+            assert_eq!(engine.pending_records().len(), 1, "case {invalid}");
+        }
+    }
+
+    #[test]
+    fn human_verdict_preserves_an_existing_explicit_outcome() {
+        let at = Utc::now();
+        let prediction = human_label_prediction(at, 100, "worker", 0.8);
+        let mut exit = human_label_prediction(at + Duration::seconds(1), 100, "worker", 0.1);
+        exit.events = vec![ProcessEvent {
+            timestamp: exit.timestamp,
+            event_type: EventType::ProcessExit,
+            details: Some(serde_json::json!({"outcome_hint": "user_spared"}).to_string()),
+        }];
+        let label = human_label_observation(at + Duration::seconds(2), 100, "worker", "kill");
+        let engine = ValidationEngine::from_shadow_observations(&[prediction, exit, label], 0.5);
+        assert_eq!(engine.records().len(), 1);
+        assert_eq!(
+            engine.records()[0].ground_truth,
+            Some(GroundTruth::UserSpared)
+        );
+        assert_eq!(
+            engine.records()[0].resolved_at,
+            Some(at + Duration::seconds(1))
+        );
+    }
+
+    #[test]
+    fn human_and_legacy_verdicts_share_one_label_per_incarnation_in_both_orders() {
+        let at = Utc::now();
+        for human_first in [true, false] {
+            let prediction = human_label_prediction(at, 100, "worker", 0.8);
+            let human = human_label_observation(
+                at + Duration::seconds(if human_first { 1 } else { 2 }),
+                100,
+                "worker",
+                "kill",
+            );
+            let hint = hinted_exit_observation(
+                at + Duration::seconds(if human_first { 2 } else { 1 }),
+                100,
+                "worker",
+                "user_spared",
+            );
+            let duplicate_hint =
+                hinted_exit_observation(at + Duration::seconds(3), 100, "worker", "user_kill");
+            let repeated_hint =
+                hinted_exit_observation(at + Duration::seconds(4), 100, "worker", "user_spare");
+            let engine = ValidationEngine::from_shadow_observations(
+                &[
+                    repeated_hint,
+                    human,
+                    prediction,
+                    duplicate_hint,
+                    hint.clone(),
+                    hint,
+                ],
+                0.5,
+            );
+            assert_eq!(engine.records().len(), 1);
+            assert_eq!(engine.resolved_records().len(), 1);
+            let record = &engine.records()[0];
+            assert_eq!(
+                record.ground_truth,
+                Some(if human_first {
+                    GroundTruth::UserKilled
+                } else {
+                    GroundTruth::UserSpared
+                })
+            );
+            assert_eq!(record.predicted_at, at);
+            assert_eq!(record.resolved_at, Some(at + Duration::seconds(1)));
+            assert!((record.predicted_abandoned - 0.8).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn repeated_hinted_exits_do_not_add_calibration_samples() {
+        let at = Utc::now();
+        let prediction = human_label_prediction(at, 100, "worker", 0.8);
+        let first =
+            hinted_exit_observation(at + Duration::seconds(1), 100, "worker", "user_killed");
+        let repeated =
+            hinted_exit_observation(at + Duration::seconds(2), 100, "worker", "user_spared");
+        let later_prediction =
+            human_label_prediction(at + Duration::seconds(3), 100, "worker", 0.2);
+        let repeated_after_training =
+            hinted_exit_observation(at + Duration::seconds(4), 100, "worker", "user_kill");
+        let engine = ValidationEngine::from_shadow_observations(
+            &[
+                prediction,
+                first,
+                repeated,
+                later_prediction,
+                repeated_after_training,
+            ],
+            0.5,
+        );
+        assert_eq!(engine.records().len(), 2);
+        assert_eq!(engine.resolved_records().len(), 1);
+        assert_eq!(
+            engine.resolved_records()[0].ground_truth,
+            Some(GroundTruth::UserKilled)
+        );
+        assert_eq!(
+            engine.resolved_records()[0].resolved_at,
+            Some(at + Duration::seconds(1))
+        );
+        assert_eq!(engine.pending_records().len(), 1);
+        assert_eq!(
+            engine.pending_records()[0].predicted_at,
+            at + Duration::seconds(3)
+        );
+    }
+
+    #[test]
+    fn hinted_exit_verdicts_require_an_earlier_real_prediction() {
+        let at = Utc::now();
+        let label = hinted_exit_observation(at, 100, "worker", "user_killed");
+        let cases = [
+            Vec::new(),
+            vec![human_label_prediction(at, 100, "worker", 0.8)],
+            vec![human_label_prediction(
+                at + Duration::seconds(1),
+                100,
+                "worker",
+                0.8,
+            )],
+            vec![human_label_prediction(
+                at - Duration::seconds(1),
+                100,
+                "previous-incarnation",
+                0.8,
+            )],
+            vec![human_label_prediction(
+                at - Duration::seconds(1),
+                101,
+                "worker",
+                0.8,
+            )],
+            vec![hinted_exit_observation(
+                at - Duration::seconds(1),
+                100,
+                "worker",
+                "normal_exit",
+            )],
+        ];
+        for mut observations in cases {
+            let predictions = observations.len();
+            observations.push(label.clone());
+            let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+            assert!(engine.resolved_records().is_empty());
+            assert_eq!(
+                engine.records().len(),
+                predictions,
+                "an exit hint must not manufacture a prediction"
+            );
+        }
     }
 
     #[test]
@@ -1232,6 +2315,275 @@ mod tests {
         );
     }
 
+    #[test]
+    fn observed_kernel_exit_refines_censoring_without_creating_predictions_or_labels() {
+        let at = Utc::now();
+        let prediction = human_label_prediction(at, 100, "worker", 0.8);
+        let make_exit = |seconds: i64, observed: bool, details: JsonValue| {
+            let timestamp = at + Duration::seconds(seconds);
+            Observation {
+                timestamp,
+                pid: 100,
+                identity_hash: "worker".to_string(),
+                state: StateSnapshot::default(),
+                events: vec![ProcessEvent {
+                    timestamp,
+                    event_type: EventType::ProcessExit,
+                    details: Some(details.to_string()),
+                }],
+                belief: BeliefState {
+                    recommendation: if observed { "observed_exit" } else { "keep" }.to_string(),
+                    ..BeliefState::default()
+                },
+            }
+        };
+        let early_missing = make_exit(1, false, serde_json::json!({"reason": "missing"}));
+        let observed = make_exit(
+            2,
+            true,
+            serde_json::json!({
+                "reason": "observed_zombie", "source": "proc_stat", "exit_code": 7,
+            }),
+        );
+        let late_missing = make_exit(3, false, serde_json::json!({"reason": "missing"}));
+        for with_early_missing in [false, true] {
+            let mut observations = vec![prediction.clone(), observed.clone(), late_missing.clone()];
+            if with_early_missing {
+                observations.push(early_missing.clone());
+            }
+            let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+            assert_eq!(engine.records().len(), 1);
+            let record = &engine.records()[0];
+            assert_eq!(record.ground_truth, Some(GroundTruth::Crash));
+            assert_eq!(record.exit_code, Some(7));
+            assert_eq!(
+                record.outcome_source.as_deref(),
+                Some("shadow:observed_zombie")
+            );
+            assert!((record.predicted_abandoned - 0.8).abs() < 1e-6);
+            let report = engine.compute_report().unwrap();
+            assert_eq!(report.unlabeled_outcomes, 1);
+            assert_eq!((report.positive_labels, report.negative_labels), (0, 0));
+            assert!(report.metrics.is_none());
+        }
+        assert!(
+            ValidationEngine::from_shadow_observations(std::slice::from_ref(&observed), 0.5)
+                .records()
+                .is_empty(),
+            "an observed exit cannot invent an earlier prediction"
+        );
+        let label = human_label_observation(at + Duration::seconds(1), 100, "worker", "spare");
+        let engine = ValidationEngine::from_shadow_observations(
+            &[prediction, label, observed, late_missing],
+            0.5,
+        );
+        assert_eq!(engine.records().len(), 1);
+        let record = &engine.records()[0];
+        assert_eq!(record.ground_truth, Some(GroundTruth::UserSpared));
+        assert_eq!(record.exit_code, Some(7));
+        assert_eq!(record.outcome_source.as_deref(), Some("human:agent_label"));
+        assert_eq!(record.resolved_at, Some(at + Duration::seconds(1)));
+    }
+
+    fn shadow_exit_observation(
+        identity: &str,
+        probability: f32,
+        details: serde_json::Value,
+    ) -> Observation {
+        let now = Utc::now();
+        Observation {
+            timestamp: now,
+            pid: 100,
+            identity_hash: identity.to_string(),
+            state: StateSnapshot::default(),
+            events: vec![ProcessEvent {
+                timestamp: now,
+                event_type: EventType::ProcessExit,
+                details: Some(details.to_string()),
+            }],
+            belief: BeliefState {
+                p_abandoned: probability,
+                p_legitimate: 1.0 - probability,
+                p_zombie: 0.0,
+                p_useful_but_bad: 0.0,
+                recommendation: if probability >= 0.5 { "kill" } else { "keep" }.to_string(),
+                ..BeliefState::default()
+            },
+        }
+    }
+
+    #[test]
+    fn shadow_exit_causes_remain_unlabeled() {
+        let cases = [
+            (
+                "oom",
+                serde_json::json!({
+                    "outcome_hint": "external_kill", "reason": "oom", "exit_signal": 9
+                }),
+                GroundTruth::ExternalKill,
+            ),
+            (
+                "external_kill",
+                serde_json::json!({"outcome_hint": "external_kill"}),
+                GroundTruth::ExternalKill,
+            ),
+            (
+                "signal",
+                serde_json::json!({"exit_signal": 9}),
+                GroundTruth::Crash,
+            ),
+            (
+                "nonzero_exit",
+                serde_json::json!({"exit_code": 1}),
+                GroundTruth::Crash,
+            ),
+            (
+                "shutdown",
+                serde_json::json!({"outcome_hint": "system_shutdown", "exit_code": 0}),
+                GroundTruth::SystemShutdown,
+            ),
+            (
+                "normal_exit",
+                serde_json::json!({"exit_code": 0}),
+                GroundTruth::NormalExit,
+            ),
+            (
+                "missing",
+                serde_json::json!({"reason": "missing"}),
+                GroundTruth::Vanished,
+            ),
+        ];
+        let observations: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (identity, details, _))| {
+                shadow_exit_observation(
+                    identity,
+                    if i % 2 == 0 { 0.9 } else { 0.1 },
+                    details.clone(),
+                )
+            })
+            .collect();
+        let engine = ValidationEngine::from_shadow_observations(&observations, 0.5);
+        for (identity, _, outcome) in &cases {
+            let record = engine
+                .records()
+                .iter()
+                .find(|record| record.identity_hash == *identity)
+                .unwrap();
+            assert_eq!(record.ground_truth, Some(*outcome));
+            assert!(record.resolved_at.is_some());
+            assert!(record.to_calibration_data().is_none(), "{identity}");
+        }
+        let oom = engine
+            .records()
+            .iter()
+            .find(|record| record.identity_hash == "oom")
+            .unwrap();
+        assert_eq!(oom.exit_signal, Some(9));
+        assert_eq!(
+            oom.outcome_source.as_deref(),
+            Some("shadow:hint:external_kill")
+        );
+        let report = engine.compute_report().unwrap();
+        assert_eq!(report.total_predictions, cases.len());
+        assert_eq!(report.unlabeled_outcomes, cases.len());
+        assert_eq!(report.resolved_predictions, 0);
+        assert_eq!(report.pending_predictions, 0);
+        assert_eq!((report.positive_labels, report.negative_labels), (0, 0));
+        assert!(report.metrics.is_none());
+        assert!(report.quality.is_none());
+        assert!(report.bias.is_none());
+        assert!(report.by_category.iter().all(|cat| {
+            cat.resolved == 0
+                && cat.positive_labels == 0
+                && cat.negative_labels == 0
+                && cat.metrics.is_none()
+                && cat.quality.is_none()
+                && cat.curve.is_none()
+        }));
+        assert!(report.top_false_positives.is_empty());
+        assert!(report.top_false_negatives.is_empty());
+        assert!(report.recommendations.is_empty());
+        assert!(matches!(
+            engine.calibration_report(),
+            Err(CalibrationError::NoData)
+        ));
+    }
+
+    #[test]
+    fn ambiguous_outcomes_do_not_change_labeled_reports() {
+        let mut observations = Vec::new();
+        for i in 0..10 {
+            // Include genuine false positives and false negatives so excluding
+            // unknown exits cannot accidentally erase the supported errors.
+            for (identity, probability, hint) in [
+                (format!("kill_{i}"), 0.2, "user_killed"),
+                (format!("spare_{i}"), 0.8, "user_spared"),
+            ] {
+                let exit = shadow_exit_observation(
+                    &identity,
+                    probability,
+                    serde_json::json!({"outcome_hint": hint}),
+                );
+                observations.push(human_label_prediction(
+                    exit.timestamp - Duration::seconds(1),
+                    exit.pid,
+                    &identity,
+                    probability,
+                ));
+                observations.push(exit);
+            }
+        }
+        let baseline = ValidationEngine::from_shadow_observations(&observations, 0.5)
+            .compute_report()
+            .unwrap();
+        assert_eq!(
+            (baseline.positive_labels, baseline.negative_labels),
+            (10, 10)
+        );
+        assert!((baseline.metrics.as_ref().unwrap().brier_score - 0.64).abs() < 1e-6);
+        assert_eq!(baseline.by_category[0].false_positives, 10);
+        assert_eq!(baseline.by_category[0].false_negatives, 10);
+        assert!(!baseline.recommendations.is_empty());
+
+        for (i, hint) in ["external_kill", "crash", "system_shutdown", "normal_exit"]
+            .iter()
+            .enumerate()
+        {
+            for j in 0..20 {
+                observations.push(shadow_exit_observation(
+                    &format!("unknown_{i}_{j}"),
+                    if i == 0 { 0.9 } else { 0.1 },
+                    serde_json::json!({"outcome_hint": hint}),
+                ));
+            }
+        }
+        let report = ValidationEngine::from_shadow_observations(&observations, 0.5)
+            .compute_report()
+            .unwrap();
+        assert_eq!(report.total_predictions, 100);
+        assert_eq!(report.resolved_predictions, 20);
+        assert_eq!(report.unlabeled_outcomes, 80);
+        assert_eq!((report.positive_labels, report.negative_labels), (10, 10));
+        assert_eq!(report.by_category[0].total, 100);
+        assert_eq!(report.by_category[0].resolved, 20);
+        assert_eq!(report.by_category[0].false_positives, 10);
+        assert_eq!(report.by_category[0].false_negatives, 10);
+        let baseline = serde_json::to_value(&baseline).unwrap();
+        let report = serde_json::to_value(&report).unwrap();
+        for field in [
+            "metrics",
+            "quality",
+            "bias",
+            "top_false_positives",
+            "top_false_negatives",
+            "recommendations",
+        ] {
+            assert_eq!(report[field], baseline[field], "{field}");
+        }
+    }
+
     /// With one class only, calibration figures are meaningless: no metrics.
     #[test]
     fn report_needs_labels_of_both_classes() {
@@ -1247,7 +2599,7 @@ mod tests {
                 "proc".into(),
                 None,
             );
-            engine.record_outcome(&hash, GroundTruth::NormalExit, Some(0), None);
+            engine.record_outcome(&hash, GroundTruth::UserSpared, None, None);
         }
         let report = engine.compute_report().unwrap();
         assert_eq!((report.positive_labels, report.negative_labels), (0, 30));
@@ -1281,7 +2633,7 @@ mod tests {
     fn ground_truth_is_abandoned_complete() {
         // Verify exhaustively which are abandoned
         assert!(GroundTruth::UserKilled.is_abandoned());
-        assert!(GroundTruth::ExternalKill.is_abandoned());
+        assert!(!GroundTruth::ExternalKill.is_abandoned());
         assert!(!GroundTruth::UserSpared.is_abandoned());
         assert!(!GroundTruth::NormalExit.is_abandoned());
         assert!(!GroundTruth::Crash.is_abandoned());
@@ -1295,10 +2647,10 @@ mod tests {
     fn ground_truth_is_resolved_complete() {
         assert!(GroundTruth::UserKilled.is_resolved());
         assert!(GroundTruth::UserSpared.is_resolved());
-        assert!(GroundTruth::NormalExit.is_resolved());
-        assert!(GroundTruth::Crash.is_resolved());
-        assert!(GroundTruth::ExternalKill.is_resolved());
-        assert!(GroundTruth::SystemShutdown.is_resolved());
+        assert!(!GroundTruth::NormalExit.is_resolved());
+        assert!(!GroundTruth::Crash.is_resolved());
+        assert!(!GroundTruth::ExternalKill.is_resolved());
+        assert!(!GroundTruth::SystemShutdown.is_resolved());
         assert!(!GroundTruth::StillRunning.is_resolved());
         assert!(!GroundTruth::Expired.is_resolved());
         assert!(!GroundTruth::Vanished.is_resolved());
@@ -1382,6 +2734,13 @@ mod tests {
             category: "test_runner".to_string(),
             total: 50,
             resolved: 40,
+            positive_labels: 20,
+            negative_labels: 20,
+            unlabeled_outcomes: 3,
+            pending_predictions: 7,
+            metrics: None,
+            quality: None,
+            curve: None,
             true_positives: 15,
             false_positives: 5,
             true_negatives: 15,
@@ -1726,7 +3085,57 @@ mod tests {
     fn calibration_report_no_data_errors() {
         let engine = ValidationEngine::new(0.5);
         let result = engine.calibration_report();
-        assert!(result.is_err());
+        assert!(matches!(result, Err(CalibrationError::NoData)));
+    }
+
+    #[test]
+    fn calibration_report_requires_five_supported_labels_in_each_class() {
+        for (positive_labels, negative_labels) in [(10, 0), (9, 1), (0, 10), (1, 9), (5, 5)] {
+            let mut engine = ValidationEngine::new(0.5);
+            for index in 0..positive_labels + negative_labels {
+                let identity = format!("labeled_{index}");
+                let positive = index < positive_labels;
+                engine.track_prediction(
+                    identity.clone(),
+                    index as u32,
+                    if positive { 0.9 } else { 0.1 },
+                    "review".into(),
+                    None,
+                    "worker".into(),
+                    None,
+                );
+                assert!(engine.record_outcome(
+                    &identity,
+                    if positive {
+                        GroundTruth::UserKilled
+                    } else {
+                        GroundTruth::UserSpared
+                    },
+                    None,
+                    None,
+                ));
+            }
+
+            let minority_labels = positive_labels.min(negative_labels);
+            if minority_labels < MIN_LABELS_PER_CLASS {
+                assert!(matches!(
+                    engine.calibration_report(),
+                    Err(CalibrationError::InsufficientData { count, min_required })
+                        if count == minority_labels && min_required == MIN_LABELS_PER_CLASS
+                ));
+                assert!(engine.compute_report().unwrap().metrics.is_none());
+            } else {
+                let report = engine.calibration_report().unwrap();
+                assert_eq!(
+                    report.metrics.sample_count,
+                    positive_labels + negative_labels
+                );
+                assert_eq!(report.metrics.positive_count, positive_labels);
+                assert_eq!(report.metrics.negative_count, negative_labels);
+                assert!((report.metrics.brier_score - 0.01).abs() < 1e-10);
+                assert!(engine.compute_report().unwrap().metrics.is_some());
+            }
+        }
     }
 
     #[test]

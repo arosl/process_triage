@@ -8,8 +8,21 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use pt_common::config::policy::Policy;
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
-use tempfile::tempdir;
+use tempfile::{tempdir, TempDir};
+
+fn isolated_plan_data_dir() -> std::path::PathBuf {
+    static ROOT: OnceLock<TempDir> = OnceLock::new();
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let root = ROOT
+        .get_or_init(|| TempDir::new().expect("create isolated e2e_plan data dir"))
+        .path();
+    let dir = root.join(format!("call-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).expect("create per-call data dir");
+    dir
+}
 
 /// Get a Command for pt-core binary.
 fn pt_core() -> Command {
@@ -18,6 +31,7 @@ fn pt_core() -> Command {
     cmd.timeout(Duration::from_secs(300));
     // Avoid lock contention when tests run in parallel
     cmd.env("PT_SKIP_GLOBAL_LOCK", "1");
+    cmd.env("PROCESS_TRIAGE_DATA", isolated_plan_data_dir());
     cmd
 }
 
@@ -29,6 +43,7 @@ fn pt_core_fast() -> Command {
     cmd.timeout(Duration::from_secs(120));
     // Avoid lock contention when tests run in parallel
     cmd.env("PT_SKIP_GLOBAL_LOCK", "1");
+    cmd.env("PROCESS_TRIAGE_DATA", isolated_plan_data_dir());
     // Sample 50 processes for faster testing while still exercising the inference path
     cmd.args(["--standalone"]);
     cmd
@@ -36,6 +51,524 @@ fn pt_core_fast() -> Command {
 
 /// Default sample size for tests that need inference coverage
 const TEST_SAMPLE_SIZE: &str = "10";
+
+#[test]
+fn replanning_a_session_with_recorded_attempts_preserves_its_original_plan() {
+    use pt_common::SessionId;
+    use pt_core::session::{SessionManifest, SessionMode, SessionStore};
+
+    let data = tempdir().unwrap();
+    let id = SessionId::new();
+    let session = SessionStore::at_data_dir(data.path())
+        .create(&SessionManifest::new(
+            &id,
+            None,
+            SessionMode::RobotPlan,
+            None,
+        ))
+        .unwrap();
+    let plan_path = session.dir.join("decision/plan.json");
+    let journal_path = session.dir.join("action/outcomes.jsonl");
+    let plan = br#"{"session_id":"original","actions":[]}"#;
+    let journal = br#"{"action_id":"a1","status":"dry_run"}"#;
+    std::fs::create_dir_all(plan_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+    std::fs::write(&plan_path, plan).unwrap();
+    std::fs::write(&journal_path, journal).unwrap();
+
+    pt_core()
+        .env("PROCESS_TRIAGE_DATA", data.path())
+        .args(["agent", "plan", "--session", &id.0])
+        .assert()
+        .code(pt_core::exit_codes::ExitCode::PolicyBlocked.as_i32())
+        .stderr(predicate::str::contains("execution journal"));
+    assert_eq!(std::fs::read(plan_path).unwrap(), plan);
+    assert_eq!(std::fs::read(journal_path).unwrap(), journal);
+}
+
+#[cfg(target_os = "linux")]
+mod plan_differential {
+    use super::*;
+    use chrono::{DateTime, FixedOffset, Utc};
+    use pt_common::SessionId;
+    use pt_core::session::snapshot_persist::{
+        load_inference, load_inventory, persist_inference, persist_inventory, InferenceArtifact,
+        InventoryArtifact,
+    };
+    use pt_core::session::{SessionHandle, SessionManifest, SessionMode, SessionStore};
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Stdio;
+
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        config: PathBuf,
+        data: PathBuf,
+        child: OwnedChild,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root =
+                std::env::temp_dir().join(format!("pt-plan-differential-{}", uuid::Uuid::new_v4()));
+            let config = root.join("config");
+            let data = root.join("data");
+            std::fs::create_dir_all(&config).unwrap();
+            eprintln!("retained differential plan evidence: {}", root.display());
+            // Observe only our owned child. Host-specific exclusions would hide
+            // root-owned fixtures in containers; no actions are ever applied.
+            let mut policy = pt_core::config::Policy::default();
+            policy.guardrails.builtin_protection = false;
+            policy.guardrails.protected_patterns.clear();
+            policy.guardrails.force_review_patterns.clear();
+            policy.guardrails.protected_users.clear();
+            policy.guardrails.protected_groups.clear();
+            policy.guardrails.protected_categories.clear();
+            policy.guardrails.never_kill_pid.clear();
+            policy.guardrails.never_kill_ppid.clear();
+            policy.guardrails.min_process_age_seconds = 0;
+            policy.load_aware.enabled = false;
+            std::fs::write(
+                config.join("policy.json"),
+                serde_json::to_vec_pretty(&policy).unwrap(),
+            )
+            .unwrap();
+            let mut child = std::process::Command::new("sleep");
+            child
+                .arg("300")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // SAFETY: setsid is async-signal-safe and touches no Rust shared state.
+            unsafe {
+                child.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            Self {
+                root,
+                config,
+                data,
+                child: OwnedChild(child.spawn().unwrap()),
+            }
+        }
+
+        fn store(&self) -> SessionStore {
+            SessionStore::at_data_dir(&self.data)
+        }
+
+        fn command(&self) -> Command {
+            let mut command = pt_core();
+            command
+                .timeout(Duration::from_secs(120))
+                .env_remove("PT_SKIP_GLOBAL_LOCK")
+                .env_remove("PT_CONFIG_DIR")
+                .env("PROCESS_TRIAGE_CONFIG", &self.config)
+                .env("PROCESS_TRIAGE_DATA", &self.data)
+                .env("PROCESS_TRIAGE_RETENTION", "off")
+                .arg("--config")
+                .arg(&self.config)
+                .args([
+                    "--format",
+                    "json",
+                    "agent",
+                    "plan",
+                    "--pretty",
+                    "--min-age",
+                    "0",
+                    "--min-posterior",
+                    "0",
+                    "--max-candidates",
+                    "1",
+                    "--window-ms",
+                    "0",
+                    "--pids",
+                ])
+                .arg(self.child.0.id().to_string());
+            command
+        }
+
+        fn plan(&self, args: &[&str]) -> Value {
+            let output = self.command().args(args).output().unwrap();
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            serde_json::from_slice(&output.stdout).unwrap()
+        }
+
+        fn handle(&self, plan: &Value) -> SessionHandle {
+            self.store()
+                .open(&SessionId::parse(plan["session_id"].as_str().unwrap()).unwrap())
+                .unwrap()
+        }
+
+        fn snapshot(
+            &self,
+            inventory: InventoryArtifact,
+            inference: InferenceArtifact,
+            timestamp: &str,
+        ) -> (SessionId, SessionHandle) {
+            let id = SessionId::new();
+            let handle = self
+                .store()
+                .create(&SessionManifest::new(
+                    &id,
+                    None,
+                    SessionMode::RobotPlan,
+                    None,
+                ))
+                .unwrap();
+            let host = pt_core::logging::get_host_id();
+            persist_inventory(&handle, &id.0, &host, inventory).unwrap();
+            persist_inference(&handle, &id.0, &host, inference).unwrap();
+            // Timestamp metadata is outside the payload checksum. Keep both
+            // payloads/checksums valid while placing the fixture in history.
+            rewrite_header(&handle, "scan/inventory.json", "generated_at", timestamp);
+            rewrite_header(&handle, "inference/results.json", "generated_at", timestamp);
+            (id, handle)
+        }
+
+        fn empty_snapshot(&self, timestamp: &str) -> (SessionId, SessionHandle) {
+            self.snapshot(
+                InventoryArtifact {
+                    total_system_processes: 0,
+                    protected_filtered: 0,
+                    record_count: 0,
+                    records: vec![],
+                },
+                InferenceArtifact {
+                    decision_skipped: Vec::new(),
+                    candidate_count: 0,
+                    candidates: vec![],
+                },
+                timestamp,
+            )
+        }
+
+        fn assert_full_current_plan(&self, plan: &Value) {
+            let candidates = plan["candidates"].as_array().unwrap();
+            assert_eq!(candidates.len(), 1, "{plan}");
+            assert_eq!(candidates[0]["pid"], self.child.0.id());
+            assert!(plan["actions"].is_array());
+            assert!(plan["policy_snapshot"].is_object());
+            assert_eq!(plan["differential"]["advisory_only"], true);
+            assert_eq!(plan["differential"]["plan_scope"], "complete_fresh_plan");
+            assert_eq!(plan["differential"]["summary"]["total_new"], 1);
+            assert!(plan.get("stub_flags").is_none());
+            let handle = self.handle(plan);
+            let inventory =
+                load_inventory(&handle).expect("current inventory passes checksum validation");
+            let inference =
+                load_inference(&handle).expect("current inference passes checksum validation");
+            assert_eq!(inventory.payload.records.len(), 1);
+            assert_eq!(inventory.payload.records[0].pid, self.child.0.id());
+            assert_eq!(inference.payload.candidates.len(), 1);
+            assert_eq!(
+                inference.payload.candidates[0].start_id,
+                candidates[0]["start_id"].as_str().unwrap()
+            );
+            assert_eq!(
+                inference.payload.candidates[0].recommended_action,
+                candidates[0]["recommended_action"].as_str().unwrap()
+            );
+            let persisted: Value = serde_json::from_slice(
+                &std::fs::read(handle.dir.join("decision/plan.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                persisted, *plan,
+                "stdout and executable plan must retain the same comparison and current actions"
+            );
+        }
+    }
+
+    fn rewrite_header(handle: &SessionHandle, path: &str, key: &str, value: &str) {
+        let path = handle.dir.join(path);
+        let mut artifact: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        artifact[key] = serde_json::json!(value);
+        std::fs::write(path, serde_json::to_vec_pretty(&artifact).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn predictions_load_recorded_observations_from_previous_real_plans() {
+        let fixture = Fixture::new();
+        let first = fixture.plan(&[]);
+        let candidate = &first["candidates"][0];
+        assert_eq!(candidate["pid"], fixture.child.0.id());
+        assert!(candidate.get("predictions").is_none());
+        let observation = &candidate["resource_observation"];
+        assert_eq!(observation["source"], "quick_scan");
+        assert!(observation["sample"]["rss_bytes"].is_u64());
+        assert!(observation["sample"]["cpu_percent"].is_null());
+        let saved: Value = serde_json::from_slice(
+            &std::fs::read(fixture.handle(&first).dir.join("decision/plan.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["candidates"][0]["resource_observation"], *observation);
+
+        let second = fixture.plan(&["--include-predictions"]);
+        let predictions = &second["candidates"][0]["predictions"];
+        assert_eq!(
+            predictions["diagnostics"]["model"],
+            "observed_resource_trends"
+        );
+        assert_eq!(predictions["diagnostics"]["n_observations"], 2);
+        assert_eq!(predictions["diagnostics"]["calibrated"], false);
+        assert_eq!(predictions["trajectory"]["label"], "unknown");
+        assert!(predictions.get("memory").is_none());
+        assert!(predictions.get("cpu").is_none());
+        assert!(predictions.get("eta_abandoned").is_none());
+        assert!(predictions.get("eta_resource_limit").is_none());
+
+        let selected = fixture.plan(&[
+            "--include-predictions",
+            "--prediction-fields",
+            "diagnostics",
+        ]);
+        let predictions = &selected["candidates"][0]["predictions"];
+        assert_eq!(predictions.as_object().unwrap().len(), 1);
+        assert_eq!(predictions["diagnostics"]["n_observations"], 3);
+        assert!(selected["candidates"][0]["resource_observation"].is_object());
+    }
+
+    #[test]
+    fn since_keeps_a_complete_fresh_plan_and_checked_observations() {
+        let fixture = Fixture::new();
+        let original = fixture.plan(&[]);
+        let baseline = fixture.handle(&original);
+        let inventory = load_inventory(&baseline).unwrap();
+        let inference = load_inference(&baseline).unwrap();
+        let plan = fixture.plan(&["--since", original["session_id"].as_str().unwrap()]);
+        fixture.assert_full_current_plan(&plan);
+        assert_eq!(
+            plan["differential"]["baseline"]["inventory_sha256"],
+            inventory.integrity_sha256
+        );
+        assert_eq!(
+            plan["differential"]["baseline"]["inference_sha256"],
+            inference.integrity_sha256
+        );
+        assert_eq!(plan["differential"]["summary"]["total_old"], 1);
+        assert_ne!(plan["session_id"], original["session_id"]);
+        let minimal = fixture.plan(&[
+            "--since",
+            original["session_id"].as_str().unwrap(),
+            "--minimal",
+        ]);
+        assert_eq!(
+            minimal["differential"]["baseline"]["session_id"],
+            original["session_id"]
+        );
+        assert_eq!(minimal["candidates"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn since_resume_reads_baseline_before_writes_and_pid_reuse_is_new() {
+        let fixture = Fixture::new();
+        let original = fixture.plan(&[]);
+        let handle = fixture.handle(&original);
+        let mut inventory = load_inventory(&handle).unwrap().payload;
+        let inference = load_inference(&handle).unwrap().payload;
+        inventory.records[0].state = "T".to_string();
+        persist_inventory(
+            &handle,
+            original["session_id"].as_str().unwrap(),
+            &pt_core::logging::get_host_id(),
+            inventory,
+        )
+        .unwrap();
+        let previous = load_inventory(&handle).unwrap();
+        let id = original["session_id"].as_str().unwrap();
+        let resumed = fixture.plan(&["--session", id, "--since", id]);
+        fixture.assert_full_current_plan(&resumed);
+        assert_eq!(resumed["session_id"], original["session_id"]);
+        assert_eq!(
+            resumed["differential"]["baseline"]["inventory_sha256"],
+            previous.integrity_sha256
+        );
+        assert_eq!(resumed["differential"]["summary"]["changed_count"], 1);
+        assert!(
+            resumed["differential"]["changes"][0]["lifecycle"]["signals"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("state_transition"))
+        );
+
+        let mut reused_inventory = load_inventory(&handle).unwrap().payload;
+        let mut reused_inference = inference;
+        let previous_birth = format!("previous-boot:1:{}", fixture.child.0.id());
+        reused_inventory.records[0].start_id = previous_birth.clone();
+        reused_inference.candidates[0].start_id = previous_birth.clone();
+        let (reuse_id, _) =
+            fixture.snapshot(reused_inventory, reused_inference, &Utc::now().to_rfc3339());
+        let current = fixture.plan(&["--since", &reuse_id.0]);
+        fixture.assert_full_current_plan(&current);
+        assert_eq!(current["differential"]["summary"]["new_count"], 1);
+        assert_eq!(current["differential"]["summary"]["resolved_count"], 1);
+        let absent = current["differential"]["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|delta| delta["kind"] == "resolved")
+            .unwrap();
+        assert_eq!(absent["start_id"], previous_birth);
+        assert!(absent["lifecycle"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("does not establish process exit"));
+    }
+
+    #[test]
+    fn since_time_selects_by_artifact_chronology_for_duration_and_timestamp() {
+        let fixture = Fixture::new();
+        let now = Utc::now();
+        let (_, older) = fixture.empty_snapshot(&(now - chrono::Duration::hours(3)).to_rfc3339());
+        let offset = FixedOffset::west_opt(12 * 3600).unwrap();
+        let selected_time = (now - chrono::Duration::minutes(75))
+            .with_timezone(&offset)
+            .to_rfc3339();
+        let (selected, _) = fixture.empty_snapshot(&selected_time);
+        fixture.empty_snapshot(&(now - chrono::Duration::minutes(30)).to_rfc3339());
+        // A misleading manifest date must not outrank more recent observations.
+        let mut manifest = older.read_manifest().unwrap();
+        manifest.timing.created_at = (now + chrono::Duration::days(1)).to_rfc3339();
+        older.write_manifest(&manifest).unwrap();
+        let (_, foreign) =
+            fixture.empty_snapshot(&(now - chrono::Duration::minutes(65)).to_rfc3339());
+        rewrite_header(
+            &foreign,
+            "inference/results.json",
+            "host_id",
+            "another-host",
+        );
+        let (_, corrupt) =
+            fixture.empty_snapshot(&(now - chrono::Duration::minutes(62)).to_rfc3339());
+        rewrite_header(
+            &corrupt,
+            "scan/inventory.json",
+            "integrity_sha256",
+            "invalid-checksum",
+        );
+        let cutoff = (now - chrono::Duration::hours(1)).to_rfc3339();
+        for requested_time in [&cutoff[..], "1h"] {
+            let plan = fixture.plan(&["--since-time", requested_time]);
+            fixture.assert_full_current_plan(&plan);
+            assert_eq!(plan["differential"]["baseline"]["session_id"], selected.0);
+            assert_eq!(plan["differential"]["skipped_incompatible_sessions"], 2);
+            let observed = DateTime::parse_from_rfc3339(
+                plan["differential"]["baseline"]["observed_at"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                observed,
+                DateTime::parse_from_rfc3339(&selected_time).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn since_rejects_invalid_missing_or_incompatible_baselines_before_creating_a_plan() {
+        let fixture = Fixture::new();
+        let missing = SessionId::new();
+        for args in [
+            vec!["--since", "not-a-session"],
+            vec!["--since", &missing.0],
+            vec!["--since-time", "nonsense"],
+            vec!["--since-time", "0h"],
+            vec!["--since-time=-1h"],
+            vec!["--since-time", "9223372036854775807d"],
+            vec!["--since-time", "2999-01-01T00:00:00Z"],
+            vec!["--since-time", "1h"],
+            vec!["--since", &missing.0, "--since-time", "1h"],
+        ] {
+            fixture.command().args(args).assert().code(10);
+            assert!(fixture
+                .store()
+                .list_sessions(&Default::default())
+                .unwrap()
+                .is_empty());
+        }
+        for (artifact, field, value, expected_error) in [
+            (
+                "scan/inventory.json",
+                "session_id",
+                "pt-20260101-000000-abcd",
+                "session ID mismatch",
+            ),
+            (
+                "inference/results.json",
+                "host_id",
+                "foreign-host",
+                "host ID mismatch",
+            ),
+            (
+                "scan/inventory.json",
+                "integrity_sha256",
+                "bad",
+                "integrity check failed",
+            ),
+            (
+                "inference/results.json",
+                "generated_at",
+                "bad",
+                "invalid timestamp",
+            ),
+        ] {
+            let (id, handle) = fixture.empty_snapshot(&Utc::now().to_rfc3339());
+            rewrite_header(&handle, artifact, field, value);
+            let before = fixture
+                .store()
+                .list_sessions(&Default::default())
+                .unwrap()
+                .len();
+            fixture
+                .command()
+                .args(["--since", &id.0])
+                .assert()
+                .code(10)
+                .stderr(predicate::str::contains(expected_error));
+            assert_eq!(
+                fixture
+                    .store()
+                    .list_sessions(&Default::default())
+                    .unwrap()
+                    .len(),
+                before
+            );
+            assert!(!handle.dir.join("decision/plan.json").exists());
+        }
+        let id = SessionId::new();
+        let empty = fixture
+            .store()
+            .create(&SessionManifest::new(
+                &id,
+                None,
+                SessionMode::RobotPlan,
+                None,
+            ))
+            .unwrap();
+        fixture
+            .command()
+            .args(["--since", &id.0])
+            .assert()
+            .code(10)
+            .stderr(predicate::str::contains("inventory"));
+        assert!(!empty.dir.join("decision/plan.json").exists());
+        assert!(fixture.root.is_dir());
+    }
+}
 
 // ============================================================================
 // Basic Plan Tests
@@ -288,9 +821,8 @@ mod plan_options {
         }
     }
 
-    /// A goal must never bypass per-candidate safety: every pid in the kill set is a
-    /// candidate whose own recommendation is `kill`; goal picks that are not
-    /// kill-recommended are listed for review instead.
+    /// Goal selection and projected recovery must agree with the final
+    /// executable kill plan, including each target's process incarnation.
     #[test]
     fn plan_goal_never_puts_non_kill_candidates_in_kill_set() {
         let output = pt_core_fast()
@@ -338,6 +870,128 @@ mod plan_options {
                 assert_ne!(action_of(pid).as_deref(), Some("kill"));
             }
         }
+
+        let selected = json["goal_summary"]["selected_pids"]
+            .as_array()
+            .expect("goal-selected PIDs");
+        let actions = json["actions"].as_array().expect("executable actions");
+        let mut projected_memory_mb = 0.0;
+        for pid in selected {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate["pid"] == *pid)
+                .unwrap_or_else(|| panic!("selected PID {pid} is not a returned candidate"));
+            assert_eq!(candidate["recommended_action"], "kill", "{candidate}");
+            assert_eq!(candidate["goal_selected"], true, "{candidate}");
+            assert!(
+                actions.iter().any(|action| {
+                    action["action"] == "kill"
+                        && action["blocked"] == false
+                        && matches!(action["routing"].as_str(), None | Some("direct"))
+                        && action["original_zombie_target"].is_null()
+                        && action["target"] == candidate["action_target"]
+                        && action["target"]["pid"] == candidate["pid"]
+                        && action["target"]["start_id"] == candidate["start_id"]
+                        && action["target"]["uid"] == candidate["uid"]
+                }),
+                "goal recovery has no matching executable kill: {candidate}"
+            );
+            let evidence = &candidate["goal_resources"];
+            assert_eq!(evidence["memory_basis"], "private_clean_plus_private_dirty");
+            let private_bytes = evidence["private_memory_bytes"]
+                .as_u64()
+                .expect("selected recovery requires measured private bytes");
+            let observed = &evidence["private_memory"];
+            for field in ["pid", "start_id", "uid"] {
+                assert_eq!(
+                    observed["identity"][field],
+                    candidate["action_target"][field]
+                );
+            }
+            let clean = observed["private_clean_bytes"].as_u64().unwrap();
+            let dirty = observed["private_dirty_bytes"].as_u64().unwrap();
+            assert_eq!(clean.checked_add(dirty), Some(private_bytes));
+            projected_memory_mb += private_bytes as f64 / (1024.0 * 1024.0);
+        }
+        for candidate in &candidates {
+            let evidence = &candidate["goal_resources"];
+            assert_eq!(evidence["memory_basis"], "private_clean_plus_private_dirty");
+            if evidence["private_memory_bytes"].is_null() {
+                assert!(evidence["private_memory"].is_null(), "{candidate}");
+            } else {
+                let identity = &evidence["private_memory"]["identity"];
+                assert_eq!(identity["pid"], candidate["pid"]);
+                assert_eq!(identity["start_id"], candidate["start_id"]);
+                assert_eq!(identity["uid"], candidate["uid"]);
+            }
+            let selected_for_goal = selected.contains(&candidate["pid"]);
+            assert_eq!(
+                candidate["goal_selected"].as_bool(),
+                Some(selected_for_goal),
+                "{candidate}"
+            );
+            if !selected_for_goal {
+                assert!(candidate.get("goal_rank").is_none(), "{candidate}");
+            }
+        }
+        assert_eq!(json["summary"]["goal_selected_count"], selected.len());
+        let reported_recovery = json["goal_summary"]["projected_recovery"][0]
+            .as_f64()
+            .expect("projected memory recovery");
+        assert!(
+            (reported_recovery - projected_memory_mb).abs() < 1e-6,
+            "reported {reported_recovery} MiB from {projected_memory_mb} measured private MiB"
+        );
+        let measurement = &json["goal_summary"]["resource_observations"]["memory"];
+        assert_eq!(measurement["basis"], "private_clean_plus_private_dirty");
+        assert_eq!(measurement["source"], "proc_pid_smaps_rollup");
+        assert_eq!(measurement["unit"], "MiB");
+        assert_eq!(measurement["guaranteed_recovery"], false);
+
+        let mut measured_kill_bytes = Some(0_u64);
+        let mut seen_targets = std::collections::BTreeSet::new();
+        for action in actions
+            .iter()
+            .filter(|action| action["action"] == "kill" && action["blocked"] == false)
+        {
+            let target = &action["target"];
+            let identity = (
+                target["pid"].as_u64().unwrap(),
+                target["start_id"].as_str().unwrap(),
+                target["uid"].as_u64().unwrap(),
+            );
+            if !seen_targets.insert(identity) {
+                continue;
+            }
+            let private_bytes = candidates.iter().find_map(|candidate| {
+                let evidence = &candidate["goal_resources"];
+                let measured_identity = &evidence["private_memory"]["identity"];
+                ["pid", "start_id", "uid"]
+                    .iter()
+                    .all(|field| measured_identity[*field] == target[*field])
+                    .then(|| evidence["private_memory_bytes"].as_u64())
+                    .flatten()
+            });
+            measured_kill_bytes =
+                measured_kill_bytes.and_then(|total| total.checked_add(private_bytes?));
+        }
+        let recommendations = &json["recommendations"];
+        match measured_kill_bytes {
+            Some(bytes) => {
+                let expected_gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                assert_eq!(
+                    recommendations["expected_memory_freed_gb"],
+                    (expected_gib * 100.0).round() / 100.0
+                );
+            }
+            None => assert!(recommendations["expected_memory_freed_gb"].is_null()),
+        }
+        assert_eq!(
+            recommendations["expected_memory_basis"],
+            "private_clean_plus_private_dirty"
+        );
+        assert_eq!(recommendations["expected_memory_unit"], "GiB");
+        assert_eq!(recommendations["expected_memory_is_guaranteed"], false);
     }
 
     #[test]
@@ -1445,7 +2099,8 @@ fn plan_deep_adds_network_evidence() {
     std::thread::sleep(Duration::from_millis(500));
     let data_dir = tempdir().expect("data dir");
 
-    let plan = |deep: bool| -> Value {
+    let pid_arg = pid.to_string();
+    let plan = |deep: bool, window_ms: &str| -> Value {
         let mut args = vec![
             "--format",
             "json",
@@ -1457,6 +2112,10 @@ fn plan_deep_adds_network_evidence() {
             "0",
             "--max-candidates",
             "100000",
+            "--pids",
+            pid_arg.as_str(),
+            "--window-ms",
+            window_ms,
         ];
         if deep {
             args.push("--deep");
@@ -1483,20 +2142,135 @@ fn plan_deep_adds_network_evidence() {
             .collect()
     };
 
-    let quick = plan(false);
-    let deep = plan(true);
+    let quick = plan(false, "25");
+    let deep = plan(true, "25");
+    let legacy = plan(true, "0");
     let _ = child.kill();
     let _ = child.wait();
 
     assert!(
-        !factors(&quick).contains(&"net".to_string()),
+        !factors(&quick).iter().any(|i| i == "net"),
         "quick plan has no network evidence: {:?}",
         factors(&quick)
     );
     assert!(
-        factors(&deep).contains(&"net".to_string()),
+        factors(&deep).iter().any(|i| i == "net"),
         "deep plan should carry a net term: {:?}",
         factors(&deep)
+    );
+    for output in [&quick, &deep] {
+        assert_eq!(output["args"]["window_ms"], 25);
+        let host_window = &output["system_state"]["pressure_window"];
+        assert!(
+            host_window["seconds"]
+                .as_f64()
+                .is_some_and(|seconds| seconds >= 0.025),
+            "host pressure uses the completed process-sampling interval: {host_window}"
+        );
+        let candidate = output["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["pid"].as_u64() == Some(u64::from(pid)))
+            .expect("owned process remains a candidate");
+        let activity = &candidate["activity"];
+        assert_eq!(activity["source"], "procfs_window", "{candidate}");
+        assert_eq!(activity["pid"], pid);
+        assert_eq!(activity["start_id"], candidate["start_id"]);
+        assert_eq!(activity["uid"], candidate["uid"]);
+        assert_eq!(activity["requested_window_ms"], 25);
+        assert!(
+            activity["cpu_window_seconds"].as_f64().unwrap() >= 0.025,
+            "{activity}"
+        );
+        assert!(activity["cpu_percent"].as_f64().unwrap() >= 0.0);
+        assert_eq!(candidate["cpu_percent"], activity["cpu_percent"]);
+        assert!(candidate["cpu_lifetime_percent"].is_number());
+        let host_cpu = &output["system_state"]["cpu_usage"];
+        if host_cpu.is_null() {
+            assert!(candidate["cpu_host_percent"].is_null());
+            assert!(
+                output["system_state"]["pressure"]["unavailable"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| source["source"] == "cpu_usage"),
+                "an unavailable host CPU interval must retain its reason"
+            );
+        } else {
+            let total = host_cpu["total_ticks"].as_u64().unwrap();
+            assert!(total > 0);
+            assert!(host_cpu["logical_cpus"].as_u64().unwrap() > 0);
+            assert!(host_cpu["busy_ticks"].as_u64().unwrap() <= total);
+            assert!(
+                host_cpu["window_seconds"].as_f64().unwrap()
+                    >= activity["cpu_window_seconds"].as_f64().unwrap()
+            );
+            assert_eq!(
+                candidate["cpu_host_percent"].as_f64(),
+                Some(100.0 * (activity["cpu_ticks"].as_u64().unwrap() as f64 / total as f64))
+            );
+        }
+        assert_eq!(
+            candidate["blast_radius"]["cpu_pct"],
+            candidate["cpu_percent"]
+        );
+        let pressure = &activity["pressure"];
+        assert!(
+            pressure["major_faults_per_second"].is_number(),
+            "{pressure}"
+        );
+        assert!(pressure["memory"]["rss_bytes"].is_u64(), "{pressure}");
+        assert!(pressure["memory"]["swap_bytes"].is_u64(), "{pressure}");
+        assert!(pressure["memory"]["threads"].as_u64().unwrap() > 0);
+        for (measurement, error) in [
+            ("leader_run_queue_wait_percent", "scheduler_error"),
+            ("leader_blkio_delay_percent", "blkio_error"),
+        ] {
+            assert!(
+                pressure[measurement].is_number() || pressure[error].is_string(),
+                "{measurement} is measured or explicitly unavailable: {pressure}"
+            );
+        }
+    }
+    for output in [&quick, &deep, &legacy] {
+        let session_dir = data_dir
+            .path()
+            .join("sessions")
+            .join(output["session_id"].as_str().expect("session ID"));
+        let persisted_state: Value = serde_json::from_slice(
+            &std::fs::read(session_dir.join("scan/system_state.json"))
+                .expect("persisted host pressure evidence"),
+        )
+        .unwrap();
+        let persisted_plan: Value = serde_json::from_slice(
+            &std::fs::read(session_dir.join("decision/plan.json")).expect("persisted plan"),
+        )
+        .unwrap();
+        assert_eq!(persisted_state, output["system_state"]);
+        assert_eq!(persisted_plan["system_state"], output["system_state"]);
+    }
+    let legacy_candidate = legacy["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["pid"].as_u64() == Some(u64::from(pid)))
+        .expect("single-snapshot candidate");
+    assert_eq!(legacy["args"]["window_ms"], 0);
+    assert!(legacy["system_state"]
+        .get("pressure_window")
+        .expect("explicit pressure-window availability")
+        .is_null());
+    assert!(legacy_candidate["activity"].is_null());
+    assert!(legacy["system_state"]["cpu_usage"].is_null());
+    assert!(legacy_candidate["cpu_host_percent"].is_null());
+    assert_eq!(
+        legacy_candidate["cpu_percent"],
+        legacy_candidate["cpu_lifetime_percent"]
+    );
+    assert!(
+        !factors(&legacy).iter().any(|i| i == "io_active"),
+        "single deep counters must not become current I/O evidence"
     );
     assert!(quick["summary"]["deep_scan_ms"].is_null());
     assert!(
@@ -1682,6 +2456,439 @@ fn plan_blocks_kill_of_open_writer() {
     );
 }
 
+/// `--only kill` must describe the executable plan after data-loss refusals and
+/// the per-run kill budget, including the artifacts consumed by session diff.
+#[cfg(target_os = "linux")]
+#[test]
+fn plan_only_kill_filters_final_policy_and_budget_decisions() {
+    use std::collections::BTreeSet;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    // Clean up only children owned by this test, including on assertion failure.
+    struct OwnedChild(std::process::Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("pt-plan-only-final-{}", uuid::Uuid::new_v4()));
+    let config_dir = root.join("config");
+    std::fs::create_dir_all(&config_dir).expect("create retained plan config");
+    eprintln!("retained final plan filter evidence: {}", root.display());
+
+    let mut policy = pt_core::config::Policy::default();
+    for row in [
+        &mut policy.loss_matrix.useful,
+        &mut policy.loss_matrix.useful_bad,
+        &mut policy.loss_matrix.abandoned,
+        &mut policy.loss_matrix.zombie,
+    ] {
+        row.keep = 10.0;
+        row.kill = 0.0;
+    }
+    // Restrict inference to our children below. Disable host-specific protection
+    // only in this fixture policy so root-owned/containerized CI is deterministic;
+    // the real data-loss gate and kill budget remain enabled.
+    policy.guardrails.builtin_protection = false;
+    policy.guardrails.protected_patterns.clear();
+    policy.guardrails.force_review_patterns.clear();
+    policy.guardrails.protected_users.clear();
+    policy.guardrails.protected_groups.clear();
+    policy.guardrails.protected_categories.clear();
+    policy.guardrails.never_kill_pid.clear();
+    policy.guardrails.never_kill_ppid.clear();
+    policy.guardrails.min_process_age_seconds = 0;
+    policy.guardrails.max_kills_per_run = 1;
+    policy.load_aware.enabled = false;
+    std::fs::write(
+        config_dir.join("policy.json"),
+        serde_json::to_vec_pretty(&policy).expect("serialize fixture policy"),
+    )
+    .expect("write fixture policy");
+
+    let spawn = |stdout: Stdio| {
+        let mut command = std::process::Command::new("sleep");
+        command
+            .arg("300")
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::null());
+        // SAFETY: setsid is async-signal-safe and this callback touches no shared
+        // state. A new session gives the fixture no inherited controlling TTY.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            });
+        }
+        OwnedChild(command.spawn().expect("spawn owned sleep fixture"))
+    };
+    let mut writer = spawn(Stdio::from(
+        std::fs::File::create(root.join("writer-output.txt")).expect("open writer output"),
+    ));
+    let mut first_control = spawn(Stdio::null());
+    let mut second_control = spawn(Stdio::null());
+    let writer_pid = u64::from(writer.0.id());
+    let control_pids = [
+        u64::from(first_control.0.id()),
+        u64::from(second_control.0.id()),
+    ];
+    let fixture_pids = BTreeSet::from([writer_pid, control_pids[0], control_pids[1]]);
+    let selected_pids = fixture_pids
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let pid_set = |rows: &[Value]| -> BTreeSet<u64> {
+        rows.iter()
+            .map(|row| row["pid"].as_u64().expect("record PID"))
+            .collect()
+    };
+
+    for only in ["all", "kill"] {
+        let data_dir = root.join(format!("data-{only}"));
+        let output = pt_core()
+            .timeout(Duration::from_secs(120))
+            .env_remove("PT_SKIP_GLOBAL_LOCK")
+            .env_remove("PT_CONFIG_DIR")
+            .env("PROCESS_TRIAGE_CONFIG", &config_dir)
+            .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .arg("--config")
+            .arg(&config_dir)
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--pretty",
+                "--pids",
+                &selected_pids,
+                "--min-age",
+                "0",
+                "--min-posterior",
+                "0",
+                "--max-candidates",
+                "3",
+                "--only",
+                only,
+                "--goal",
+                "free 1 FDs",
+            ])
+            .output()
+            .expect("run actual agent plan");
+        std::fs::write(root.join(format!("{only}.stdout")), &output.stdout)
+            .expect("retain plan stdout");
+        std::fs::write(root.join(format!("{only}.stderr")), &output.stderr)
+            .expect("retain plan stderr");
+        assert_eq!(output.status.code(), Some(1), "{only}: {output:?}");
+        let plan: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{only}: invalid plan JSON ({error}): {output:?}"));
+        let candidates = plan["candidates"].as_array().expect("plan candidates");
+        assert_eq!(plan["summary"]["candidates_returned"], candidates.len());
+        assert_eq!(plan["summary"]["kill_recommendations"], 1, "{only}: {plan}");
+
+        let kills: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate["recommended_action"] == "kill")
+            .collect();
+        assert_eq!(kills.len(), 1, "{only}: {plan}");
+        let kill = kills[0];
+        let kill_pid = kill["pid"].as_u64().expect("kill PID");
+        assert!(control_pids.contains(&kill_pid), "{only}: {kill}");
+        assert_eq!(kill["policy"]["allowed"], true, "{only}: {kill}");
+
+        // The production goal collector must measure the selected child's
+        // descriptors and recompute recovery after the writer refusal and kill
+        // budget. The sleep fixtures keep their descriptor tables unchanged.
+        let measured_fds = std::fs::read_dir(format!("/proc/{kill_pid}/fd"))
+            .expect("read owned control descriptors")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("enumerate owned control descriptors")
+            .len();
+        assert!(measured_fds > 0);
+        assert_eq!(kill["goal_resources"]["fd_count"], measured_fds);
+        assert_eq!(kill["goal_selected"], true);
+        assert_eq!(plan["goal_summary"]["achievable"], true, "{only}: {plan}");
+        assert_eq!(
+            plan["goal_summary"]["selected_pids"],
+            serde_json::json!([kill_pid])
+        );
+        assert_eq!(plan["goal_summary"]["targets"][0]["unit"], "descriptors");
+        assert_eq!(
+            plan["goal_summary"]["projected_recovery"][0].as_f64(),
+            Some(measured_fds as f64),
+            "{only}: {plan}"
+        );
+        assert_eq!(plan["summary"]["goal_selected_count"], 1);
+
+        if only == "all" {
+            assert_eq!(candidates.len(), 3, "{plan}");
+            assert_eq!(pid_set(candidates), fixture_pids, "{plan}");
+            let writer = candidates
+                .iter()
+                .find(|candidate| candidate["pid"].as_u64() == Some(writer_pid))
+                .expect("writer remains visible for review");
+            assert_eq!(writer["recommended_action"], "review", "{writer}");
+            assert_eq!(writer["goal_selected"], false, "{writer}");
+            assert_eq!(writer["policy"]["allowed"], false, "{writer}");
+            assert_eq!(
+                writer["policy"]["violation"]["rule"], "data_loss_gates.block_if_open_write_fds",
+                "{writer}"
+            );
+            let budget_review = candidates
+                .iter()
+                .find(|candidate| {
+                    candidate["pid"].as_u64() != Some(writer_pid)
+                        && candidate["pid"].as_u64() != Some(kill_pid)
+                })
+                .expect("second control remains visible for budget review");
+            assert_eq!(
+                budget_review["recommended_action"], "review",
+                "{budget_review}"
+            );
+            assert_eq!(budget_review["policy"]["allowed"], true, "{budget_review}");
+            assert_eq!(budget_review["goal_selected"], false, "{budget_review}");
+            assert_eq!(budget_review["plan_budget"]["rule"], "max_planned_kills");
+            assert_eq!(budget_review["plan_budget"]["limit"], 1);
+            assert_eq!(plan["summary"]["review_recommendations"], 2);
+        } else {
+            assert_eq!(
+                candidates.len(),
+                1,
+                "--only kill leaked a review row: {plan}"
+            );
+            assert_eq!(plan["summary"]["review_recommendations"], 0);
+        }
+
+        // Both output modes expose exactly one executable action. A fresh scan
+        // may rank either control first, so compare identities within each plan.
+        let actions = plan["actions"].as_array().expect("executable actions");
+        assert_eq!(actions.len(), 1, "{only}: {plan}");
+        let action = &actions[0];
+        assert_eq!(action["action"], "kill", "{only}: {action}");
+        assert_eq!(action["blocked"], false, "{only}: {action}");
+        assert_eq!(action["target"]["pid"], kill_pid);
+        assert_eq!(action["target"]["start_id"], kill["start_id"]);
+        assert_eq!(kill["action_target"], action["target"]);
+        assert_eq!(
+            kill["plan_action_ids"],
+            serde_json::json!([action["action_id"]])
+        );
+        assert_eq!(
+            plan["recommendations"]["kill_set"],
+            serde_json::json!([kill_pid])
+        );
+        let review_pids: BTreeSet<u64> = plan["recommendations"]["review_set"]
+            .as_array()
+            .expect("review set")
+            .iter()
+            .map(|pid| pid.as_u64().expect("review PID"))
+            .collect();
+        assert_eq!(
+            review_pids,
+            pid_set(candidates)
+                .difference(&BTreeSet::from([kill_pid]))
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
+        assert!(plan["recommendations"]["spare_set"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            plan["recommended"]["actions"],
+            serde_json::json!([{
+                "pid": kill_pid,
+                "action": "kill",
+                "stage": action["stage"],
+                "action_id": action["action_id"],
+            }])
+        );
+
+        let session_dir = data_dir
+            .join("sessions")
+            .join(plan["session_id"].as_str().expect("session ID"));
+        let read_artifact = |path: &str| -> Value {
+            let bytes = std::fs::read(session_dir.join(path))
+                .unwrap_or_else(|error| panic!("{only}: missing {path}: {error}"));
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|error| panic!("{only}: invalid {path}: {error}"))
+        };
+        assert_eq!(read_artifact("decision/plan.json"), plan);
+        let inventory = read_artifact("scan/inventory.json");
+        let inference = read_artifact("inference/results.json");
+        assert_eq!(inventory["payload"]["record_count"], candidates.len());
+        assert_eq!(inference["payload"]["candidate_count"], candidates.len());
+        assert_eq!(
+            pid_set(inventory["payload"]["records"].as_array().unwrap()),
+            pid_set(candidates)
+        );
+        let inferred = inference["payload"]["candidates"].as_array().unwrap();
+        assert_eq!(pid_set(inferred), pid_set(candidates));
+        for record in inferred {
+            let candidate = candidates
+                .iter()
+                .find(|candidate| candidate["pid"] == record["pid"])
+                .expect("persisted inference refers to returned candidate");
+            assert_eq!(record["start_id"], candidate["start_id"]);
+            assert_eq!(
+                record["recommended_action"],
+                candidate["recommended_action"]
+            );
+        }
+    }
+
+    for child in [&mut writer, &mut first_control, &mut second_control] {
+        assert!(
+            child.0.try_wait().expect("check owned child").is_none(),
+            "planning executed an action"
+        );
+    }
+}
+
+/// Holding /dev/fuse is sufficient to make a disruptive recommendation unsafe:
+/// pausing the server can hang all mount users, and killing it strands the mount.
+/// This exercises the real CLI and descriptor collector, without mounting a
+/// filesystem or acting on any process. A real mounted-filesystem test remains a
+/// separate platform integration check.
+#[cfg(target_os = "linux")]
+#[test]
+fn plan_reviews_fuse_device_holders_before_disruptive_actions() {
+    use std::fs::OpenOptions;
+    use std::process::{Child, Command as ProcessCommand, Stdio};
+
+    struct OwnedChild(Child);
+    impl Drop for OwnedChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let device = match OpenOptions::new().read(true).write(true).open("/dev/fuse") {
+        Ok(device) => device,
+        Err(error) => {
+            eprintln!("SKIP real FUSE descriptor integration: cannot open /dev/fuse: {error}");
+            return;
+        }
+    };
+    let server = OwnedChild(
+        ProcessCommand::new("sleep")
+            .arg("307")
+            .stdin(Stdio::from(device))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn test-owned FUSE descriptor holder"),
+    );
+    let control = OwnedChild(
+        ProcessCommand::new("sleep")
+            .arg("308")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn test-owned control"),
+    );
+    let pids = format!("{},{}", server.0.id(), control.0.id());
+    let config_dir = tempdir().expect("config dir");
+    let data_dir = tempdir().expect("data dir");
+
+    for proposed_action in ["kill", "pause"] {
+        let mut policy = pt_core::config::Policy::default();
+        for row in [
+            &mut policy.loss_matrix.useful,
+            &mut policy.loss_matrix.useful_bad,
+            &mut policy.loss_matrix.abandoned,
+            &mut policy.loss_matrix.zombie,
+        ] {
+            row.keep = 10.0;
+            if proposed_action == "kill" {
+                row.kill = 0.0;
+            } else {
+                row.pause = Some(0.0);
+            }
+        }
+        policy.guardrails.min_process_age_seconds = 0;
+        policy.guardrails.protected_users.clear();
+        std::fs::write(
+            config_dir.path().join("policy.json"),
+            serde_json::to_vec_pretty(&policy).expect("serialize policy"),
+        )
+        .expect("write policy");
+
+        let output = pt_core()
+            .env("PROCESS_TRIAGE_DATA", data_dir.path())
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .arg("--config")
+            .arg(config_dir.path())
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "plan",
+                "--min-age",
+                "0",
+                "--min-posterior",
+                "0",
+                "--pids",
+                &pids,
+            ])
+            .output()
+            .expect("run FUSE safety plan");
+        assert!(
+            matches!(output.status.code(), Some(0 | 1)),
+            "{proposed_action}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+            panic!(
+                "{proposed_action} plan JSON ({error}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
+        let candidates = document["candidates"].as_array().expect("candidates");
+        let holder = candidates
+            .iter()
+            .find(|candidate| candidate["pid"].as_u64() == Some(u64::from(server.0.id())))
+            .unwrap_or_else(|| panic!("FUSE holder absent: {document}"));
+        let ordinary = candidates
+            .iter()
+            .find(|candidate| candidate["pid"].as_u64() == Some(u64::from(control.0.id())))
+            .unwrap_or_else(|| panic!("control absent: {document}"));
+        assert_eq!(holder["fuse_server"], true, "{holder}");
+        assert_eq!(ordinary["fuse_server"], false, "{ordinary}");
+        assert_eq!(holder["recommended_action"], "review", "{holder}");
+        assert!(
+            holder["fuse_mounts"].is_array() || holder["fuse_mounts"].is_null(),
+            "{holder}"
+        );
+        assert!(
+            holder.to_string().contains("fusermount"),
+            "missing unmount advice: {holder}"
+        );
+        assert!(
+            document["actions"]
+                .as_array()
+                .expect("executable actions")
+                .iter()
+                .all(|action| {
+                    action["target"]["pid"].as_u64() != Some(u64::from(server.0.id()))
+                        || action["blocked"].as_bool() == Some(true)
+                        || action["action"].as_str() == Some("keep")
+                }),
+            "FUSE holder acquired an executable action: {document}",
+        );
+    }
+}
+
 /// An agent CLI is identified in the plan (`agent_kind`) and never gets an
 /// automatic action.
 #[cfg(unix)]
@@ -1726,8 +2933,20 @@ fn plan_identifies_agent_cli_kind() {
     assert_eq!(c["agent_kind"], "claude", "{c}");
     let rec = c["recommendation"].as_str().unwrap_or("");
     assert!(matches!(rec, "KEEP" | "REVIEW"), "agent got {rec}: {c}");
-    // No controlling terminal: no liveness evidence.
-    assert_eq!(c["agent_liveness"]["live"], false, "{c}");
+    // A headless sleeper has no positive activity. A complete zero window can
+    // report quiet; an incomplete census stays unknown instead of inventing idle.
+    assert!(
+        c["agent_liveness"]["live"].is_null() || c["agent_liveness"]["live"] == false,
+        "{c}"
+    );
+    assert!(
+        matches!(
+            c["agent_liveness"]["status"].as_str(),
+            Some("no_activity_observed_in_window") | Some("unknown")
+        ),
+        "{c}"
+    );
+    assert_eq!(c["agent_liveness"]["sources"], serde_json::json!([]), "{c}");
 }
 
 /// An agent CLI on a terminal with recent I/O is live: kept, not surfaced for review.

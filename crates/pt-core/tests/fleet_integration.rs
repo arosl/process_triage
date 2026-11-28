@@ -33,6 +33,7 @@ fn plan(total: u64, candidates: &[(u32, &str, &str, &str, f64)]) -> RemotePlan {
                 score,
             })
             .collect(),
+        document: None,
     }
 }
 
@@ -43,6 +44,9 @@ fn host_input(id: &str, candidates: Vec<CandidateInfo>) -> HostInput {
         scanned_at: "2026-02-01T12:00:00Z".to_string(),
         total_processes: 200 + candidates.len() as u32,
         candidates,
+        host: None,
+        system_state: None,
+        health: Default::default(),
     }
 }
 
@@ -129,6 +133,367 @@ fn inventory_json_simple_hosts() {
     }"#;
     let inv = parse_inventory_str(json, InventoryFormat::Json).unwrap();
     assert_eq!(inv.hosts.len(), 3);
+}
+
+#[test]
+fn fleet_inventory_cli_previews_ssh_aliases_without_running_match_commands() {
+    use assert_cmd::cargo::cargo_bin_cmd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("ssh-config");
+    let marker = dir.path().join("match-must-not-execute");
+    std::fs::write(
+        &config,
+        format!(
+            "Host dev-a dev-b\n  HostName example.invalid\n  User operator\n\
+             Host worker-a\n  Port 2222\n\
+             Match exec \"touch {}\"\n  User conditional\n",
+            marker.display(),
+        ),
+    )
+    .unwrap();
+    let output = cargo_bin_cmd!("pt-core")
+        .args([
+            "--format",
+            "json",
+            "agent",
+            "fleet",
+            "inventory",
+            "--ssh-config",
+        ])
+        .arg(&config)
+        .args(["--host-filter", "dev-*,!dev-b"])
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(result["command"], "agent fleet inventory");
+    assert_eq!(result["selected_hosts"], serde_json::json!(["dev-a"]));
+    assert_eq!(result["selected_count"], 1);
+    assert_eq!(result["inventory"]["hosts"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        result["ssh_config"],
+        config.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(
+        !marker.exists(),
+        "inventory preview must not evaluate Match exec"
+    );
+}
+
+#[test]
+fn fleet_inventory_cli_preserves_exclusions_across_duplicate_records() {
+    use assert_cmd::cargo::cargo_bin_cmd;
+
+    let dir = tempfile::tempdir().unwrap();
+    let inventory = dir.path().join("inventory.json");
+    std::fs::write(
+        &inventory,
+        r#"{"hosts":[
+            {"hostname":"dev-a","access_method":"ssh"},
+            {"hostname":"dev-b","status":"excluded"},
+            {"hostname":"dev-b","status":"active"},
+            {"hostname":"api-a","access_method":"api"}
+        ]}"#,
+    )
+    .unwrap();
+    let output = cargo_bin_cmd!("pt-core")
+        .args([
+            "--format",
+            "json",
+            "agent",
+            "fleet",
+            "inventory",
+            "--inventory",
+        ])
+        .arg(&inventory)
+        .args(["--host-filter", "dev-*"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(result["selected_hosts"], serde_json::json!(["dev-a"]));
+    cargo_bin_cmd!("pt-core")
+        .args(["agent", "fleet", "inventory", "--inventory"])
+        .arg(&inventory)
+        .args(["--host-filter", "api-*"])
+        .assert()
+        .failure();
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_plan_uses_discovered_alias_and_retains_explicit_ssh_config() {
+    use assert_cmd::cargo::cargo_bin_cmd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("ssh config");
+    let ssh = dir.path().join("ssh");
+    let argv = dir.path().join("ssh-argv");
+    let response = dir.path().join("remote-plan.json");
+    let data = dir.path().join("data");
+    std::fs::write(
+        &config,
+        "Host worker-a worker-b\n  HostName never-connect.invalid\n  Port 2222\n",
+    )
+    .unwrap();
+    let argv_escaped = argv.to_str().unwrap().replace('\'', "'\\''");
+    let response_escaped = response.to_str().unwrap().replace('\'', "'\\''");
+    std::fs::write(
+        &ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{argv_escaped}'\n/bin/cat '{response_escaped}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let remote_session = pt_common::SessionId::new().0;
+    std::fs::write(
+        &response,
+        serde_json::to_vec(&serde_json::json!({
+            "command": "agent plan",
+            "plan_id": "fleet-inventory-test",
+            "session_id": remote_session,
+            "host_id": "fleet-inventory-test-host",
+            "generated_at": "2026-11-13T12:00:00Z",
+            "pt_version": env!("CARGO_PKG_VERSION"),
+            "policy_id": null,
+            "policy_version": "1.0.0",
+            "actions": [],
+            "pre_toggled": [],
+            "gates_summary": {"total_candidates": 0, "blocked_candidates": 0, "pre_toggled_actions": 0},
+            "summary": {"total_processes_scanned": 5},
+            "candidates": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut search_path = vec![dir.path().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        search_path.extend(std::env::split_paths(&existing));
+    }
+    let search_path = std::env::join_paths(search_path).unwrap();
+    let output = cargo_bin_cmd!("pt-core")
+        .args(["--format", "json", "agent", "fleet", "plan", "--ssh-config"])
+        .arg(&config)
+        .args(["--host-filter", "worker-*,!worker-b", "--parallel", "1"])
+        .env("PATH", search_path)
+        .env("PROCESS_TRIAGE_DATA", &data)
+        .env("PT_TEST_SSH_ARGV", &argv)
+        .env("PT_TEST_REMOTE_PLAN", &response)
+        .timeout(std::time::Duration::from_secs(15))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let path = config.canonicalize().unwrap();
+    let path = path.to_str().unwrap();
+    assert_eq!(result["inputs"]["hosts"], serde_json::json!(["worker-a"]));
+    assert_eq!(result["scan_summary"]["successful"], 1);
+    assert_eq!(
+        result["fleet_session"]["execution"]["transport"]["config_file"],
+        path
+    );
+    let arguments = std::fs::read_to_string(&argv).unwrap();
+    let arguments: Vec<_> = arguments.lines().collect();
+    assert_eq!(&arguments[..2], &["-F", path]);
+    let separator = arguments
+        .iter()
+        .position(|argument| *argument == "--")
+        .unwrap();
+    assert_eq!(arguments[separator + 1], "worker-a");
+    assert_eq!(arguments.len(), separator + 3, "only one host is contacted");
+    let session_dir = result["session_dir"].as_str().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new(session_dir).join("fleet.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(saved["execution"]["transport"]["config_file"], path);
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_plan_controls_reach_remote_argv_and_must_be_acknowledged() {
+    use assert_cmd::cargo::cargo_bin_cmd;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().join("ssh");
+    let planner = dir.path().join("remote planner's binary");
+    let argv = dir.path().join("remote-argv");
+    let response = dir.path().join("remote-plan.json");
+    let quote = |path: &std::path::Path| path.to_str().unwrap().replace('\'', "'\\''");
+    std::fs::write(
+        &ssh,
+        "#!/bin/sh\nlast=''\nfor argument do last=$argument; done\nexec /bin/sh -c \"$last\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &planner,
+        format!(
+            "#!/bin/sh\nprintf '%s\\000' \"$@\" >> '{}'\nexec /bin/cat '{}'\n",
+            quote(&argv),
+            quote(&response),
+        ),
+    )
+    .unwrap();
+    for path in [&ssh, &planner] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![dir.path().to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let path = std::env::join_paths(paths).unwrap();
+    let goal = r#"free-disk 1GB on "/data/agent's $(printf injected); cache""#;
+    let requested = [
+        "--goal",
+        goal,
+        "--min-age",
+        "0",
+        "--min-posterior",
+        "0.25",
+        "--window-ms",
+        "1000",
+        "--max-candidates",
+        "40",
+    ];
+    let document = serde_json::json!({
+        "command": "agent plan",
+        "plan_id": "fleet-controls-test",
+        "session_id": pt_common::SessionId::new().0,
+        "host_id": "fleet-controls-test-host",
+        "generated_at": "2026-11-24T12:00:00Z",
+        "pt_version": env!("CARGO_PKG_VERSION"),
+        "policy_id": null,
+        "policy_version": "1.0.0",
+        "actions": [],
+        "pre_toggled": [],
+        "gates_summary": {"total_candidates": 0, "blocked_candidates": 0, "pre_toggled_actions": 0},
+        "summary": {"total_processes_scanned": 5, "goal_mode": true},
+        "candidates": [],
+        "goal": goal,
+        "args": {
+            "goal": goal,
+            "min_age": 0,
+            "min_posterior": 0.25,
+            "window_ms": 1000,
+            "max_candidates": 40,
+        },
+    });
+    std::fs::write(&response, serde_json::to_vec(&document).unwrap()).unwrap();
+    let run = |options: &[&str], name: &str| {
+        cargo_bin_cmd!("pt-core")
+            .args([
+                "--format",
+                "json",
+                "agent",
+                "fleet",
+                "plan",
+                "--hosts",
+                "worker",
+                "--parallel",
+                "1",
+                "--remote-binary",
+            ])
+            .arg(&planner)
+            .args(options)
+            .env("PATH", &path)
+            .env("PROCESS_TRIAGE_DATA", dir.path().join(name))
+            .timeout(std::time::Duration::from_secs(15))
+            .output()
+            .unwrap()
+    };
+    let output = run(&requested, "success");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["scan_summary"]["successful"], 1);
+    assert_eq!(result["inputs"]["goal_scope"], "per_host");
+    assert_eq!(result["inputs"]["plan_options"], document["args"]);
+    let arguments = std::fs::read(&argv).unwrap();
+    let arguments: Vec<_> = arguments
+        .strip_suffix(&[0])
+        .unwrap()
+        .split(|byte| *byte == 0)
+        .map(|argument| std::str::from_utf8(argument).unwrap())
+        .collect();
+    let expected: Vec<_> = ["--format", "json", "agent", "plan"]
+        .into_iter()
+        .chain(requested)
+        .collect();
+    assert_eq!(
+        arguments, expected,
+        "remote shell must preserve every value"
+    );
+    let session_dir = result["session_dir"].as_str().unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(std::path::Path::new(session_dir).join("fleet.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved["execution"]["transport"]["plan_options"],
+        document["args"]
+    );
+    assert_eq!(saved["execution"]["hosts"][0]["document"], document);
+
+    // An old or defective host must not silently accept a requested override.
+    let mut ignored = document.clone();
+    ignored["args"]["window_ms"] = serde_json::json!(500);
+    std::fs::write(&response, serde_json::to_vec(&ignored).unwrap()).unwrap();
+    let output = run(&requested, "unacknowledged");
+    assert!(!output.status.success());
+    let failed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(failed["scan_summary"]["successful"], 0);
+    assert_eq!(failed["scan_summary"]["failed"], 1);
+    assert!(failed["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|warning| {
+            warning
+                .as_str()
+                .unwrap()
+                .contains("did not acknowledge requested --window-ms")
+        }));
+    assert!(
+        failed["fleet_session"]["execution"]["hosts"][0]["selected_targets"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // All local refusals happen before the first connection, even when the
+    // configured SSH helper would otherwise succeed.
+    let contacted = std::fs::read(&argv).unwrap();
+    for (name, invalid) in [
+        ("invalid-goal", vec!["--goal", "free port 70000"]),
+        ("invalid-window", vec!["--window-ms", "60001"]),
+        ("invalid-probability", vec!["--min-posterior", "NaN"]),
+        ("unsupported-profile", vec!["--host-profile", "worker"]),
+    ] {
+        let output = run(&invalid, name);
+        assert!(!output.status.success(), "{name}");
+        assert_eq!(std::fs::read(&argv).unwrap(), contacted, "{name}");
+        if name == "unsupported-profile" {
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("cannot select remote priors"),
+                "{}",
+                String::from_utf8_lossy(&output.stdout),
+            );
+        }
+    }
 }
 
 #[test]
@@ -1033,7 +1398,7 @@ fn fdr_method_is_eby_only_with_real_evalues() {
     let session = create_fleet_session("fdr-method", None, &inputs, 0.05);
     assert_eq!(
         session.safety_budget.pooled_fdr.method,
-        "bayes_expected_fdr"
+        "subset_safe_bayes_expected_fdr"
     );
 
     let inputs = vec![host_input(

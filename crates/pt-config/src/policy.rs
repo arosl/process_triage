@@ -33,12 +33,110 @@ pub struct Policy {
     pub fdr_control: FdrControl,
     pub data_loss_gates: DataLossGates,
     #[serde(default)]
+    pub signal: SignalPolicy,
+    #[serde(default)]
     pub load_aware: LoadAwareDecision,
     #[serde(default)]
     pub decision_time_bound: DecisionTimeBound,
 
     #[serde(default)]
     pub notes: Option<String>,
+}
+
+/// Default cleanup allowance after delivering SIGTERM.
+pub const DEFAULT_TERM_GRACE_MS: u64 = 5_000;
+
+/// Upper bound on an explicitly configured cleanup allowance (five minutes).
+pub const MAX_TERM_GRACE_MS: u64 = 300_000;
+
+/// At most four independent targets wait for TERM cleanup at the same time.
+pub const DEFAULT_MAX_PARALLEL_KILLS: u32 = 4;
+
+/// Bound worker creation even when a policy file is edited by hand.
+pub const MAX_PARALLEL_KILLS: u32 = 32;
+
+/// Signal execution settings recorded with the approved plan's policy.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SignalPolicy {
+    /// Milliseconds allowed for SIGTERM cleanup before SIGKILL is considered.
+    /// Must be in 1..=300_000. A shorter execution deadline never shortens this
+    /// grace; it ends the attempt without sending an early SIGKILL.
+    #[schemars(range(min = 1, max = 300_000))]
+    pub term_grace_ms: u64,
+    /// Maximum independent direct kills in flight. Admission, fresh safety
+    /// checks and durable delivery accounting remain serial; only cleanup
+    /// waits overlap. Stages, dependent targets and other actions are barriers.
+    #[schemars(range(min = 1, max = 32))]
+    pub max_parallel_kills: u32,
+    /// Optional timing adaptation from verified executions of the exact command.
+    /// This never changes whether a process is eligible for termination.
+    pub adaptive_term_grace: AdaptiveTermGracePolicy,
+}
+
+/// Bounded, opt-in learning of TERM cleanup time for future plans.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptiveTermGracePolicy {
+    pub enabled: bool,
+    /// Minimum learned grace, clamped to the policy's upper cleanup allowance.
+    #[schemars(range(min = 1, max = 300_000))]
+    pub min_grace_ms: u64,
+    /// Minimum verified outcomes before a timing recommendation is available.
+    #[schemars(range(min = 8, max = 64))]
+    pub min_samples: usize,
+}
+
+impl Default for AdaptiveTermGracePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_grace_ms: 1_000,
+            min_samples: 8,
+        }
+    }
+}
+
+impl Default for SignalPolicy {
+    fn default() -> Self {
+        Self {
+            term_grace_ms: DEFAULT_TERM_GRACE_MS,
+            max_parallel_kills: DEFAULT_MAX_PARALLEL_KILLS,
+            adaptive_term_grace: AdaptiveTermGracePolicy::default(),
+        }
+    }
+}
+
+impl SignalPolicy {
+    /// Execution must obey both the current and the recorded concurrency cap.
+    /// Reject invalid values instead of silently raising a zero cap to one.
+    pub fn parallel_kill_limit(&self, recorded: Option<&Self>) -> Result<usize, &'static str> {
+        validate_max_parallel_kills(self.max_parallel_kills)?;
+        let limit = if let Some(recorded) = recorded {
+            validate_max_parallel_kills(recorded.max_parallel_kills)?;
+            self.max_parallel_kills.min(recorded.max_parallel_kills)
+        } else {
+            self.max_parallel_kills
+        };
+        Ok(limit as usize)
+    }
+}
+
+pub fn validate_max_parallel_kills(limit: u32) -> Result<(), &'static str> {
+    if (1..=MAX_PARALLEL_KILLS).contains(&limit) {
+        Ok(())
+    } else {
+        Err("parallel kill limit must be between 1 and 32")
+    }
+}
+
+/// Shared validation for configuration and the immutable saved action.
+pub fn validate_term_grace_ms(grace_ms: u64) -> Result<(), &'static str> {
+    if (1..=MAX_TERM_GRACE_MS).contains(&grace_ms) {
+        Ok(())
+    } else {
+        Err("SIGTERM grace must be between 1 and 300000 milliseconds")
+    }
 }
 
 /// Time-to-decision bound configuration.
@@ -87,6 +185,11 @@ pub struct LossRow {
     #[serde(default)]
     pub throttle: Option<f64>,
 
+    /// Cost of a reversible, identity-bound cgroup `memory.high` cap.
+    /// Omitted in existing custom policies means the action is unavailable.
+    #[serde(default)]
+    pub cap_memory: Option<f64>,
+
     pub kill: f64,
 
     #[serde(default)]
@@ -102,6 +205,7 @@ impl Default for LossRow {
             keep: 0.0,
             pause: Some(0.5),
             throttle: Some(1.0),
+            cap_memory: None,
             kill: 100.0,
             restart: Some(50.0),
             renice: None,
@@ -126,6 +230,7 @@ impl Default for LossMatrix {
                 keep: 0.0,
                 pause: Some(0.5),
                 throttle: Some(1.0),
+                cap_memory: Some(0.5),
                 kill: 500.0,
                 restart: Some(10.0),
                 renice: Some(0.2),
@@ -134,6 +239,7 @@ impl Default for LossMatrix {
                 keep: 0.0,
                 pause: Some(0.3),
                 throttle: Some(0.5),
+                cap_memory: Some(0.05),
                 kill: 100.0,
                 restart: Some(5.0),
                 renice: Some(0.1),
@@ -142,6 +248,7 @@ impl Default for LossMatrix {
                 keep: 5.0,
                 pause: Some(3.5),
                 throttle: Some(4.0),
+                cap_memory: Some(5.0),
                 kill: 0.1,
                 restart: Some(4.0),
                 renice: Some(4.5),
@@ -150,6 +257,7 @@ impl Default for LossMatrix {
                 keep: 1.0,
                 pause: Some(1.0),
                 throttle: Some(1.0),
+                cap_memory: Some(1.0),
                 kill: 0.1,
                 restart: Some(0.1),
                 renice: Some(1.0),
@@ -205,6 +313,18 @@ pub struct Guardrails {
     /// policy lists all of this explicitly.
     #[serde(default = "default_true")]
     pub builtin_protection: bool,
+
+    /// Lookback for recent modification of a transcript an agent holds writable.
+    /// Zero disables this observation; missing evidence never proves inactivity.
+    /// This is independent of the short CPU/I/O sampling window.
+    #[serde(default = "default_agent_session_window_seconds")]
+    pub agent_session_window_seconds: u64,
+}
+
+pub const DEFAULT_AGENT_SESSION_WINDOW_SECONDS: u64 = 30 * 60;
+
+fn default_agent_session_window_seconds() -> u64 {
+    DEFAULT_AGENT_SESSION_WINDOW_SECONDS
 }
 
 impl Default for Guardrails {
@@ -239,6 +359,7 @@ impl Default for Guardrails {
             min_process_age_seconds: 3600,
             require_confirmation: Some(true),
             builtin_protection: true,
+            agent_session_window_seconds: DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
         }
     }
 }
@@ -343,9 +464,12 @@ pub struct FdrControl {
     pub alpha: f64,
 
     #[serde(default)]
+    /// Advisory batch size. Single-host posterior-risk gates still apply to
+    /// smaller execution subsets, including retries and partial successes.
     pub min_candidates: Option<u32>,
 
     #[serde(default)]
+    /// Null classes for posterior risk; an empty list means useful + useful_bad.
     pub lfdr_null: Vec<String>,
 
     #[serde(default)]
@@ -356,6 +480,9 @@ pub struct FdrControl {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum FdrMethod {
+    /// Posterior expected false-discovery control. This is a model-based risk
+    /// limit, not a frequentist guarantee or a substitute for calibration.
+    Bayesian,
     /// Benjamini-Hochberg
     Bh,
     /// Benjamini-Yekutieli
@@ -370,6 +497,7 @@ pub enum FdrMethod {
 impl FdrMethod {
     pub fn as_str(&self) -> &'static str {
         match self {
+            FdrMethod::Bayesian => "bayesian",
             FdrMethod::Bh => "bh",
             FdrMethod::By => "by",
             FdrMethod::AlphaInvesting => "alpha_investing",
@@ -426,6 +554,66 @@ pub struct LoadAwareDecision {
     pub weights: LoadWeights,
     #[serde(default)]
     pub multipliers: LoadMultipliers,
+    /// Additive, process-attributed pressure cost. The master `enabled` flag
+    /// controls this model; the legacy multiplier fields do not affect it.
+    #[serde(default)]
+    pub pressure: PressureLossConfig,
+}
+
+/// Heuristic pressure-relief estimates, not measured recovery guarantees.
+///
+/// The additive cost is `kappa * severity * process_share * (1 - relief)`.
+/// CPU relief is modeled only for the action's verified process scope. No
+/// A verified `memory.high` cap has a small configurable memory-pressure credit;
+/// this predicts reclaim pressure, not released resident bytes or I/O completion.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PressureLossConfig {
+    pub kappa: f64,
+    pub renice_cpu_relief: f64,
+    /// Pause and Freeze share a loss column and the same CPU relief estimate.
+    pub pause_cpu_relief: f64,
+    /// Opt-in reduction in new process I/O submissions while paused or frozen.
+    /// Zero by default: pending kernel I/O and writeback may continue.
+    pub pause_io_relief: f64,
+    /// Throttle and Quarantine share a loss column and this heuristic estimate.
+    pub throttle_cpu_relief: f64,
+    /// Heuristic memory-pressure relief for a verified `memory.high` cap.
+    pub cap_memory_relief: f64,
+}
+
+impl Default for PressureLossConfig {
+    fn default() -> Self {
+        Self {
+            kappa: 1.0,
+            renice_cpu_relief: 0.5,
+            pause_cpu_relief: 1.0,
+            pause_io_relief: 0.0,
+            throttle_cpu_relief: 0.5,
+            cap_memory_relief: 0.1,
+        }
+    }
+}
+
+impl PressureLossConfig {
+    /// Validate even when constructed directly rather than loaded from JSON.
+    pub fn validation_error(&self) -> Option<(&'static str, &'static str)> {
+        if !self.kappa.is_finite() || self.kappa < 0.0 {
+            return Some(("kappa", "must be finite and >= 0"));
+        }
+        for (name, value) in [
+            ("renice_cpu_relief", self.renice_cpu_relief),
+            ("pause_cpu_relief", self.pause_cpu_relief),
+            ("pause_io_relief", self.pause_io_relief),
+            ("throttle_cpu_relief", self.throttle_cpu_relief),
+            ("cap_memory_relief", self.cap_memory_relief),
+        ] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Some((name, "must be finite and in [0, 1]"));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -490,6 +678,7 @@ impl Default for LoadAwareDecision {
             psi_avg10_high: default_psi_avg10_high(),
             weights: LoadWeights::default(),
             multipliers: LoadMultipliers::default(),
+            pressure: PressureLossConfig::default(),
         }
     }
 }
@@ -525,7 +714,7 @@ impl Default for FdrControl {
     fn default() -> Self {
         Self {
             enabled: true,
-            method: FdrMethod::Bh,
+            method: FdrMethod::Bayesian,
             alpha: 0.05,
             min_candidates: None,
             lfdr_null: Vec::new(),
@@ -562,6 +751,7 @@ impl Default for Policy {
             signature_fast_path: SignatureFastPath::default(),
             fdr_control: FdrControl::default(),
             data_loss_gates: DataLossGates::default(),
+            signal: SignalPolicy::default(),
             load_aware: LoadAwareDecision::default(),
             decision_time_bound: DecisionTimeBound::default(),
             notes: None,
@@ -604,6 +794,7 @@ impl Policy {
             "keep" => Some(row.keep),
             "pause" => row.pause,
             "throttle" => row.throttle,
+            "cap_memory" => row.cap_memory,
             "kill" => Some(row.kill),
             "restart" => row.restart,
             _ => None,
@@ -697,6 +888,119 @@ mod tests {
         assert!(!policy.is_robot_enabled());
         assert_eq!(policy.loss("useful", "kill"), Some(100.0));
         assert_eq!(policy.loss("zombie", "kill"), Some(1.0));
+        assert_eq!(policy.signal.term_grace_ms, DEFAULT_TERM_GRACE_MS);
+    }
+
+    #[test]
+    fn signal_policy_defaults_and_explicit_grace_round_trip() {
+        let empty: SignalPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.term_grace_ms, 5_000);
+        assert_eq!(empty.max_parallel_kills, 4);
+        let schema = serde_json::to_value(schemars::schema_for!(SignalPolicy)).unwrap();
+        let timing = &schema["properties"]["term_grace_ms"];
+        assert_eq!(timing["minimum"].as_f64(), Some(1.0));
+        assert_eq!(timing["maximum"].as_f64(), Some(MAX_TERM_GRACE_MS as f64));
+        let concurrency = &schema["properties"]["max_parallel_kills"];
+        assert_eq!(concurrency["minimum"].as_f64(), Some(1.0));
+        assert_eq!(
+            concurrency["maximum"].as_f64(),
+            Some(MAX_PARALLEL_KILLS as f64)
+        );
+
+        let mut document = serde_json::to_value(Policy::default()).unwrap();
+        document["signal"] = serde_json::json!({"term_grace_ms": 12_500});
+        let policy: Policy = serde_json::from_value(document).unwrap();
+        assert_eq!(policy.signal.term_grace_ms, 12_500);
+        let restored: Policy =
+            serde_json::from_str(&serde_json::to_string(&policy).unwrap()).unwrap();
+        assert_eq!(restored.signal.term_grace_ms, 12_500);
+
+        for invalid in [
+            r#"{"term_grace_ms": -1}"#,
+            r#"{"term_grace_ms": 1.5}"#,
+            r#"{"term_grace_ms": "5000"}"#,
+            r#"{"term_grace_ms": null}"#,
+            r#"{"term_grace_milliseconds": 5000}"#,
+            r#"{"max_parallel_kills": -1}"#,
+            r#"{"max_parallel_kills": 1.5}"#,
+            r#"{"max_parallel_kills": "4"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SignalPolicy>(invalid).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_term_grace_is_opt_in_and_round_trips_explicit_settings() {
+        let empty: SignalPolicy = serde_json::from_str("{}").unwrap();
+        assert!(!empty.adaptive_term_grace.enabled);
+        assert_eq!(empty.adaptive_term_grace.min_grace_ms, 1_000);
+        assert_eq!(empty.adaptive_term_grace.min_samples, 8);
+        let configured: SignalPolicy = serde_json::from_value(serde_json::json!({
+            "term_grace_ms": 30_000,
+            "adaptive_term_grace": {
+                "enabled": true,
+                "min_grace_ms": 2_000,
+                "min_samples": 16
+            }
+        }))
+        .unwrap();
+        let restored: SignalPolicy =
+            serde_json::from_str(&serde_json::to_string(&configured).unwrap()).unwrap();
+        assert!(restored.adaptive_term_grace.enabled);
+        assert_eq!(restored.adaptive_term_grace.min_grace_ms, 2_000);
+        assert_eq!(restored.adaptive_term_grace.min_samples, 16);
+        assert_eq!(restored.term_grace_ms, 30_000);
+
+        for invalid in [
+            serde_json::json!({"enabled": "true"}),
+            serde_json::json!({"min_grace_ms": -1}),
+            serde_json::json!({"min_samples": 8.5}),
+            serde_json::json!({"minimum_samples": 8}),
+        ] {
+            assert!(serde_json::from_value::<AdaptiveTermGracePolicy>(invalid).is_err());
+        }
+
+        let schema = serde_json::to_value(schemars::schema_for!(AdaptiveTermGracePolicy)).unwrap();
+        assert_eq!(
+            schema["properties"]["min_grace_ms"]["minimum"].as_f64(),
+            Some(1.0)
+        );
+        assert_eq!(
+            schema["properties"]["min_grace_ms"]["maximum"].as_f64(),
+            Some(300_000.0)
+        );
+        assert_eq!(
+            schema["properties"]["min_samples"]["minimum"].as_f64(),
+            Some(8.0)
+        );
+        assert_eq!(
+            schema["properties"]["min_samples"]["maximum"].as_f64(),
+            Some(64.0)
+        );
+    }
+
+    #[test]
+    fn parallel_kill_admission_obeys_both_current_and_saved_policy() {
+        let mut recorded = SignalPolicy {
+            max_parallel_kills: 2,
+            ..Default::default()
+        };
+        let saved = serde_json::to_string(&recorded).unwrap();
+        let mut current = recorded.clone();
+        current.max_parallel_kills = 8;
+        let restored: SignalPolicy = serde_json::from_str(&saved).unwrap();
+        assert_eq!(current.parallel_kill_limit(Some(&restored)), Ok(2));
+        current.max_parallel_kills = 1;
+        assert_eq!(current.parallel_kill_limit(Some(&restored)), Ok(1));
+        assert_eq!(SignalPolicy::default().parallel_kill_limit(None), Ok(4));
+        for invalid in [0, MAX_PARALLEL_KILLS + 1] {
+            recorded.max_parallel_kills = invalid;
+            assert!(current.parallel_kill_limit(Some(&recorded)).is_err());
+            assert!(recorded.parallel_kill_limit(Some(&current)).is_err());
+        }
     }
 
     #[test]
@@ -925,6 +1229,7 @@ mod tests {
 
     #[test]
     fn fdr_method_as_str() {
+        assert_eq!(FdrMethod::Bayesian.as_str(), "bayesian");
         assert_eq!(FdrMethod::Bh.as_str(), "bh");
         assert_eq!(FdrMethod::By.as_str(), "by");
         assert_eq!(FdrMethod::AlphaInvesting.as_str(), "alpha_investing");
@@ -934,6 +1239,7 @@ mod tests {
     #[test]
     fn fdr_method_serde_roundtrip() {
         for method in &[
+            FdrMethod::Bayesian,
             FdrMethod::Bh,
             FdrMethod::By,
             FdrMethod::AlphaInvesting,
@@ -993,6 +1299,26 @@ mod tests {
         assert!((lr.kill - 100.0).abs() < f64::EPSILON);
         assert_eq!(lr.restart, Some(50.0));
         assert!(lr.renice.is_none());
+        assert!(lr.cap_memory.is_none());
+    }
+
+    #[test]
+    fn memory_cap_defaults_preserve_keep_without_pressure_and_omission_disables_it() {
+        let policy = Policy::default();
+        for (class, row) in [
+            ("useful", &policy.loss_matrix.useful),
+            ("useful_bad", &policy.loss_matrix.useful_bad),
+            ("abandoned", &policy.loss_matrix.abandoned),
+            ("zombie", &policy.loss_matrix.zombie),
+        ] {
+            assert!(row.cap_memory.unwrap() >= row.keep, "{class}");
+            assert_eq!(policy.loss(class, "cap_memory"), row.cap_memory);
+            let mut legacy = serde_json::to_value(row).unwrap();
+            legacy.as_object_mut().unwrap().remove("cap_memory");
+            let parsed: LossRow = serde_json::from_value(legacy).unwrap();
+            assert!(parsed.cap_memory.is_none());
+        }
+        assert_eq!(policy.load_aware.pressure.cap_memory_relief, 0.1);
     }
 
     #[test]
@@ -1012,6 +1338,34 @@ mod tests {
     }
 
     #[test]
+    fn agent_session_window_defaults_and_explicit_disable_roundtrip() {
+        let mut policy = serde_json::to_value(Policy::default()).unwrap();
+        policy["guardrails"]
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_session_window_seconds");
+        let omitted: Policy = serde_json::from_value(policy.clone()).unwrap();
+        assert_eq!(omitted.guardrails.agent_session_window_seconds, 1800);
+
+        for window in [0_u64, 60, 7200] {
+            policy["guardrails"]["agent_session_window_seconds"] = window.into();
+            let parsed: Policy = serde_json::from_value(policy.clone()).unwrap();
+            assert_eq!(parsed.guardrails.agent_session_window_seconds, window);
+            let saved = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(saved["guardrails"]["agent_session_window_seconds"], window);
+        }
+
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+        ] {
+            policy["guardrails"]["agent_session_window_seconds"] = invalid;
+            assert!(serde_json::from_value::<Policy>(policy.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn robot_mode_default() {
         let rm = RobotMode::default();
         assert!(!rm.enabled);
@@ -1025,7 +1379,7 @@ mod tests {
     fn fdr_control_default() {
         let fc = FdrControl::default();
         assert!(fc.enabled);
-        assert_eq!(fc.method, FdrMethod::Bh);
+        assert_eq!(fc.method, FdrMethod::Bayesian);
         assert!((fc.alpha - 0.05).abs() < f64::EPSILON);
         assert!(fc.min_candidates.is_none());
         assert!(fc.alpha_investing.is_none());
@@ -1138,5 +1492,38 @@ mod tests {
         let back: LoadAwareDecision = serde_json::from_str(&json).unwrap();
         assert!(!back.enabled);
         assert_eq!(back.queue_high, 50);
+    }
+
+    #[test]
+    fn existing_load_aware_config_keeps_pressure_opt_in_and_defaults() {
+        let disabled: LoadAwareDecision = serde_json::from_str(r#"{"enabled":false}"#).unwrap();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.pressure.kappa, 1.0);
+        let enabled: LoadAwareDecision =
+            serde_json::from_str(r#"{"enabled":true,"pressure":{"kappa":0.25}}"#).unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(enabled.pressure.kappa, 0.25);
+        assert_eq!(enabled.pressure.renice_cpu_relief, 0.5);
+        assert_eq!(enabled.pressure.pause_cpu_relief, 1.0);
+        assert_eq!(enabled.pressure.pause_io_relief, 0.0);
+        assert_eq!(enabled.pressure.throttle_cpu_relief, 0.5);
+    }
+
+    #[test]
+    fn pause_io_relief_requires_a_finite_probability() {
+        let configured: PressureLossConfig =
+            serde_json::from_str(r#"{"pause_io_relief":0.5}"#).unwrap();
+        assert_eq!(configured.pause_io_relief, 0.5);
+        assert_eq!(configured.validation_error(), None);
+        for value in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
+            let invalid = PressureLossConfig {
+                pause_io_relief: value,
+                ..PressureLossConfig::default()
+            };
+            assert_eq!(
+                invalid.validation_error(),
+                Some(("pause_io_relief", "must be finite and in [0, 1]"))
+            );
+        }
     }
 }

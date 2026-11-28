@@ -5,12 +5,15 @@
 use assert_cmd::cargo::cargo_bin_cmd;
 use assert_cmd::Command;
 use pt_bundle::{BundleReader, BundleWriter, ExportProfile, FileEntry, FileType};
+use pt_common::{ProcessId, StartId};
 use pt_config::priors::{BetaParams, Priors};
+use pt_core::collect::{ProcessRecord, ProcessState};
+use pt_core::config::{load_config, ConfigOptions};
 use pt_core::fleet::transfer::{validate_bundle, BaselineStats, TransferBundle};
+use pt_core::inference::Evidence;
+use pt_core::scoring::{load_signature_database, Scorer};
 use pt_core::supervision::pattern_persistence::{PatternLibrary, PatternLifecycle};
-use pt_core::supervision::signature::{
-    ProcessMatchContext, SignatureDatabase, SupervisorSignature,
-};
+use pt_core::supervision::signature::{ProcessMatchContext, SignaturePriors, SupervisorSignature};
 use pt_core::supervision::SupervisorCategory;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -112,6 +115,380 @@ fn config_snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     collect(dir, dir, &mut files);
     files.sort();
     files
+}
+
+#[test]
+fn fleet_transfer_activates_imported_patterns_in_shared_inference() {
+    let root = retained_dir();
+    let source_dir = root.join("source");
+    let target_dir = root.join("target");
+    let alternate_dir = root.join("alternate");
+    let artifacts = root.join("artifacts");
+    let bundle = root.join("patterns.json");
+    for dir in [&source_dir, &target_dir, &alternate_dir] {
+        write_priors(dir, &Priors::default());
+    }
+
+    let mut source = PatternLibrary::new(&source_dir);
+    source
+        .add_learned(
+            SupervisorSignature::new("fleet-learned-model", SupervisorCategory::Other)
+                .with_process_patterns(vec!["^pt-fleet-learned-probe$"])
+                .with_priors(SignaturePriors::likely_abandoned())
+                .with_confidence(0.8),
+        )
+        .expect("add source learned pattern");
+    source
+        .add_custom(
+            SupervisorSignature::new("fleet-custom-model", SupervisorCategory::Other)
+                .with_process_patterns(vec!["^pt-fleet-custom-probe$"])
+                .with_priors(SignaturePriors::likely_useful())
+                .with_confidence(0.9),
+        )
+        .expect("add source custom pattern");
+    source.save().expect("persist source patterns");
+
+    let configured = |dir: &Path| {
+        let config = load_config(&ConfigOptions {
+            config_dir: Some(dir.to_path_buf()),
+            ..Default::default()
+        })
+        .expect("load explicit model configuration");
+        Scorer::try_from_config(&config).expect("load complete configured scorer")
+    };
+    let record = |pid, command: &str| ProcessRecord {
+        pid: ProcessId(pid),
+        ppid: ProcessId(4000),
+        uid: 1000,
+        user: "fleet-fixture".into(),
+        pgid: Some(pid),
+        sid: Some(pid),
+        start_id: StartId::from_linux("fleet-transfer-fixture", 1_234_567_890, pid),
+        comm: command.into(),
+        cmd: command.into(),
+        state: ProcessState::Sleeping,
+        cpu_percent: 0.0,
+        rss_bytes: 1024 * 1024,
+        vsz_bytes: 2 * 1024 * 1024,
+        tty: None,
+        start_time_unix: 1_234_567_890,
+        elapsed: Duration::from_secs(3600),
+        source: "fleet-transfer-recorded-fixture".into(),
+        container_info: None,
+    };
+    let learned = record(41_001, "pt-fleet-learned-probe");
+    let custom = record(41_002, "pt-fleet-custom-probe");
+    let unrelated = record(41_003, "pt-fleet-unrelated-probe");
+    let score = |scorer: &Scorer, process: &ProcessRecord| {
+        // Use the same unknown activity evidence on both sides of the import.
+        // This isolates the configured prior and never inspects a live PID.
+        let result = scorer
+            .score_recorded(
+                process,
+                Evidence::default(),
+                scorer.recorded_observations(process, None),
+            )
+            .expect("score recorded process through production inference");
+        serde_json::json!({
+            "posterior": result.posterior.posterior,
+            "prior_source": result.prior_source,
+            "signature": result.signature.map(|matched| matched.signature.name.clone()),
+            "fast_path_used": result.fast_path_used,
+        })
+    };
+
+    let target_before = config_snapshot(&target_dir);
+    let alternate_before = config_snapshot(&alternate_dir);
+    let before = configured(&target_dir);
+    let unrelated_before = score(&before, &unrelated);
+    let learned_before = score(&before, &learned);
+    let custom_before = score(&before, &custom);
+    assert_eq!(learned_before["prior_source"], "global");
+    assert_eq!(custom_before["prior_source"], "global");
+    assert!(learned_before["signature"].is_null());
+    assert!(custom_before["signature"].is_null());
+    assert_eq!(config_snapshot(&target_dir), target_before);
+
+    let source_before = config_snapshot(&source_dir);
+    let source_scorer = configured(&source_dir);
+    let source_learned = score(&source_scorer, &learned);
+    let source_custom = score(&source_scorer, &custom);
+    assert_eq!(source_learned["signature"], "fleet-learned-model");
+    assert_eq!(source_custom["signature"], "fleet-custom-model");
+    assert_eq!(source_learned["prior_source"], "signature");
+    assert_eq!(source_custom["prior_source"], "signature");
+    assert_ne!(source_learned["posterior"], learned_before["posterior"]);
+    assert_ne!(source_custom["posterior"], custom_before["posterior"]);
+    assert_eq!(config_snapshot(&source_dir), source_before);
+
+    let mut export = transfer_command(&source_dir);
+    export.args(["export", "--out"]).arg(&bundle);
+    let output = run_retained(export, &artifacts, "activate-export");
+    assert!(output.status.success(), "export failed: {output:?}");
+    let mut import = transfer_command(&target_dir);
+    import
+        .args(["import", "--merge-strategy", "replace", "--from"])
+        .arg(&bundle);
+    let output = run_retained(import, &artifacts, "activate-import");
+    assert!(output.status.success(), "import failed: {output:?}");
+
+    let published = config_snapshot(&target_dir);
+    let after = configured(&target_dir);
+    let learned_after = score(&after, &learned);
+    let custom_after = score(&after, &custom);
+    assert_eq!(learned_after, source_learned);
+    assert_eq!(custom_after, source_custom);
+    assert_eq!(score(&after, &unrelated), unrelated_before);
+    assert_eq!(learned_after["fast_path_used"], false);
+    assert_eq!(custom_after["fast_path_used"], false);
+    assert_eq!(config_snapshot(&target_dir), published);
+
+    let alternate = configured(&alternate_dir);
+    assert_eq!(score(&alternate, &learned), learned_before);
+    assert_eq!(score(&alternate, &custom), custom_before);
+    assert_eq!(config_snapshot(&alternate_dir), alternate_before);
+    fs::write(
+        artifacts.join("activation-inference.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "learned_before": learned_before,
+            "learned_after": learned_after,
+            "custom_before": custom_before,
+            "custom_after": custom_after,
+            "unrelated": unrelated_before,
+        }))
+        .expect("serialize actual inference evidence"),
+    )
+    .expect("retain actual inference evidence");
+
+    let mut imported = PatternLibrary::new(&target_dir);
+    imported.load().expect("reload imported patterns");
+    imported
+        .disable_pattern("fleet-custom-model", Some("operator exclusion"))
+        .expect("disable imported pattern");
+    imported
+        .get_pattern_mut("fleet-learned-model")
+        .expect("imported learned pattern")
+        .transition_lifecycle(PatternLifecycle::Deprecated)
+        .expect("deprecate imported pattern");
+    imported.save().expect("save imported exclusions");
+    let excluded = config_snapshot(&target_dir);
+    let after_exclusion = configured(&target_dir);
+    assert_eq!(score(&after_exclusion, &learned), learned_before);
+    assert_eq!(score(&after_exclusion, &custom), custom_before);
+    assert_eq!(config_snapshot(&target_dir), excluded);
+}
+
+#[test]
+fn fleet_transfer_transaction_preview_is_read_only_and_import_publishes_every_artifact() {
+    let root = retained_dir();
+    let source = root.join("source");
+    let target = root.join("missing-target");
+    let artifacts = root.join("artifacts");
+    let bundle = root.join("transfer.json");
+    let priors = priors_with_useful_prob(0.62, 0.11, 0.19, 0.08);
+    write_priors(&source, &priors);
+    let mut library = PatternLibrary::new(&source);
+    library
+        .add_custom(
+            SupervisorSignature::new("transaction-worker", SupervisorCategory::Other)
+                .with_process_patterns(vec!["^transaction-worker$"])
+                .with_confidence(0.9),
+        )
+        .unwrap();
+    library.save().unwrap();
+    let mut export = transfer_command(&source);
+    export.args(["export", "--out"]).arg(&bundle);
+    assert!(run_retained(export, &artifacts, "export").status.success());
+    for mode in ["local-dry-run", "global-dry-run", "shadow"] {
+        let mut preview = pt_core_fast();
+        preview.args(["--format", "json", "--config"]).arg(&target);
+        if mode == "global-dry-run" {
+            preview.arg("--dry-run");
+        } else if mode == "shadow" {
+            preview.arg("--shadow");
+        }
+        preview
+            .args(["agent", "fleet", "transfer", "import", "--from"])
+            .arg(&bundle);
+        if mode == "local-dry-run" {
+            preview.arg("--dry-run");
+        }
+        assert!(run_retained(preview, &artifacts, mode).status.success());
+        assert!(
+            !target.exists(),
+            "{mode} created the configuration directory"
+        );
+    }
+    let mut import = transfer_command(&target);
+    import
+        .args([
+            "import",
+            "--merge-strategy",
+            "replace",
+            "--no-backup",
+            "--from",
+        ])
+        .arg(&bundle);
+    let output = run_retained(import, &artifacts, "import");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(response["publication"]["id"].as_str().is_some());
+    let recovery = Path::new(
+        response["publication"]["recovery_journal"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(recovery.starts_with(&target));
+    assert!(recovery.is_file());
+    assert!(response["recovered_import"].is_null());
+    let reloaded: Priors =
+        serde_json::from_slice(&fs::read(target.join("priors.json")).unwrap()).unwrap();
+    assert_prob(reloaded.classes.useful.prior_prob, 0.62);
+    for path in [
+        "patterns/learned.json",
+        "patterns/custom.json",
+        "patterns/disabled.json",
+        "pattern_stats.json",
+    ] {
+        assert!(target.join(path).is_file(), "missing published {path}");
+    }
+    let mut library = PatternLibrary::new(&target);
+    library.load().unwrap();
+    assert!(library.get_pattern("transaction-worker").is_some());
+    assert!(!target.join("priors.json.bak").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn fleet_transfer_transaction_refuses_unsafe_later_destination_before_changing_priors() {
+    use std::os::unix::fs::symlink;
+    let root = retained_dir();
+    let source = root.join("source");
+    let target = root.join("target");
+    let artifacts = root.join("artifacts");
+    let bundle = root.join("transfer.json");
+    write_priors(&source, &priors_with_useful_prob(0.62, 0.11, 0.19, 0.08));
+    write_priors(&target, &Priors::default());
+    for (dir, name) in [(&source, "incoming-worker"), (&target, "existing-worker")] {
+        let mut library = PatternLibrary::new(dir);
+        library
+            .add_custom(
+                SupervisorSignature::new(name, SupervisorCategory::Other)
+                    .with_process_patterns(vec!["^worker$"])
+                    .with_confidence(0.9),
+            )
+            .unwrap();
+        library.save().unwrap();
+    }
+    let outside = root.join("preserved-stats.json");
+    fs::rename(target.join("pattern_stats.json"), &outside).unwrap();
+    symlink(&outside, target.join("pattern_stats.json")).unwrap();
+    let priors_before = fs::read(target.join("priors.json")).unwrap();
+    let custom_before = fs::read(target.join("patterns/custom.json")).unwrap();
+    let stats_before = fs::read(&outside).unwrap();
+    let state_before = fs::read(target.join(".fleet-transfer-state.json")).unwrap();
+    let mut export = transfer_command(&source);
+    export.args(["export", "--out"]).arg(&bundle);
+    assert!(run_retained(export, &artifacts, "export").status.success());
+    let mut import = transfer_command(&target);
+    import
+        .args(["import", "--merge-strategy", "replace", "--from"])
+        .arg(&bundle);
+    let output = run_retained(import, &artifacts, "refuse-unsafe-destination");
+    assert!(!output.status.success());
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(response["error"].as_str().unwrap().contains("regular file"));
+    assert_eq!(fs::read(target.join("priors.json")).unwrap(), priors_before);
+    assert_eq!(
+        fs::read(target.join("patterns/custom.json")).unwrap(),
+        custom_before
+    );
+    assert_eq!(fs::read(&outside).unwrap(), stats_before);
+    assert_eq!(
+        fs::read_link(target.join("pattern_stats.json")).unwrap(),
+        outside
+    );
+    assert!(!target.join("priors.json.bak").exists());
+    assert_eq!(
+        fs::read(target.join(".fleet-transfer-state.json")).unwrap(),
+        state_before
+    );
+}
+
+#[test]
+fn fleet_transfer_transaction_recovers_interruption_before_loading_local_merge_inputs() {
+    let root = retained_dir();
+    let source = root.join("source");
+    let target = root.join("target");
+    let artifacts = root.join("artifacts");
+    let bundle = root.join("transfer.json");
+    write_priors(&source, &priors_with_useful_prob(0.62, 0.11, 0.19, 0.08));
+    write_priors(&target, &Priors::default());
+    let mut export = transfer_command(&source);
+    export.args(["export", "--out"]).arg(&bundle);
+    assert!(run_retained(export, &artifacts, "export").status.success());
+    let original = fs::read_to_string(target.join("priors.json")).unwrap();
+    let interrupted =
+        serde_json::to_string_pretty(&priors_with_useful_prob(0.2, 0.2, 0.4, 0.2)).unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    // Plant an interrupted transaction boundary: the durable journal/marker
+    // preceded a complete first-file publication, but the writer then exited.
+    let journal = serde_json::to_vec_pretty(&serde_json::json!({
+        "version": 1,
+        "id": id,
+        "files": [{"path": "priors.json", "before": original, "after": interrupted}],
+    }))
+    .unwrap();
+    fs::write(target.join(format!(".fleet-transfer-{id}.json")), &journal).unwrap();
+    fs::write(
+        target.join(".fleet-transfer-state.json"),
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "version": 1,
+            "id": id,
+            "journal_sha256": FileEntry::compute_checksum(&journal),
+            "phase": "pending",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(target.join("priors.json"), &interrupted).unwrap();
+    let before_preview = config_snapshot(&target);
+    let mut preview = transfer_command(&target);
+    preview.args(["import", "--dry-run", "--from"]).arg(&bundle);
+    let refused = run_retained(preview, &artifacts, "pending-preview");
+    assert!(!refused.status.success());
+    assert_eq!(config_snapshot(&target), before_preview);
+    let mut import = transfer_command(&target);
+    import
+        .args([
+            "import",
+            "--merge-strategy",
+            "keep-local",
+            "--no-backup",
+            "--from",
+        ])
+        .arg(&bundle);
+    let output = run_retained(import, &artifacts, "recover-and-import");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(response["recovered_import"], id);
+    assert_ne!(response["publication"]["id"], id);
+    let restored: Priors =
+        serde_json::from_slice(&fs::read(target.join("priors.json")).unwrap()).unwrap();
+    assert_prob(
+        restored.classes.useful.prior_prob,
+        Priors::default().classes.useful.prior_prob,
+    );
+    assert!(!target.join("priors.json.bak").exists());
+    assert!(target.join(format!(".fleet-transfer-{id}.json")).is_file());
 }
 
 // Construct valid checksums only for planted rejection/normalization fixtures.
@@ -348,6 +725,30 @@ fn fleet_transfer_json_export_import_replace_roundtrip() {
     let artifacts = temp.join("artifacts");
     let mut incoming = priors_with_useful_prob(0.62, 0.11, 0.19, 0.08);
     incoming.classes.useful.cpu_beta = BetaParams::new(20.0, 80.0);
+    incoming
+        .classes
+        .useful
+        .runtime_gamma
+        .as_mut()
+        .unwrap()
+        .shape = 6.0;
+    incoming
+        .classes
+        .useful
+        .io_active_beta
+        .as_mut()
+        .unwrap()
+        .alpha = 10.0;
+    incoming.classes.abandoned.runtime_gamma = None;
+    incoming
+        .command_categories
+        .as_mut()
+        .unwrap()
+        .useful
+        .as_mut()
+        .unwrap()
+        .alpha[0] = 9.0;
+    incoming.hierarchical.as_mut().unwrap().shrinkage_enabled = Some(false);
     write_priors(&preview_source, &incoming);
     let mut export = transfer_command(&preview_source);
     export.args(["export", "--out"]).arg(&preview_path);
@@ -436,6 +837,59 @@ fn fleet_transfer_json_export_import_replace_roundtrip() {
                 expected,
             );
         }
+        let local_values = serde_json::to_value(&local).expect("local parameter values");
+        let incoming_values = serde_json::to_value(&incoming).expect("incoming parameter values");
+        let expected_parameters = [
+            (
+                "/classes/useful/runtime_gamma/shape",
+                serde_json::json!(if strategy == "replace" { 6.0 } else { 2.0 }),
+            ),
+            (
+                "/classes/useful/io_active_beta/alpha",
+                serde_json::json!(match strategy {
+                    "replace" => 10.0,
+                    "weighted" => 8.0,
+                    _ => 6.0,
+                }),
+            ),
+            (
+                "/classes/abandoned/runtime_gamma",
+                if strategy == "replace" {
+                    Value::Null
+                } else {
+                    local_values["classes"]["abandoned"]["runtime_gamma"].clone()
+                },
+            ),
+            (
+                "/command_categories/useful/alpha/0",
+                serde_json::json!(if strategy == "replace" { 9.0 } else { 3.0 }),
+            ),
+            (
+                "/hierarchical/shrinkage_enabled",
+                serde_json::json!(strategy != "replace"),
+            ),
+        ];
+        for (path, expected) in &expected_parameters {
+            let matching: Vec<_> = changes
+                .iter()
+                .filter(|change| change["path"] == *path)
+                .collect();
+            assert_eq!(matching.len(), 1, "missing/duplicate parameter {path}");
+            let change = matching[0];
+            let local_value = local_values.pointer(path).expect("local parameter");
+            assert_eq!(&change["local_value"], local_value, "{strategy}: {path}");
+            assert_eq!(
+                &change["incoming_value"],
+                incoming_values.pointer(path).unwrap_or(&Value::Null),
+                "{strategy}: {path}"
+            );
+            assert_eq!(&change["merged_value"], expected, "{strategy}: {path}");
+            assert_eq!(
+                change["applied"],
+                *expected != *local_value,
+                "{strategy}: {path}"
+            );
+        }
         assert_eq!(config_snapshot(&target), before, "dry-run modified config");
 
         let mut import = transfer_command(&target);
@@ -478,6 +932,23 @@ fn fleet_transfer_json_export_import_replace_roundtrip() {
                 change["merged_value"]
                     .as_f64()
                     .expect("previewed saved value"),
+            );
+        }
+        let saved_values = serde_json::to_value(&saved).expect("saved parameter values");
+        for (path, expected) in &expected_parameters {
+            assert_eq!(
+                saved_values.pointer(path).unwrap_or(&Value::Null),
+                expected,
+                "persisted {strategy}: {path}"
+            );
+            let change = changes
+                .iter()
+                .find(|change| change["path"] == *path)
+                .expect("same previewed parameter");
+            assert_eq!(
+                saved_values.pointer(path).unwrap_or(&Value::Null),
+                &change["merged_value"],
+                "preview differs from persistence for {strategy}: {path}"
             );
         }
         assert_eq!(
@@ -654,10 +1125,8 @@ fn fleet_transfer_ptb_export_and_passphrase_reads() {
         .expect("actually imported signature")
         .signature;
     assert_eq!(actual_signature, &signature);
-    let mut database = SignatureDatabase::new();
-    database
-        .add(actual_signature.clone())
-        .expect("activate intact imported matcher");
+    let (database, warnings) = load_signature_database(&target_dir);
+    assert!(warnings.is_empty(), "{warnings:?}");
     let environment: HashMap<String, String> = [
         ("FLEET_MODE", "worker"),
         ("FLEET_ZONE", "west"),
@@ -1209,10 +1678,8 @@ fn fleet_transfer_import_and_diff_refuse_invalid_intact_configuration() {
                         .patterns[0]
                         .signature
                 );
-                let mut database = SignatureDatabase::new();
-                database
-                    .add(imported_signature.clone())
-                    .expect("activate actual imported signature");
+                let (database, warnings) = load_signature_database(&finite_target);
+                assert!(warnings.is_empty(), "{warnings:?}");
                 assert_eq!(
                     database
                         .match_process(&ProcessMatchContext::with_comm("incoming"))
@@ -1527,11 +1994,226 @@ fn fleet_transfer_diff_compares_against_local_patterns() {
         .expect("run dry-run import");
     assert!(out.status.success(), "dry-run import failed: {out:?}");
     let response: Value = serde_json::from_slice(&out.stdout).expect("import output is JSON");
+    let expected_effective: Vec<(String, String)> = [
+        ("brand_new", "added"),
+        ("local_only", "unchanged"),
+        ("retuned", "updated"),
+        ("shared", "unchanged"),
+    ]
+    .iter()
+    .map(|(name, change)| (name.to_string(), change.to_string()))
+    .collect();
     assert_eq!(
         change_types(&response["diff"]["details"]["signature_changes"]),
-        expected,
+        expected_effective,
         "{response}"
     );
+}
+
+#[test]
+fn fleet_transfer_signature_previews_match_persisted_conflict_resolution() {
+    let temp = retained_dir();
+    let source_dir = temp.join("source");
+    let export_path = temp.join("signatures.json");
+    let artifacts = temp.join("artifacts");
+    let sig = |name: &str, pattern: &str, confidence: f64| {
+        SupervisorSignature::new(name, SupervisorCategory::Other)
+            .with_process_patterns(vec![pattern])
+            .with_confidence(confidence)
+    };
+    write_priors(&source_dir, &Priors::default());
+    let mut source = PatternLibrary::new(&source_dir);
+    for (name, pattern, confidence) in [
+        ("shared", "^shared$", 0.8),
+        ("retuned", "^retuned$", 0.9),
+        ("brand_new", "^brand_new$", 0.7),
+        ("equal_confidence", "^incoming_equal$", 0.8),
+        ("locally_stronger", "^incoming_stronger$", 0.4),
+        ("disabled", "^incoming_disabled$", 0.9),
+    ] {
+        source
+            .add_custom(sig(name, pattern, confidence))
+            .expect("add source signature");
+    }
+    source.save().expect("save source signatures");
+    let mut export = transfer_command(&source_dir);
+    export.args(["export", "--out"]).arg(&export_path);
+    let out = run_retained(export, &artifacts, "signature-export");
+    assert!(out.status.success(), "signature export failed: {out:?}");
+    let incoming_bytes = fs::read(&export_path).expect("signature export bytes");
+
+    for strategy in ["weighted", "replace", "keep-local"] {
+        let target_dir = temp.join(strategy);
+        write_priors(&target_dir, &Priors::default());
+        let mut target = PatternLibrary::new(&target_dir);
+        for (name, pattern, confidence) in [
+            ("shared", "^shared$", 0.8),
+            ("local_only", "^local_only$", 0.6),
+            ("equal_confidence", "^local_equal$", 0.8),
+            ("locally_stronger", "^local_stronger$", 0.9),
+            ("disabled", "^local_disabled$", 0.7),
+        ] {
+            target
+                .add_custom(sig(name, pattern, confidence))
+                .expect("add target signature");
+        }
+        target
+            .add_learned(sig("retuned", "^retuned$", 0.5))
+            .expect("add learned target signature");
+        target
+            .disable_pattern("disabled", Some("local operator choice"))
+            .expect("disable local signature");
+        target.save().expect("save target signatures");
+        let before = config_snapshot(&target_dir);
+
+        let mut preview = pt_core_fast();
+        preview
+            .args(["--format", "jsonl", "--config"])
+            .arg(&target_dir)
+            .args(["agent", "fleet", "transfer", "import", "--from"])
+            .arg(&export_path)
+            .args(["--merge-strategy", strategy, "--dry-run"]);
+        let out = run_retained(
+            preview,
+            &artifacts,
+            &format!("signature-{strategy}-preview"),
+        );
+        assert!(out.status.success(), "signature preview failed: {out:?}");
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 signature preview");
+        assert_eq!(
+            stdout.lines().count(),
+            1,
+            "JSONL preview must be one record"
+        );
+        let response: Value = serde_json::from_str(&stdout).expect("signature preview JSONL");
+        assert_eq!(response["dry_run"], true);
+        let changes = response["diff"]["details"]["signature_changes"]
+            .as_array()
+            .expect("effective signature changes");
+        let expected = [
+            ("brand_new", "added"),
+            ("disabled", "unchanged"),
+            (
+                "equal_confidence",
+                if strategy == "replace" {
+                    "updated"
+                } else {
+                    "unchanged"
+                },
+            ),
+            ("local_only", "unchanged"),
+            (
+                "locally_stronger",
+                if strategy == "replace" {
+                    "updated"
+                } else {
+                    "unchanged"
+                },
+            ),
+            (
+                "retuned",
+                if strategy == "keep-local" {
+                    "unchanged"
+                } else {
+                    "updated"
+                },
+            ),
+            ("shared", "unchanged"),
+        ];
+        assert_eq!(changes.len(), expected.len());
+        for (change, (name, kind)) in changes.iter().zip(expected) {
+            assert_eq!(change["name"], name, "{strategy}");
+            assert_eq!(change["change_type"], kind, "{strategy}: {name}");
+        }
+        assert_eq!(
+            response["diff"]["signature_changes"],
+            match strategy {
+                "replace" => 4,
+                "weighted" => 2,
+                _ => 1,
+            },
+            "preview count includes only effective changes"
+        );
+        let equal = changes
+            .iter()
+            .find(|change| change["name"] == "equal_confidence")
+            .expect("equal confidence change");
+        assert_ne!(equal["local"]["signature"], equal["incoming"]["signature"]);
+        let selected = if strategy == "replace" {
+            "incoming"
+        } else {
+            "local"
+        };
+        assert_eq!(
+            equal["merged"], equal[selected],
+            "equal-confidence strategy"
+        );
+        assert_eq!(
+            config_snapshot(&target_dir),
+            before,
+            "dry-run modified config"
+        );
+        assert_eq!(fs::read(&export_path).unwrap(), incoming_bytes);
+
+        let mut import = transfer_command(&target_dir);
+        import.args(["import", "--from"]).arg(&export_path).args([
+            "--merge-strategy",
+            strategy,
+            "--no-backup",
+        ]);
+        let out = run_retained(import, &artifacts, &format!("signature-{strategy}-import"));
+        assert!(out.status.success(), "signature import failed: {out:?}");
+        let mut persisted = PatternLibrary::new(&target_dir);
+        persisted.load().expect("load persisted signatures");
+        let active = persisted.all_active_patterns();
+        let published = config_snapshot(&target_dir);
+        let (database, warnings) = load_signature_database(&target_dir);
+        assert!(warnings.is_empty(), "{strategy}: {warnings:?}");
+        assert_eq!(config_snapshot(&target_dir), published);
+        assert!(active
+            .iter()
+            .any(|pattern| pattern.signature.name == "local_only"));
+        assert!(!active
+            .iter()
+            .any(|pattern| pattern.signature.name == "disabled"));
+        for command in ["local_disabled", "incoming_disabled"] {
+            assert!(
+                database
+                    .match_process(&ProcessMatchContext::with_comm(command))
+                    .is_empty(),
+                "{strategy} reactivated the locally disabled pattern"
+            );
+        }
+        for pattern in &active {
+            assert_eq!(
+                database
+                    .signatures()
+                    .iter()
+                    .find(|signature| signature.name == pattern.signature.name),
+                Some(&pattern.signature),
+                "{strategy} did not activate the persisted effective pattern"
+            );
+        }
+        for change in changes {
+            let name = change["name"].as_str().expect("preview signature name");
+            match active.iter().find(|pattern| pattern.signature.name == name) {
+                Some(pattern) => {
+                    assert_eq!(
+                        change["merged"]["signature"],
+                        serde_json::to_value(&pattern.signature).expect("persisted signature"),
+                        "preview differs from persisted {strategy}: {name}"
+                    );
+                    assert_eq!(
+                        change["merged"]["lifecycle"],
+                        serde_json::to_value(pattern.lifecycle).expect("persisted lifecycle"),
+                        "preview lifecycle differs from persisted {strategy}: {name}"
+                    );
+                }
+                None => assert!(change["merged"].is_null(), "{strategy}: {name}"),
+            }
+        }
+        assert_eq!(fs::read(&export_path).unwrap(), incoming_bytes);
+    }
 }
 
 /// An unreadable pattern library fails the export instead of silently producing a

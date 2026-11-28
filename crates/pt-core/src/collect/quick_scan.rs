@@ -15,10 +15,10 @@ use super::types::{ProcessRecord, ProcessState, ScanMetadata, ScanResult};
 use crate::events::{event_names, Phase, ProgressEmitter, ProgressEvent};
 use pt_common::{ProcessId, StartId};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::io::Read;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -70,36 +70,220 @@ pub enum QuickScanError {
     UnsupportedPlatform(String),
 }
 
-/// Cancellation and signalling share this lock. The caller must cancel before
-/// reaping its owned child, so a delayed timeout can never signal a recycled PID.
-struct PsTimeoutGuard(Arc<Mutex<bool>>);
+/// Own the collector until it has been reaped. Every error path terminates the
+/// same child; no timer can outlive that ownership and signal a recycled PID.
+struct PsChildGuard(Option<Child>);
 
-impl Drop for PsTimeoutGuard {
-    fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|error| error.into_inner()) = true;
+impl PsChildGuard {
+    fn finish(mut self, started: Instant, timeout: Duration) -> Result<ExitStatus, QuickScanError> {
+        loop {
+            check_ps_deadline(started, timeout)?;
+            if let Some(status) = self.0.as_mut().expect("owned ps child").try_wait()? {
+                // try_wait has reaped this incarnation. Drop must never signal it.
+                let _ = self.0.take();
+                return Ok(status);
+            }
+            wait_for_ps_progress(started, timeout);
+        }
     }
 }
 
-fn start_ps_watchdog(pid: u32, timeout: Duration, timed_out: Arc<AtomicBool>) -> PsTimeoutGuard {
-    let finished = Arc::new(Mutex::new(false));
-    let watchdog_finished = finished.clone();
-    thread::spawn(move || {
-        thread::sleep(timeout);
-        let finished = watchdog_finished
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if !*finished {
-            timed_out.store(true, Ordering::Relaxed);
-            debug!("Quick scan timed out, killing ps process {}", pid);
-            #[cfg(unix)]
-            // SAFETY: cancellation must take this same lock before the caller
-            // can reap its owned child; the PID is still pinned while signalling.
-            unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
+impl Drop for PsChildGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            super::tool_runner::terminate_owned_child(child);
+        }
+    }
+}
+
+fn check_ps_deadline(started: Instant, timeout: Duration) -> Result<(), QuickScanError> {
+    if started.elapsed() >= timeout {
+        Err(QuickScanError::Timeout(timeout))
+    } else {
+        Ok(())
+    }
+}
+
+fn wait_for_ps_progress(started: Instant, timeout: Duration) {
+    thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())));
+}
+
+#[cfg(unix)]
+fn nonblocking_ps_pipe(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: the borrowed pipe owns a valid descriptor throughout both calls.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the same valid, borrowed descriptor is still owned by the pipe.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Read both pipes without waiting on either one. An inherited pipe can remain
+/// open after the collector exits, so EOF and process termination share one
+/// deadline rather than relying on a kill to unblock a blocking reader.
+#[cfg(unix)]
+fn read_ps_output(
+    mut stdout: std::process::ChildStdout,
+    mut stderr: std::process::ChildStderr,
+    started: Instant,
+    timeout: Duration,
+    mut on_line: impl FnMut(&str),
+) -> Result<Vec<u8>, QuickScanError> {
+    nonblocking_ps_pipe(&stdout)?;
+    nonblocking_ps_pipe(&stderr)?;
+    const MAX_DIAGNOSTIC_BYTES: usize = 16 * 1024;
+    let mut diagnostics = Vec::new();
+    let mut line = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    while !stdout_done || !stderr_done {
+        check_ps_deadline(started, timeout)?;
+        let mut progressed = false;
+        if !stdout_done {
+            match stdout.read(&mut buffer) {
+                Ok(0) => {
+                    stdout_done = true;
+                    progressed = true;
+                    if !line.is_empty() {
+                        on_line(ps_output_line(&line)?);
+                    }
+                }
+                Ok(count) => {
+                    progressed = true;
+                    for segment in buffer[..count].split_inclusive(|byte| *byte == b'\n') {
+                        line.extend_from_slice(segment);
+                        if segment.last() == Some(&b'\n') {
+                            line.pop();
+                            if line.last() == Some(&b'\r') {
+                                line.pop();
+                            }
+                            on_line(ps_output_line(&line)?);
+                            line.clear();
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error.into()),
             }
         }
-    });
-    PsTimeoutGuard(finished)
+        if !stderr_done {
+            match stderr.read(&mut buffer) {
+                Ok(0) => {
+                    stderr_done = true;
+                    progressed = true;
+                }
+                Ok(count) => {
+                    progressed = true;
+                    let retained = count.min(MAX_DIAGNOSTIC_BYTES - diagnostics.len());
+                    diagnostics.extend_from_slice(&buffer[..retained]);
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if !progressed {
+            wait_for_ps_progress(started, timeout);
+        }
+    }
+    Ok(diagnostics)
+}
+
+#[cfg(not(unix))]
+fn read_ps_output(
+    _stdout: std::process::ChildStdout,
+    _stderr: std::process::ChildStderr,
+    _started: Instant,
+    _timeout: Duration,
+    _on_line: impl FnMut(&str),
+) -> Result<Vec<u8>, QuickScanError> {
+    Err(QuickScanError::UnsupportedPlatform(
+        "bounded process collection requires Unix pipes".to_string(),
+    ))
+}
+
+#[cfg(unix)]
+fn ps_output_line(bytes: &[u8]) -> Result<&str, QuickScanError> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error).into())
+}
+
+/// A procfs mount from an ancestor PID namespace can assign unrelated processes
+/// the same numeric PIDs as our child handles. A single NSpid entry proves this
+/// mount uses our current namespace; even equal numbers in a nested chain do not.
+fn procfs_namespace_matches_self(status: &str, local_pid: u32) -> bool {
+    if local_pid == 0 {
+        return false;
+    }
+    let mut entries = status
+        .lines()
+        .filter_map(|line| line.strip_prefix("NSpid:"));
+    let Some(entry) = entries.next() else {
+        return false;
+    };
+    if entries.next().is_some() {
+        return false;
+    }
+    let mut pids = entry.split_whitespace();
+    pids.next().and_then(|pid| pid.parse::<u32>().ok()) == Some(local_pid) && pids.next().is_none()
+}
+
+fn collector_pid_for_scan(platform: &str, child_pid: u32) -> Option<u32> {
+    match platform {
+        "linux" => {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            procfs_namespace_matches_self(&status, std::process::id()).then_some(child_pid)
+        }
+        // Native macOS ps and child handles use the same process namespace.
+        "macos" => Some(child_pid),
+        _ => None,
+    }
+}
+
+/// Only full scans omit their owned collector. Keep targeted results and every
+/// row when namespace identity is uncertain; arbitrary missing activity remains
+/// unknown. The caller must still own the unreaped child when this is called.
+fn omit_owned_collector(
+    processes: &mut Vec<ProcessRecord>,
+    collector_pid: Option<u32>,
+    targeted: bool,
+) {
+    if let (false, Some(pid)) = (targeted, collector_pid) {
+        processes.retain(|process| process.pid.0 != pid);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_birth;
+
+fn scan_birth_check(pids: &[u32]) -> impl Fn(u32, u64) -> bool {
+    #[cfg(target_os = "linux")]
+    let fence = linux_birth::LinuxBirthFence::capture(pids, clock_ticks_per_second());
+    #[cfg(target_os = "macos")]
+    let fence = super::macos::MacosScanBirthFence::capture(pids);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        move |pid, birth| fence.accepts(pid, birth)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = pids;
+        |_, _| false
+    }
 }
 
 /// Perform a quick scan of running processes.
@@ -134,34 +318,44 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
     // Build ps command
     let mut cmd = build_ps_command(&platform, options)?;
 
+    // Establish the identity boundary before ps can observe any rows.
+    let confirms_birth = scan_birth_check(&options.pids);
     // Execute and capture output
-    let mut child = cmd
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| QuickScanError::CommandFailed(e.to_string()))?;
 
+    scan_ps_child(child, options, &platform, &boot_id, start, &confirms_birth)
+}
+
+/// The actual collector lifecycle, separated from command construction so tests
+/// can exercise pipe/exit failures with owned subprocesses without changing PATH.
+fn scan_ps_child(
+    mut child: Child,
+    options: &QuickScanOptions,
+    platform: &str,
+    boot_id: &Option<String>,
+    start: Instant,
+    confirms_birth: &dyn Fn(u32, u64) -> bool,
+) -> Result<ScanResult, QuickScanError> {
     let pid = child.id();
+    let collector_pid = collector_pid_for_scan(platform, pid);
     // `ps` takes well under a second on a healthy host; the generous default only
     // matters on CPU-starved hosts (the ones most in need of triage), where 10 s
     // made the whole plan fail (ts2 under load, pt at nice 19).
     let timeout = options.timeout.unwrap_or(Duration::from_secs(30));
-    let timed_out = Arc::new(AtomicBool::new(false));
-    let guard = start_ps_watchdog(pid, timeout, timed_out.clone());
-
-    let stdout = child
-        .stdout
-        .take()
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    // Install cleanup before any operation that can fail, including missing
+    // pipes, nonblocking setup, UTF-8 decoding and line parsing.
+    let child = PsChildGuard(Some(child));
+    let stdout = stdout
         .ok_or_else(|| QuickScanError::CommandFailed("Failed to capture stdout".to_string()))?;
-    let stderr = child
-        .stderr
-        .take()
+    let stderr = stderr
         .ok_or_else(|| QuickScanError::CommandFailed("Failed to capture stderr".to_string()))?;
-    // Drain diagnostics concurrently: a full stderr pipe must not block ps while
-    // this thread waits for another stdout line. Retain a bounded diagnostic prefix.
-    let stderr_reader = thread::spawn(move || drain_ps_stderr(stderr));
 
-    let reader = BufReader::new(stdout);
     let mut processes = Vec::new();
     let mut warnings = Vec::new();
     let requested_pids: HashSet<u32> = options.pids.iter().copied().collect();
@@ -169,8 +363,8 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
     let mut selection_error = None;
 
     // Parse output
-    let lines = reader.lines();
     let mut header_checked = false;
+    let mut line_num = 0usize;
 
     let mut processed = 0usize;
     const PROGRESS_STEP: usize = 200;
@@ -182,33 +376,40 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
         None
     };
 
-    for (line_num, line_result) in lines.enumerate() {
-        let line = line_result?;
+    let stderr = read_ps_output(stdout, stderr, start, timeout, |line| {
+        line_num += 1;
         if line.trim().is_empty() {
-            continue;
+            return;
         }
 
         if !header_checked {
             header_checked = true;
-            if is_header_line(&line) {
-                continue;
+            if is_header_line(line) {
+                return;
             }
         }
 
-        match parse_ps_line_with_timing(&line, &platform, &boot_id, None, clock.as_ref()) {
+        match parse_ps_line_with_timing(
+            line,
+            platform,
+            boot_id,
+            None,
+            clock.as_ref(),
+            confirms_birth,
+        ) {
             Ok(record) => {
                 if !requested_pids.is_empty() {
                     if !requested_pids.contains(&record.pid.0) {
                         selection_error =
                             Some(format!("ps returned unrequested PID {}", record.pid.0));
-                        continue;
+                        return;
                     }
                     if !returned_pids.insert(record.pid.0) {
                         selection_error = Some(format!(
                             "ps returned requested PID {} more than once",
                             record.pid.0
                         ));
-                        continue;
+                        return;
                     }
                 }
                 // Filter kernel threads if not requested AND not targeting specific PIDs.
@@ -224,12 +425,12 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
                         comm = %record.comm,
                         "Filtered kernel thread from scan"
                     );
-                    continue;
+                    return;
                 }
                 processes.push(record);
             }
             Err(e) => {
-                warnings.push(format!("Line {}: {}", line_num + 1, e));
+                warnings.push(format!("Line {}: {}", line_num, e));
             }
         }
 
@@ -243,27 +444,20 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
                 );
             }
         }
-    }
+    })?;
 
-    // Cancellation waits for any in-progress check/signal before allowing reap.
-    drop(guard);
+    // ps exits before the snapshot can be sampled. Leaving its own row in the
+    // inventory would make every complete CPU baseline unavailable. Its PID is
+    // still pinned by our unreaped Child, and only a proven shared namespace may
+    // bind that handle to a row. Preserve all uncertain or explicitly requested rows.
+    omit_owned_collector(&mut processes, collector_pid, !options.pids.is_empty());
 
-    // Wait for child process to avoid leaving zombies
-    let exit_status = child.wait()?;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| QuickScanError::CommandFailed("ps stderr reader panicked".to_string()))??;
+    // EOF is not process completion: a collector can close its pipes and then
+    // stall. Retain the same deadline until the owned child is actually reaped.
+    let exit_status = child.finish(start, timeout)?;
 
     let duration = start.elapsed();
     let process_count = processes.len();
-
-    if timed_out.load(Ordering::Relaxed) {
-        debug!(
-            duration_ms = duration.as_millis(),
-            process_count, "Quick scan timed out"
-        );
-        return Err(QuickScanError::Timeout(timeout));
-    }
 
     validate_ps_exit(
         exit_status,
@@ -294,25 +488,14 @@ pub fn quick_scan(options: &QuickScanOptions) -> Result<ScanResult, QuickScanErr
         processes,
         metadata: ScanMetadata {
             scan_type: "quick".to_string(),
-            platform,
-            boot_id,
+            platform: platform.to_string(),
+            boot_id: boot_id.clone(),
             started_at: chrono::Utc::now().to_rfc3339(),
             duration_ms: duration.as_millis() as u64,
             process_count,
             warnings,
         },
     })
-}
-
-fn drain_ps_stderr(mut stderr: impl Read) -> std::io::Result<Vec<u8>> {
-    const MAX_DIAGNOSTIC_BYTES: u64 = 16 * 1024;
-    let mut diagnostics = Vec::new();
-    stderr
-        .by_ref()
-        .take(MAX_DIAGNOSTIC_BYTES)
-        .read_to_end(&mut diagnostics)?;
-    std::io::copy(&mut stderr, &mut std::io::sink())?;
-    Ok(diagnostics)
 }
 
 fn validate_ps_exit(
@@ -417,7 +600,7 @@ fn detect_platform() -> String {
     }
 }
 
-/// Read boot ID from /proc/sys/kernel/random/boot_id (Linux only).
+/// Read the running kernel’s boot session identity, when available.
 fn read_boot_id() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -425,7 +608,11 @@ fn read_boot_id() -> Option<String> {
             .ok()
             .map(|s| s.trim().to_string())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::boot_session_id()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -503,7 +690,14 @@ fn parse_ps_line(
     } else {
         None
     };
-    parse_ps_line_with_timing(line, platform, boot_id, None, clock.as_ref())
+    parse_ps_line_with_timing(
+        line,
+        platform,
+        boot_id,
+        None,
+        clock.as_ref(),
+        &scan_birth_check(&[]),
+    )
 }
 
 /// Parse a single line of ps output like `parse_ps_line`, but with deterministic
@@ -514,7 +708,7 @@ fn parse_ps_line_synthetic(
     boot_id: &Option<String>,
     now_unix: i64,
 ) -> Result<ProcessRecord, String> {
-    parse_ps_line_with_timing(line, platform, boot_id, Some(now_unix), None)
+    parse_ps_line_with_timing(line, platform, boot_id, Some(now_unix), None, &|_, _| false)
 }
 
 fn parse_ps_line_with_timing(
@@ -523,24 +717,37 @@ fn parse_ps_line_with_timing(
     boot_id: &Option<String>,
     synthetic_now_unix: Option<i64>,
     clock: Option<&LinuxClock>,
+    confirms_birth: &dyn Fn(u32, u64) -> bool,
 ) -> Result<ProcessRecord, String> {
-    let parsed = parse_ps_fields(line)?;
+    let parsed = parse_ps_fields(line, platform)?;
 
     // On Linux, prefer the kernel's exact start time over `ps etimes`.
     let exact = match (synthetic_now_unix, clock) {
-        (None, Some(clock)) => linux_exact_timing(parsed.pid, clock),
+        (None, Some(clock)) => linux_exact_timing(parsed.pid, clock)
+            .filter(|timing| confirms_birth(parsed.pid, timing.start_ticks)),
         _ => None,
     };
 
     // On macOS, the exact start time (microseconds) from proc_pidinfo; the action layer
     // revalidates identity against the same value before signaling.
     #[cfg(target_os = "macos")]
-    let mac_start_us = match synthetic_now_unix {
-        None => crate::collect::macos::read_bsd_info(parsed.pid).map(|info| info.start_us),
-        Some(_) => None,
+    let (mac_start_us, sid) = if platform == "macos" && synthetic_now_unix.is_none() {
+        let birth = crate::collect::macos::read_bsd_info(parsed.pid).map(|info| info.start_us);
+        let sid = birth.and_then(|start| {
+            crate::collect::macos::read_session_stat(parsed.pid)
+                .filter(|native| native.starttime == start)
+                .and_then(|native| u32::try_from(native.session).ok())
+        });
+        // The final fence read follows both the BSD identity and session reads.
+        match birth.filter(|start| confirms_birth(parsed.pid, *start)) {
+            Some(start) => (Some(start), sid),
+            None => (None, None),
+        }
+    } else {
+        (None, parsed.sid)
     };
     #[cfg(not(target_os = "macos"))]
-    let mac_start_us: Option<u64> = None;
+    let (mac_start_us, sid): (Option<u64>, _) = (None, parsed.sid);
 
     let (start_time_unix, elapsed, start_id) = if let Some(exact) = exact {
         let boot = boot_id.as_deref().unwrap_or("unknown");
@@ -573,7 +780,10 @@ fn parse_ps_line_with_timing(
         }
         let start_id = match synthetic_now_unix {
             Some(_) => compute_start_id_synthetic(platform, boot_id, start_time_unix, parsed.pid),
-            None => compute_start_id(platform, boot_id, start_time_unix, elapsed, parsed.pid),
+            // A seconds-resolution ps age cannot identify a process birth.
+            // Retain the row for the census and tree guards, but never join this
+            // observation to a later occupant of the PID or authorize an action.
+            None => StartId::unverified(parsed.pid),
         };
         (start_time_unix, elapsed, start_id)
     };
@@ -591,7 +801,7 @@ fn parse_ps_line_with_timing(
         uid: parsed.uid,
         user: parsed.user.to_string(),
         pgid: Some(parsed.pgid),
-        sid: Some(parsed.sid),
+        sid,
         start_id,
         comm: parsed.comm.to_string(),
         cmd: parsed.cmd,
@@ -613,7 +823,7 @@ struct ParsedPsFields<'a> {
     uid: u32,
     user: &'a str,
     pgid: u32,
-    sid: u32,
+    sid: Option<u32>,
     state_char: char,
     cpu_percent: f64,
     rss_bytes: u64,
@@ -624,7 +834,7 @@ struct ParsedPsFields<'a> {
     cmd: String,
 }
 
-fn parse_ps_fields(line: &str) -> Result<ParsedPsFields<'_>, String> {
+fn parse_ps_fields<'a>(line: &'a str, platform: &str) -> Result<ParsedPsFields<'a>, String> {
     let mut fields = line.split_whitespace();
     let mut seen = 0usize;
 
@@ -641,9 +851,15 @@ fn parse_ps_fields(line: &str) -> Result<ParsedPsFields<'_>, String> {
     let pgid: u32 = next_ps_field(&mut fields, &mut seen)?
         .parse()
         .map_err(|_| "Invalid PGID")?;
-    let sid: u32 = next_ps_field(&mut fields, &mut seen)?
-        .parse()
-        .map_err(|_| "Invalid SID")?;
+    let session_field = next_ps_field(&mut fields, &mut seen)?;
+    // Darwin's `sess` is a hexadecimal kernel pointer, not a session ID:
+    // https://github.com/apple-oss-distributions/adv_cmds/blob/main/ps/keyword.c
+    // Only a native getsid observation can populate a macOS numeric session.
+    let sid = if platform == "macos" {
+        None
+    } else {
+        Some(session_field.parse().map_err(|_| "Invalid SID")?)
+    };
     let state_char = next_ps_field(&mut fields, &mut seen)?
         .chars()
         .next()
@@ -653,8 +869,9 @@ fn parse_ps_fields(line: &str) -> Result<ParsedPsFields<'_>, String> {
         .unwrap_or(0.0);
     let rss_bytes = next_ps_field(&mut fields, &mut seen)?
         .parse::<u64>()
-        .unwrap_or(0)
-        .saturating_mul(1024);
+        .map_err(|_| "Invalid RSS")?
+        .checked_mul(1024)
+        .ok_or("RSS byte count overflow")?;
     let vsz_bytes = next_ps_field(&mut fields, &mut seen)?
         .parse::<u64>()
         .unwrap_or(0)
@@ -786,71 +1003,6 @@ fn parse_etime_format(s: &str) -> Option<u64> {
     Some(days_part * 86400 + hours * 3600 + mins * 60 + secs)
 }
 
-/// Compute start_id from available information.
-fn compute_start_id(
-    platform: &str,
-    boot_id: &Option<String>,
-    start_time_unix: i64,
-    elapsed: Duration,
-    pid: u32,
-) -> StartId {
-    match platform {
-        "linux" => {
-            let boot = boot_id.as_deref().unwrap_or("unknown");
-            let start_ticks = linux_start_ticks_from_uptime(elapsed)
-                .or_else(|| linux_start_ticks_from_btime(start_time_unix));
-            let ticks = start_ticks.unwrap_or_else(|| start_time_unix.max(0) as u64);
-            StartId::from_linux(boot, ticks, pid)
-        }
-        "macos" => {
-            // macOS: use start_time:pid (no boot_id available easily)
-            let boot = boot_id.as_deref().unwrap_or("unknown");
-            StartId::from_macos(boot, start_time_unix as u64, pid)
-        }
-        _ => {
-            // Fallback: use start_time:pid
-            StartId(format!("unknown:{}:{}", start_time_unix, pid))
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_start_ticks_from_uptime(elapsed: Duration) -> Option<u64> {
-    let uptime = read_uptime_seconds()?;
-    let hz = clock_ticks_per_second()?;
-    let elapsed_secs = elapsed.as_secs_f64();
-    if uptime < elapsed_secs {
-        return None;
-    }
-    let start_secs = uptime - elapsed_secs;
-    let ticks = (start_secs * hz as f64).floor();
-    if ticks.is_sign_negative() {
-        return None;
-    }
-    Some(ticks as u64)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linux_start_ticks_from_uptime(_elapsed: Duration) -> Option<u64> {
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn linux_start_ticks_from_btime(start_time_unix: i64) -> Option<u64> {
-    let boot_time = read_boot_time_unix()?;
-    let hz = clock_ticks_per_second()?;
-    let delta = start_time_unix - boot_time;
-    if delta < 0 {
-        return None;
-    }
-    Some((delta as u64) * hz)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn linux_start_ticks_from_btime(_start_time_unix: i64) -> Option<u64> {
-    None
-}
-
 /// Exact process timing read from the kernel.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct ExactTiming {
@@ -868,7 +1020,7 @@ struct ExactTiming {
 /// ticks used for identity (start_id) checks before signaling.
 #[cfg(target_os = "linux")]
 fn linux_exact_timing(pid: u32, clock: &LinuxClock) -> Option<ExactTiming> {
-    let stat = super::proc_parsers::parse_proc_stat(pid)?;
+    let stat = super::proc_parsers::read_required_proc_stat(pid).ok()?;
     let start_secs = stat.starttime as f64 / clock.hz as f64;
     // A start time after "now" means we read a different/garbled record.
     if start_secs > clock.uptime + 1.0 {
@@ -979,6 +1131,72 @@ fn is_kernel_thread(record: &ProcessRecord) -> bool {
     false
 }
 
+/// Inspect explicitly named targets alongside the ordinary planning population.
+/// A failed census can still yield a targeted observation, marked incomplete so
+/// absence of ancestors or peers cannot establish negative protection evidence.
+pub fn scan_explanation_population(
+    pids: &[u32],
+    timeout: Option<Duration>,
+) -> Result<ScanResult, QuickScanError> {
+    explanation_population_with(pids, timeout, quick_scan)
+}
+
+fn explanation_population_with(
+    pids: &[u32],
+    timeout: Option<Duration>,
+    mut scan: impl FnMut(&QuickScanOptions) -> Result<ScanResult, QuickScanError>,
+) -> Result<ScanResult, QuickScanError> {
+    let mut options = QuickScanOptions {
+        include_kernel_threads: true,
+        timeout,
+        ..Default::default()
+    };
+    match scan(&options) {
+        Ok(mut population) => {
+            let requested: HashSet<_> = pids.iter().copied().collect();
+            population
+                .processes
+                .retain(|record| !is_kernel_thread(record) || requested.contains(&record.pid.0));
+            if !population.metadata.warnings.is_empty() {
+                let mut missing = requested;
+                for process in &population.processes {
+                    missing.remove(&process.pid.0);
+                }
+                if !missing.is_empty() {
+                    // Retry only the missing targets. Retain the first observation
+                    // of every other PID and keep the partial-census warning.
+                    options.pids = missing.into_iter().collect();
+                    options.pids.sort_unstable();
+                    match scan(&options) {
+                        Ok(targets) => {
+                            population.processes.extend(targets.processes);
+                            population
+                                .metadata
+                                .warnings
+                                .extend(targets.metadata.warnings);
+                        }
+                        Err(error) => population.metadata.warnings.push(format!(
+                            "Targeted retry after incomplete process census failed: {error}"
+                        )),
+                    }
+                }
+            }
+            population.metadata.process_count = population.processes.len();
+            Ok(population)
+        }
+        Err(error) if !pids.is_empty() => {
+            options.pids = pids.to_vec();
+            let mut targets = scan(&options)?;
+            targets
+                .metadata
+                .warnings
+                .push(format!("Full process census unavailable: {error}"));
+            Ok(targets)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1017,6 +1235,80 @@ mod tests {
         assert!(is_header_line("pid ppid uid user"));
         assert!(!is_header_line("123 1 0 root"));
         assert!(!is_header_line("999 42 1000 alice"));
+    }
+
+    #[test]
+    fn collector_namespace_proof_rejects_nested_and_ambiguous_pid_mappings() {
+        assert!(procfs_namespace_matches_self(
+            "Name: pt-core\nNSpid:\t42\n",
+            42
+        ));
+        for status in [
+            "",
+            "Pid:\t42\n",
+            "NSpid:\t\n",
+            "NSpid:\t43\n",
+            "NSpid:\t4200\t42\n",
+            // Numeric coincidence does not make two namespace levels identical.
+            "NSpid:\t42\t42\n",
+            "NSpid:\t42 junk\n",
+            "NSpid:\t-42\n",
+            "NSpid:\t42\nNSpid:\t42\n",
+        ] {
+            assert!(!procfs_namespace_matches_self(status, 42), "{status:?}");
+        }
+        assert!(!procfs_namespace_matches_self("NSpid:\t0\n", 0));
+    }
+
+    #[test]
+    fn collector_omission_preserves_unrelated_and_explicitly_requested_processes() {
+        let record = |pid, comm: &str| ProcessRecord {
+            pid: ProcessId(pid),
+            ppid: ProcessId(42),
+            uid: 1000,
+            user: "test-user".to_string(),
+            pgid: Some(42),
+            sid: Some(42),
+            start_id: StartId::from_linux("collector-test", 123, pid),
+            comm: comm.to_string(),
+            cmd: comm.to_string(),
+            state: ProcessState::Sleeping,
+            cpu_percent: 2.0,
+            rss_bytes: 1024,
+            vsz_bytes: 2048,
+            tty: None,
+            start_time_unix: 123,
+            elapsed: Duration::from_secs(7200),
+            source: "test".to_string(),
+            container_info: None,
+        };
+        // A different ps process is real inventory; command-name filtering would
+        // incorrectly discard it. The owned collector alone has a pinned PID.
+        let original = vec![record(500, "ps"), record(501, "ps"), record(777, "worker")];
+        let mut full = original.clone();
+        omit_owned_collector(&mut full, Some(500), false);
+        assert_eq!(
+            full.iter().map(|process| process.pid.0).collect::<Vec<_>>(),
+            [501, 777]
+        );
+        assert_eq!(
+            serde_json::to_value(&full).unwrap(),
+            serde_json::to_value(&original[1..]).unwrap()
+        );
+
+        let before = serde_json::to_value(&original).unwrap();
+        for (collector_pid, targeted) in [(None, false), (Some(500), true)] {
+            let mut preserved = original.clone();
+            omit_owned_collector(&mut preserved, collector_pid, targeted);
+            assert_eq!(serde_json::to_value(&preserved).unwrap(), before);
+        }
+
+        // An ancestor procfs mount may show an unrelated process at the child
+        // handle's numeric PID. Failed namespace proof must retain that row.
+        let collector_pid = procfs_namespace_matches_self("NSpid:\t42\t42\n", 42).then_some(500);
+        let mut mismatched = original;
+        omit_owned_collector(&mut mismatched, collector_pid, false);
+        assert_eq!(serde_json::to_value(&mismatched).unwrap(), before);
     }
 
     #[test]
@@ -1129,28 +1421,60 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn live_watchdog_timeout_kills_only_the_owned_child() {
-        use std::os::unix::process::ExitStatusExt;
+    fn spawn_ps_fixture(script: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn owned collector fixture")
+    }
 
-        let mut target = OwnedScanChild::spawn();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn assert_collector_reaped(pid: u32) {
+        let started = Instant::now();
+        loop {
+            // SAFETY: signal 0 only checks existence; it never signals a process.
+            if unsafe { libc::kill(pid as i32, 0) } < 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "collector {pid} must terminate and be reaped after a failed scan"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn live_collector_timeout_kills_only_the_owned_child() {
         let mut survivor = OwnedScanChild::spawn();
         let options = QuickScanOptions {
             pids: vec![survivor.pid()],
             ..Default::default()
         };
         let before = quick_scan(&options).expect("live survivor before timeout");
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let guard = start_ps_watchdog(target.pid(), Duration::from_millis(100), timed_out.clone());
+        let target = spawn_ps_fixture("exec sleep 5");
+        let target_pid = target.id();
         let start = Instant::now();
-        while !timed_out.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(2) {
-            thread::sleep(Duration::from_millis(5));
-        }
-        // Join the signal's critical section before reaping the owned target.
-        drop(guard);
-        assert!(timed_out.load(Ordering::Relaxed), "watchdog must fire");
-        let status = target.0.wait().expect("reap timed-out owned child");
-        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        let result = scan_ps_child(
+            target,
+            &QuickScanOptions {
+                timeout: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+            &detect_platform(),
+            &read_boot_id(),
+            start,
+            &|_, _| false,
+        );
+        assert!(matches!(result, Err(QuickScanError::Timeout(_))));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert_collector_reaped(target_pid);
         assert!(survivor.0.try_wait().expect("survivor status").is_none());
         let after = quick_scan(&options).expect("live survivor after timeout");
         assert_eq!(before.processes.len(), 1);
@@ -1159,9 +1483,8 @@ mod tests {
         assert_eq!(before.processes[0].uid, after.processes[0].uid);
         crate::test_log!(
             INFO,
-            "actual owned watchdog timeout",
-            target_pid = target.pid(),
-            signal = status.signal().unwrap(),
+            "actual collector timeout and cleanup",
+            target_pid = target_pid,
             survivor_pid = survivor.pid(),
             survivor_start_id = after.processes[0].start_id.0.as_str(),
             survivor_uid = after.processes[0].uid
@@ -1170,22 +1493,17 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn live_cancelled_watchdog_leaves_owned_children_alive() {
+    fn live_successful_collection_leaves_owned_children_alive() {
         let mut target = OwnedScanChild::spawn();
         let mut survivor = OwnedScanChild::spawn();
         let options = QuickScanOptions {
             pids: vec![target.pid(), survivor.pid()],
             ..Default::default()
         };
-        let before = quick_scan(&options).expect("live children before cancellation");
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let guard = start_ps_watchdog(target.pid(), Duration::from_millis(100), timed_out.clone());
-        drop(guard);
-        thread::sleep(Duration::from_millis(200));
-        assert!(!timed_out.load(Ordering::Relaxed));
+        let before = quick_scan(&options).expect("live children before collector completion");
         assert!(target.0.try_wait().expect("target status").is_none());
         assert!(survivor.0.try_wait().expect("survivor status").is_none());
-        let after = quick_scan(&options).expect("live children after cancellation");
+        let after = quick_scan(&options).expect("live children after collector completion");
         assert_eq!(before.processes.len(), 2);
         assert_eq!(after.processes.len(), 2);
         for record in &before.processes {
@@ -1199,11 +1517,166 @@ mod tests {
         }
         crate::test_log!(
             INFO,
-            "actual owned watchdog cancellation",
+            "actual collector completion preserves unrelated children",
             target_pid = target.pid(),
             survivor_pid = survivor.pid(),
             survivor_uid = after.processes[0].uid
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn live_collector_deadline_covers_closed_pipes() {
+        for script in [
+            "exec 1>&-; exec sleep 5",
+            "exec 1>&-; exec 2>&-; exec sleep 5",
+            "exec 2>&-; exec sleep 5",
+        ] {
+            let child = spawn_ps_fixture(script);
+            let pid = child.id();
+            let start = Instant::now();
+            let result = scan_ps_child(
+                child,
+                &QuickScanOptions {
+                    timeout: Some(Duration::from_millis(100)),
+                    ..Default::default()
+                },
+                &detect_platform(),
+                &read_boot_id(),
+                start,
+                &|_, _| false,
+            );
+            assert!(
+                matches!(result, Err(QuickScanError::Timeout(_))),
+                "{script}: {result:?}"
+            );
+            assert!(start.elapsed() < Duration::from_secs(2), "{script}");
+            assert_collector_reaped(pid);
+            crate::test_log!(
+                INFO,
+                "actual collector pipe timeout",
+                script = script,
+                pid = pid
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn live_collector_deadline_covers_inherited_pipes() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (stdout_reader, stdout_writer) = UnixStream::pair().expect("collector stdout pair");
+        let (stderr_reader, stderr_writer) = UnixStream::pair().expect("collector stderr pair");
+        let holder_stdout = stdout_writer.try_clone().expect("shared stdout writer");
+        let holder_stderr = stderr_writer.try_clone().expect("shared stderr writer");
+        // Keep the pipe holder as our own child so the test can kill and reap it,
+        // including when an assertion fails. A shell background job would orphan it.
+        let mut holder = OwnedScanChild(
+            Command::new("sleep")
+                .arg("300")
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(OwnedFd::from(holder_stdout)))
+                .stderr(Stdio::from(OwnedFd::from(holder_stderr)))
+                .spawn()
+                .expect("spawn owned pipe holder"),
+        );
+        let mut collector = PsChildGuard(Some(
+            Command::new("sh")
+                .args(["-c", "exit 0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(OwnedFd::from(stdout_writer)))
+                .stderr(Stdio::from(OwnedFd::from(stderr_writer)))
+                .spawn()
+                .expect("spawn exiting collector"),
+        ));
+        let child = collector.0.as_mut().expect("owned collector");
+        child.stdout = Some(std::process::ChildStdout::from(OwnedFd::from(
+            stdout_reader,
+        )));
+        child.stderr = Some(std::process::ChildStderr::from(OwnedFd::from(
+            stderr_reader,
+        )));
+        // Establish the exited-child state rather than relying on shell startup
+        // completing within the short scan deadline under a loaded test runner.
+        let wait_started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("wait for exiting collector") {
+                assert!(status.success());
+                break;
+            }
+            assert!(
+                wait_started.elapsed() < Duration::from_secs(5),
+                "collector fixture must exit before the scan"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let start = Instant::now();
+        let result = scan_ps_child(
+            collector.0.take().expect("owned collector"),
+            &QuickScanOptions {
+                timeout: Some(Duration::from_millis(100)),
+                ..Default::default()
+            },
+            &detect_platform(),
+            &read_boot_id(),
+            start,
+            &|_, _| false,
+        );
+        assert!(matches!(result, Err(QuickScanError::Timeout(_))));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(
+            holder
+                .0
+                .try_wait()
+                .expect("owned pipe holder status")
+                .is_none(),
+            "collector cleanup must leave the independently owned pipe holder alive"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn live_collector_read_and_setup_errors_terminate_and_reap_the_child() {
+        let malformed = spawn_ps_fixture("printf '\\377\\n'; exec sleep 5");
+        let pid = malformed.id();
+        let result = scan_ps_child(
+            malformed,
+            &QuickScanOptions::default(),
+            &detect_platform(),
+            &read_boot_id(),
+            Instant::now(),
+            &|_, _| false,
+        );
+        assert!(matches!(
+            result,
+            Err(QuickScanError::IoError(ref error))
+                if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        assert_collector_reaped(pid);
+
+        let missing_pipe = Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn collector without stdout capture");
+        let pid = missing_pipe.id();
+        let result = scan_ps_child(
+            missing_pipe,
+            &QuickScanOptions::default(),
+            &detect_platform(),
+            &read_boot_id(),
+            Instant::now(),
+            &|_, _| false,
+        );
+        assert!(matches!(
+            result,
+            Err(QuickScanError::CommandFailed(ref reason)) if reason.contains("stdout")
+        ));
+        assert_collector_reaped(pid);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1344,27 +1817,56 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stderr_drain_handles_more_than_a_pipe_and_bounds_diagnostics() {
+        let started = Instant::now();
+        let timeout = Duration::from_secs(5);
         let mut child = Command::new("sh")
             .args(["-c", "head -c 131072 /dev/zero >&2; printf ready; exit 2"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn actual diagnostic producer");
+        let stdout = child.stdout.take().expect("stdout pipe");
         let stderr = child.stderr.take().expect("stderr pipe");
-        let reader = thread::spawn(move || drain_ps_stderr(stderr));
-        let mut stdout = Vec::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_end(&mut stdout)
-            .unwrap();
-        let status = child.wait().expect("reap diagnostic producer");
-        let diagnostics = reader.join().unwrap().expect("drain diagnostics");
-        assert_eq!(stdout, b"ready");
+        let child = PsChildGuard(Some(child));
+        let mut lines = Vec::new();
+        let diagnostics = read_ps_output(stdout, stderr, started, timeout, |line| {
+            lines.push(line.to_string());
+        })
+        .expect("drain diagnostics alongside stdout");
+        let status = child
+            .finish(started, timeout)
+            .expect("reap diagnostic producer");
+        assert_eq!(lines, ["ready"]);
         assert_eq!(diagnostics.len(), 16 * 1024);
         assert_eq!(status.code(), Some(2));
         assert!(validate_ps_exit(status, true, 0, 0, &diagnostics).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ps_pipe_reader_preserves_split_utf8_crlf_and_final_line() {
+        let started = Instant::now();
+        let timeout = Duration::from_secs(5);
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "printf 'one\\r\\n\\303'; sleep 0.05; printf '\\251\\ntail'",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn segmented output producer");
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let child = PsChildGuard(Some(child));
+        let mut lines = Vec::new();
+        let diagnostics = read_ps_output(stdout, stderr, started, timeout, |line| {
+            lines.push(line.to_string());
+        })
+        .expect("read complete UTF-8 lines across pipe writes");
+        assert!(child.finish(started, timeout).unwrap().success());
+        assert_eq!(lines, ["one", "é", "tail"]);
+        assert!(diagnostics.is_empty());
     }
 
     #[test]
@@ -1429,9 +1931,80 @@ mod tests {
             uptime: 2_323_130.0,
             boot_time: 1_788_000_000,
         };
-        let rec = parse_ps_line_with_timing(line, "linux", &Some("b".into()), None, Some(&clock))
-            .expect("parse");
+        let rec = parse_ps_line_with_timing(
+            line,
+            "linux",
+            &Some("b".into()),
+            None,
+            Some(&clock),
+            &|_, _| false,
+        )
+        .expect("parse");
         assert_eq!(rec.elapsed, Duration::ZERO);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unavailable_kernel_birth_preserves_ps_inventory_without_an_action_identity() {
+        let line = "4194304 1 1000 u 4194304 4194304 S 0.0 10 20 ? Tue Jan 14 10:30:00 2026 3600 worker worker --job";
+        let clock = LinuxClock {
+            hz: 100,
+            uptime: 8000.0,
+            boot_time: 1_788_000_000,
+        };
+        let observe = || {
+            parse_ps_line_with_timing(
+                line,
+                "linux",
+                &Some("real-boot".into()),
+                None,
+                Some(&clock),
+                &|_, _| false,
+            )
+            .unwrap()
+        };
+        let first = observe();
+        assert_eq!(first.elapsed, Duration::from_secs(3600));
+        assert_eq!(first.ppid, ProcessId(1));
+        assert_eq!(first.cmd, "worker --job");
+        assert_ne!(first.start_id, observe().start_id);
+        assert!(StartId::parse(&first.start_id.0).is_none());
+        let target = pt_common::ProcessIdentity::new(first.pid.0, first.start_id, first.uid);
+        assert_eq!(target.quality, pt_common::IdentityQuality::PidOnly);
+        assert!(!target.can_safely_revalidate());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn later_native_birth_cannot_promote_a_ps_row_for_that_pid() {
+        let pid = std::process::id();
+        let line = format!("{pid} 1 1000 user {pid} {pid} S 0.0 1 2 ? Tue Jan 14 10:30:00 2026 0 old-worker old-worker job");
+        let boot = read_boot_id();
+        let clock = LinuxClock::read().unwrap();
+        let native = super::super::proc_parsers::read_required_proc_stat(pid)
+            .unwrap()
+            .starttime;
+        let calls = std::cell::Cell::new(0);
+        let result = parse_ps_line_with_timing(
+            &line,
+            "linux",
+            &boot,
+            None,
+            Some(&clock),
+            &|observed_pid, birth| {
+                assert_eq!((observed_pid, birth), (pid, native));
+                calls.set(calls.get() + 1);
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(result.comm, "old-worker");
+        assert_eq!(result.elapsed, Duration::ZERO);
+        assert!(StartId::is_unverified_observation_for(
+            &result.start_id.0,
+            pid
+        ));
     }
 
     #[test]
@@ -1457,6 +2030,41 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_ps_line_rejects_invalid_rss() {
+        let boot_id = Some("test-boot-id".to_string());
+        for (rss, expected_error) in [
+            ("unavailable", "Invalid RSS"),
+            ("-1", "Invalid RSS"),
+            ("18446744073709551616", "Invalid RSS"),
+            ("18014398509481984", "RSS byte count overflow"),
+            ("18446744073709551615", "RSS byte count overflow"),
+        ] {
+            let line = format!(
+                "1234 1 1000 testuser 1234 1234 S 0.5 {rss} 20480 ? Tue Jan 14 10:30:00 2026 3600 bash /bin/bash"
+            );
+            let error = parse_ps_line_synthetic(&line, "linux", &boot_id, 1_800_000_000)
+                .expect_err("invalid RSS must not become an observed byte count");
+            assert_eq!(error, expected_error, "RSS fixture: {rss}");
+        }
+    }
+
+    #[test]
+    fn test_parse_ps_line_preserves_zero_and_largest_valid_rss() {
+        let boot_id = Some("test-boot-id".to_string());
+        for (state, rss_kib) in [('Z', 0), ('S', u64::MAX / 1024)] {
+            let line = format!(
+                "1234 1 1000 testuser 1234 1234 {state} 0.0 {rss_kib} 20480 ? Tue Jan 14 10:30:00 2026 3600 child child"
+            );
+            let record = parse_ps_line_synthetic(&line, "linux", &boot_id, 1_800_000_000)
+                .expect("valid RSS must remain representable");
+            assert_eq!(record.rss_bytes, rss_kib * 1024);
+            if rss_kib == 0 {
+                assert_eq!(record.state, ProcessState::Zombie);
+            }
+        }
+    }
+
+    #[test]
     fn test_parse_ps_line_macos_short() {
         // macOS ps output typically has fewer fields than Linux (no long args).
         // Previously this was rejected with "expected at least 22, got 19".
@@ -1477,6 +2085,22 @@ mod tests {
         assert_eq!(record.uid, 501);
         assert_eq!(record.user, "alice");
         assert_eq!(record.comm, "sleep");
+    }
+
+    #[test]
+    fn macos_session_pointer_is_never_a_numeric_session_id() {
+        for pointer in ["0", "501", "fffffe001234abcd"] {
+            let line = format!("501 1 501 alice 501 {pointer} S 0.0 8192 40960 ?? Mon Feb 24 09:00:00 2026 1:23:45 sleep sleep");
+            let record = parse_ps_line_synthetic(&line, "macos", &None, 1_800_000_000)
+                .expect("Darwin kernel session pointer must not discard a process");
+            assert_eq!(record.pid, ProcessId(501));
+            assert_eq!(record.sid, None);
+            let linux = parse_ps_line_synthetic(&line, "linux", &None, 1_800_000_000);
+            match pointer.parse::<u32>() {
+                Ok(sid) => assert_eq!(linux.unwrap().sid, Some(sid)),
+                Err(_) => assert!(linux.is_err(), "Linux still requires a numeric SID"),
+            }
+        }
     }
 
     #[test]
@@ -1741,6 +2365,87 @@ mod tests {
             is_kernel_thread(&kthreadd),
             "kthreadd should be detected as kernel thread"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn explanation_population_preserves_explicit_kernel_targets_and_falls_back_on_census_failure() {
+        let census = ScanResult {
+            metadata: ScanMetadata {
+                scan_type: "quick".into(),
+                platform: "linux".into(),
+                boot_id: None,
+                started_at: "2026-01-01T00:00:00Z".into(),
+                duration_ms: 1,
+                process_count: 3,
+                warnings: vec![],
+            },
+            processes: vec![
+                make_record(177, 2, "[kworker]", ProcessState::Sleeping),
+                make_record(178, 2, "[kworker]", ProcessState::Sleeping),
+                make_record(216, 10, "sleep", ProcessState::Sleeping),
+            ],
+        };
+        let population = explanation_population_with(&[177], None, |options| {
+            assert!(options.include_kernel_threads && options.pids.is_empty());
+            Ok(census.clone())
+        })
+        .unwrap();
+        assert_eq!(
+            population
+                .processes
+                .iter()
+                .map(|p| p.pid.0)
+                .collect::<Vec<_>>(),
+            [177, 216]
+        );
+        assert_eq!(population.metadata.process_count, 2);
+        assert!(population.metadata.warnings.is_empty());
+
+        let partial = explanation_population_with(&[177], None, |options| {
+            if options.pids.is_empty() {
+                return Err(QuickScanError::CommandFailed(
+                    "fixture census failure".into(),
+                ));
+            }
+            assert_eq!(options.pids, [177]);
+            let mut targets = census.clone();
+            targets.processes.truncate(1);
+            targets.metadata.process_count = 1;
+            Ok(targets)
+        })
+        .unwrap();
+        assert_eq!(partial.processes[0].pid.0, 177);
+        assert!(partial.metadata.warnings[0].contains("fixture census failure"));
+
+        for retry_succeeds in [true, false] {
+            let partial = explanation_population_with(&[177, 216, 216], None, |options| {
+                let mut rows = census.clone();
+                if options.pids.is_empty() {
+                    rows.processes.truncate(1);
+                    rows.metadata.warnings.push("unreadable census row".into());
+                } else {
+                    assert_eq!(options.pids, [216]);
+                    if !retry_succeeds {
+                        return Err(QuickScanError::CommandFailed(
+                            "fixture retry failure".into(),
+                        ));
+                    }
+                    rows.processes.retain(|p| p.pid.0 == 216);
+                }
+                Ok(rows)
+            })
+            .unwrap();
+            assert_eq!(partial.processes[0].pid.0, 177);
+            assert_eq!(partial.metadata.warnings[0], "unreadable census row");
+            if retry_succeeds {
+                assert_eq!(partial.processes[1].pid.0, 216);
+                assert_eq!(partial.metadata.process_count, 2);
+            } else {
+                assert_eq!(partial.metadata.process_count, 1);
+                assert!(partial.metadata.warnings[1].contains("fixture retry failure"));
+            }
+        }
     }
 
     // Children of kthreadd (PID 2) are kernel threads on Linux only.

@@ -153,6 +153,25 @@ static HASH_RE: LazyLock<Regex> =
 #[derive(Default)]
 pub struct CommandNormalizer;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InterpreterFamily {
+    Shell,
+    Python,
+    Node,
+    Ruby,
+    Perl,
+}
+
+/// Existing, unambiguous script/module keys keep their historical verdicts.
+/// Newly preserved interpreter jobs use a separate namespace so lossy old
+/// source identities cannot contribute a second generalization vote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LearningKeyMode {
+    Existing,
+    InlineProgram,
+    OpaqueInterpreter,
+}
+
 impl CommandNormalizer {
     /// Create a new normalizer.
     pub fn new() -> Self {
@@ -242,6 +261,244 @@ impl CommandNormalizer {
         result.trim().to_string()
     }
 
+    fn interpreter_family(process_name: &str) -> Option<InterpreterFamily> {
+        let name = process_name.rsplit('/').next().unwrap_or(process_name);
+        let versioned = |prefix: &str| {
+            name.strip_prefix(prefix).is_some_and(|version| {
+                version.is_empty()
+                    || version
+                        .chars()
+                        .all(|character| character.is_ascii_digit() || character == '.')
+            })
+        };
+        if matches!(
+            name,
+            "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish"
+        ) {
+            Some(InterpreterFamily::Shell)
+        } else if versioned("python") || versioned("pypy") {
+            Some(InterpreterFamily::Python)
+        } else if versioned("node") || matches!(name, "nodejs" | "bun") {
+            Some(InterpreterFamily::Node)
+        } else if versioned("ruby") {
+            Some(InterpreterFamily::Ruby)
+        } else if versioned("perl") {
+            Some(InterpreterFamily::Perl)
+        } else {
+            None
+        }
+    }
+
+    /// Locate an interpreter's inline program without parsing it as shell syntax.
+    /// Process command lines are flattened argv, so quote and argument boundaries
+    /// cannot be recovered reliably. Once an execution option is found, the whole
+    /// remaining command is an opaque identity, including its whitespace.
+    fn inline_program_index(process_name: &str, args: &[&str]) -> Option<usize> {
+        let family = Self::interpreter_family(process_name)?;
+        let shell = family == InterpreterFamily::Shell;
+        let python = family == InterpreterFamily::Python;
+        let node = family == InterpreterFamily::Node;
+        let ruby = family == InterpreterFamily::Ruby;
+        let perl = family == InterpreterFamily::Perl;
+        let ruby_or_perl = ruby || perl;
+
+        let mut skip_value = false;
+        for (index, argument) in args.iter().enumerate() {
+            if skip_value {
+                skip_value = false;
+                continue;
+            }
+            if *argument == "--" || !argument.starts_with('-') || *argument == "-" {
+                // Everything after a script/module or `--` belongs to that job,
+                // rather than to the interpreter's option parser.
+                break;
+            }
+            if python && *argument == "-m" {
+                break;
+            }
+            if (shell && matches!(*argument, "-o" | "-O" | "--rcfile" | "--init-file"))
+                || (python && matches!(*argument, "-W" | "-X"))
+                || (ruby && matches!(*argument, "-I" | "-r" | "-C" | "-E"))
+                || (perl && matches!(*argument, "-I" | "-M" | "-m"))
+                || (node
+                    && matches!(
+                        *argument,
+                        "-r" | "--require"
+                            | "--import"
+                            | "--loader"
+                            | "--experimental-loader"
+                            | "--input-type"
+                            | "--env-file"
+                            | "--inspect-port"
+                            | "--icu-data-dir"
+                            | "--openssl-config"
+                            | "--title"
+                    ))
+            {
+                skip_value = true;
+                continue;
+            }
+
+            if shell
+                && (*argument == "--command"
+                    || argument.starts_with("--command=")
+                    || (!argument.starts_with("--") && argument[1..].contains('c')))
+            {
+                return Some(index);
+            }
+            if python && !argument.starts_with("--") {
+                // Python accepts combined switches such as `-Ic` and an
+                // attached program (`-cprint(1)`). Stop at an option whose
+                // operand could merely contain the letter c.
+                for option in argument[1..].chars() {
+                    if option == 'c' {
+                        return Some(index);
+                    }
+                    if !"bBdEiIOPqRsSuUvVx".contains(option) {
+                        break;
+                    }
+                }
+            }
+            if node
+                && (*argument == "--eval"
+                    || argument.starts_with("--eval=")
+                    || *argument == "--print"
+                    || argument.starts_with("--print=")
+                    || argument.starts_with("-e")
+                    || argument.starts_with("-p"))
+            {
+                return Some(index);
+            }
+            if ruby_or_perl && !argument.starts_with("--") {
+                for option in argument[1..].chars() {
+                    if option == 'e' || (perl && option == 'E') {
+                        return Some(index);
+                    }
+                    if !"anplwW".contains(option) {
+                        break;
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether learning keys must treat this command's program as opaque data.
+    /// The decision store hashes those keys instead of persisting inline code.
+    pub(crate) fn has_inline_program(&self, process_name: &str, cmdline: &str) -> bool {
+        let args: Vec<&str> = cmdline.split_whitespace().collect();
+        let skip = Self::command_word_count(process_name, &args);
+        Self::inline_program_index(process_name, &args[skip..]).is_some()
+    }
+
+    /// Identify only simple invocations whose script/module identity the
+    /// existing exact and standard normalizers already retain. Options taking
+    /// values, unknown syntax and extensionless programs keep the entire argv
+    /// suffix instead: an rcfile/preload operand must never stand in for the job.
+    pub(crate) fn learning_key_mode(&self, process_name: &str, cmdline: &str) -> LearningKeyMode {
+        if self.has_inline_program(process_name, cmdline) {
+            return LearningKeyMode::InlineProgram;
+        }
+        let Some(family) = Self::interpreter_family(process_name) else {
+            return LearningKeyMode::Existing;
+        };
+        let args: Vec<&str> = cmdline.split_whitespace().collect();
+        let args = &args[Self::command_word_count(process_name, &args)..];
+        if args.is_empty() {
+            return LearningKeyMode::Existing;
+        }
+        // Bun also dispatches subcommands such as "run"; their first positional
+        // word is not necessarily the program. Retain the complete invocation.
+        if process_name.rsplit('/').next() == Some("bun") {
+            return LearningKeyMode::OpaqueInterpreter;
+        }
+        let Some((program, module)) = Self::simple_program_index(family, args) else {
+            return LearningKeyMode::OpaqueInterpreter;
+        };
+        let argument = args[program];
+        if self.is_significant_arg(argument) && (module || Self::is_script_arg(argument)) {
+            LearningKeyMode::Existing
+        } else {
+            LearningKeyMode::OpaqueInterpreter
+        }
+    }
+
+    /// Deliberately recognize only switches with no operand. Any option whose
+    /// value or grammar is uncertain uses an opaque identity, not a guessed
+    /// positional script. Flattened command lines cannot recover argv quoting.
+    fn simple_program_index(family: InterpreterFamily, args: &[&str]) -> Option<(usize, bool)> {
+        for (index, argument) in args.iter().enumerate() {
+            if *argument == "--" {
+                return args
+                    .get(index + 1)
+                    .filter(|program| **program != "-")
+                    .map(|_| (index + 1, false));
+            }
+            if *argument == "-" || argument.starts_with('+') {
+                return None;
+            }
+            if family == InterpreterFamily::Python && *argument == "-m" {
+                return args
+                    .get(index + 1)
+                    .filter(|module| !module.starts_with('-'))
+                    .map(|_| (index + 1, true));
+            }
+            if !argument.starts_with('-') {
+                return Some((index, false));
+            }
+            let short_switches = match family {
+                InterpreterFamily::Shell => "efinuvxl",
+                InterpreterFamily::Python => "bBdEiIOPqRsSuUvVx",
+                InterpreterFamily::Ruby | InterpreterFamily::Perl => "anpw",
+                InterpreterFamily::Node => "",
+            };
+            let known_short = !argument.starts_with("--")
+                && argument.len() > 1
+                && argument[1..]
+                    .chars()
+                    .all(|option| short_switches.contains(option));
+            let known_long = match family {
+                InterpreterFamily::Shell => {
+                    matches!(*argument, "--noprofile" | "--norc" | "--posix")
+                }
+                InterpreterFamily::Node => matches!(
+                    *argument,
+                    "--watch"
+                        | "--test"
+                        | "--no-warnings"
+                        | "--enable-source-maps"
+                        | "--no-deprecation"
+                        | "--trace-warnings"
+                        | "--trace-deprecation"
+                ),
+                _ => false,
+            };
+            if !known_short && !known_long {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn command_word_count(process_name: &str, args: &[&str]) -> usize {
+        usize::from(args.first().is_some_and(|first| {
+            first.ends_with(process_name) || first.ends_with(&format!("/{process_name}"))
+        }))
+    }
+
+    /// Get a suffix by token position while retaining the original bytes.
+    fn argument_suffix<'a>(cmdline: &'a str, args: &[&str], index: usize) -> Option<&'a str> {
+        let mut offset = 0;
+        for (position, arg) in args.iter().enumerate() {
+            offset += cmdline[offset..].find(arg)?;
+            if position == index {
+                return Some(&cmdline[offset..]);
+            }
+            offset += arg.len();
+        }
+        None
+    }
+
     /// Generate pattern candidates at all specificity levels.
     pub fn generate_candidates(&self, process_name: &str, cmdline: &str) -> Vec<PatternCandidate> {
         let normalized_name = self.normalize_process_name(process_name);
@@ -249,27 +506,37 @@ impl CommandNormalizer {
         // Parse cmdline into components
         let args: Vec<&str> = cmdline.split_whitespace().collect();
 
-        // Skip the first arg if it's the command itself
-        let args_to_process: Vec<&str> = if !args.is_empty() {
-            // Check if first arg ends with the process name
-            let first = args[0];
-            if first.ends_with(process_name) || first.ends_with(&format!("/{}", process_name)) {
-                args[1..].to_vec()
-            } else {
-                args.to_vec()
-            }
+        let skip = Self::command_word_count(process_name, &args);
+        let args_to_process = &args[skip..];
+        let inline_index = Self::inline_program_index(process_name, args_to_process);
+        let key_mode = self.learning_key_mode(process_name, cmdline);
+        let opaque_program = (key_mode != LearningKeyMode::Existing)
+            .then(|| Self::argument_suffix(cmdline, &args, skip))
+            .flatten();
+        let ordinary_args = if key_mode == LearningKeyMode::OpaqueInterpreter {
+            // A script path, preload value or unknown option operand can look
+            // like a flag after argv flattening. Do not turn it into a broad
+            // operation category.
+            &args_to_process[..0]
         } else {
-            vec![]
+            &args_to_process[..inline_index.unwrap_or(args_to_process.len())]
         };
 
         let mut candidates = Vec::new();
 
         // Generate exact pattern
-        let exact_args: Vec<String> = args_to_process
-            .iter()
-            .filter(|a| self.is_significant_arg(a))
-            .map(|a| self.normalize_arg_exact(a))
-            .collect();
+        let exact_args: Vec<String> = if let Some(program) = opaque_program {
+            // Preloads, rc files and options before the execution flag also
+            // change what the program does. Preserve all argument bytes rather
+            // than discarding their paths or normalizing source literals.
+            vec![regex::escape(program)]
+        } else {
+            ordinary_args
+                .iter()
+                .filter(|a| self.is_significant_arg(a))
+                .map(|a| self.normalize_arg_exact(a))
+                .collect()
+        };
 
         if !exact_args.is_empty() {
             candidates.push(PatternCandidate {
@@ -285,7 +552,7 @@ impl CommandNormalizer {
         // `-m`). Without it every flagless `node <script>` shared one pattern, so a
         // verdict on `node x.js` spoke for `node y.js`.
         let mut identity_taken = false;
-        let std_args: Vec<String> = args_to_process
+        let mut std_args: Vec<String> = ordinary_args
             .iter()
             .enumerate()
             .filter(|(i, a)| {
@@ -301,6 +568,12 @@ impl CommandNormalizer {
             })
             .map(|(_, a)| self.normalize_arg_standard(a))
             .collect();
+        if let Some(program) = opaque_program {
+            // Inline code and ambiguous interpreter invocations have no safely
+            // generalizable argument subset. Only the separately gated broad
+            // level can transfer their labels.
+            std_args = vec![regex::escape(program)];
+        }
 
         candidates.push(PatternCandidate {
             level: SpecificityLevel::Standard,
@@ -310,7 +583,7 @@ impl CommandNormalizer {
         });
 
         // Generate broad pattern
-        let broad_args: Vec<String> = args_to_process
+        let broad_args: Vec<String> = ordinary_args
             .iter()
             .filter(|a| self.is_primary_flag(a))
             .map(|a| self.normalize_arg_broad(a))
@@ -746,6 +1019,223 @@ mod tests {
             .arg_patterns
             .iter()
             .any(|p| p.contains("-m") || p.contains("pytest")));
+    }
+
+    #[test]
+    fn inline_programs_keep_their_entire_identity_at_exact_and_standard_levels() {
+        let normalizer = CommandNormalizer::new();
+        for (comm, first, second) in [
+            (
+                "python3",
+                "python3 -c print('a b')",
+                "python3 -c print('a  b')",
+            ),
+            (
+                "python3",
+                "python3 -Ic print('first')",
+                "python3 -Ic print('second')",
+            ),
+            (
+                "python3",
+                "python3 -cprint('first')",
+                "python3 -cprint('second')",
+            ),
+            (
+                "bash",
+                "bash -lc exec /srv/first",
+                "bash -lc exec /srv/second",
+            ),
+            ("node", "node -e doFirst()", "node -e doSecond()"),
+            ("node", "node --eval=doFirst()", "node --eval=doSecond()"),
+            ("node", "node -p getFirst()", "node -p getSecond()"),
+            (
+                "node",
+                "node -r /srv/first -e run()",
+                "node -r /srv/second -e run()",
+            ),
+            (
+                "bash",
+                "bash --rcfile /srv/first -c run",
+                "bash --rcfile /srv/second -c run",
+            ),
+            ("perl", "perl -we print(1)", "perl -we print(2)"),
+            ("ruby", "ruby -e puts(1)", "ruby -e puts(2)"),
+        ] {
+            assert!(normalizer.has_inline_program(comm, first), "{first}");
+            let first_candidates = normalizer.generate_candidates(comm, first);
+            let second_candidates = normalizer.generate_candidates(comm, second);
+            for level in [SpecificityLevel::Exact, SpecificityLevel::Standard] {
+                let a = first_candidates
+                    .iter()
+                    .find(|candidate| candidate.level == level)
+                    .unwrap();
+                let b = second_candidates
+                    .iter()
+                    .find(|candidate| candidate.level == level)
+                    .unwrap();
+                assert_ne!(a.arg_patterns, b.arg_patterns, "{level:?}: {first}");
+                // These are still usable signature regexes, not hashes of code.
+                let program = a.arg_patterns.last().unwrap();
+                let expression = Regex::new(program).unwrap();
+                assert!(expression.is_match(first));
+                assert!(!expression.is_match(second));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_detection_respects_interpreter_options_and_script_boundaries() {
+        let normalizer = CommandNormalizer::new();
+        for (comm, cmdline) in [
+            ("cc", "cc -c input.c"),
+            ("python3", "python3 -m unittest -c"),
+            ("python3", "python3 worker.py -c payload"),
+            ("python3", "python3 -- -c payload"),
+            ("python3", "python3 -W -cwarning worker.py"),
+            ("node", "node -r -ehelper worker.js"),
+            ("bash", "bash -o -coption worker.sh"),
+        ] {
+            assert!(!normalizer.has_inline_program(comm, cmdline), "{cmdline}");
+        }
+        for (comm, cmdline) in [
+            ("python3", "python3 -W ignore -c print(1)"),
+            ("node", "node -r helper --eval print(1)"),
+            ("node", "node --input-type module --eval print(1)"),
+            ("bash", "bash -o errexit -lc echo live"),
+            ("bash", "bash --rcfile /tmp/setup -c echo live"),
+            ("ruby", "ruby -I /srv/lib -e puts(1)"),
+            ("perl", "perl -I /srv/lib -we print(1)"),
+        ] {
+            assert!(normalizer.has_inline_program(comm, cmdline), "{cmdline}");
+        }
+    }
+
+    #[test]
+    fn inline_source_cannot_become_a_broad_operation_flag() {
+        let normalizer = CommandNormalizer::new();
+        let candidates = normalizer.generate_candidates("bash", "bash -c echo --watch secret");
+        let broad = candidates
+            .iter()
+            .find(|candidate| candidate.level == SpecificityLevel::Broad)
+            .unwrap();
+        assert!(broad.arg_patterns.is_empty());
+    }
+
+    #[test]
+    fn opaque_interpreter_jobs_retain_scripts_and_option_operands() {
+        let normalizer = CommandNormalizer::new();
+        for (comm, first, second) in [
+            ("bash", "bash /srv/backup", "bash /srv/build"),
+            ("bash", "bash backup", "bash build"),
+            ("bash", "bash -eu /srv/backup", "bash -eu /srv/build"),
+            ("sh", "sh -- /srv/backup/run", "sh -- /srv/build/run"),
+            (
+                "bash",
+                "bash /srv/nightly backup",
+                "bash /srv/nightly build",
+            ),
+            (
+                "python3",
+                "python3 /srv/jobs/cleanup",
+                "python3 /srv/jobs/backup",
+            ),
+            ("node", "node /srv/cleanup", "node /srv/backup"),
+            ("ruby", "ruby /srv/cleanup", "ruby /srv/backup"),
+            ("perl", "perl /srv/cleanup", "perl /srv/backup"),
+            (
+                "bash",
+                "bash --rcfile /srv/shared.sh /srv/backup.sh",
+                "bash --rcfile /srv/shared.sh /srv/build.sh",
+            ),
+            (
+                "node",
+                "node -r /srv/shared.js /srv/backup.js",
+                "node -r /srv/shared.js /srv/build.js",
+            ),
+            (
+                "python3",
+                "python3 -W ignore /srv/worker.py",
+                "python3 -W error /srv/worker.py",
+            ),
+            (
+                "ruby",
+                "ruby -I /srv/first /srv/worker.rb",
+                "ruby -I /srv/second /srv/worker.rb",
+            ),
+            (
+                "python3",
+                "python3 --unknown /srv/config.py /srv/backup",
+                "python3 --unknown /srv/config.py /srv/build",
+            ),
+            ("bun", "bun run /srv/backup.js", "bun run /srv/build.js"),
+        ] {
+            assert!(
+                normalizer.learning_key_mode(comm, first) == LearningKeyMode::OpaqueInterpreter,
+                "{first}"
+            );
+            let a = normalizer.generate_candidates(comm, first);
+            let b = normalizer.generate_candidates(comm, second);
+            for level in [SpecificityLevel::Exact, SpecificityLevel::Standard] {
+                let first_pattern = a.iter().find(|candidate| candidate.level == level).unwrap();
+                let second_pattern = b.iter().find(|candidate| candidate.level == level).unwrap();
+                assert_ne!(
+                    first_pattern.arg_patterns, second_pattern.arg_patterns,
+                    "{first}"
+                );
+                let expression = Regex::new(&first_pattern.arg_patterns[0]).unwrap();
+                assert!(expression.is_match(first));
+                assert!(!expression.is_match(second));
+            }
+        }
+    }
+
+    #[test]
+    fn unambiguous_existing_scripts_and_modules_keep_their_patterns() {
+        let normalizer = CommandNormalizer::new();
+        for (comm, cmdline, standard) in [
+            (
+                "node",
+                "node /srv/worker.js --watch",
+                vec![".*worker.js", "--watch"],
+            ),
+            (
+                "python3",
+                "python3 -I /srv/worker.py",
+                vec!["-I", ".*worker.py"],
+            ),
+            (
+                "python3",
+                "python3 -m pytest -v",
+                vec!["-m", "pytest", "-v"],
+            ),
+            ("node", "node -- /srv/worker.js", vec!["--", ".*worker.js"]),
+            ("ruby", "ruby /srv/worker.rb", vec![".*worker.rb"]),
+            ("cargo", "cargo build --release", vec!["build", "--release"]),
+        ] {
+            assert!(normalizer.learning_key_mode(comm, cmdline) == LearningKeyMode::Existing);
+            let candidates = normalizer.generate_candidates(comm, cmdline);
+            assert_eq!(
+                candidates
+                    .iter()
+                    .find(|candidate| candidate.level == SpecificityLevel::Standard)
+                    .unwrap()
+                    .arg_patterns,
+                standard,
+                "{cmdline}"
+            );
+        }
+    }
+
+    #[test]
+    fn opaque_script_arguments_cannot_become_broad_operation_flags() {
+        let candidates =
+            CommandNormalizer::new().generate_candidates("bash", "bash /srv/backup --watch secret");
+        assert!(candidates
+            .iter()
+            .find(|candidate| candidate.level == SpecificityLevel::Broad)
+            .unwrap()
+            .arg_patterns
+            .is_empty());
     }
 
     #[test]

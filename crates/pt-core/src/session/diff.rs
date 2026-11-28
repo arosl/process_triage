@@ -4,7 +4,7 @@
 //! downstream commands can use for incremental display and agent diffs.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use super::snapshot_persist::{PersistedInference, PersistedProcess};
 
@@ -18,9 +18,9 @@ use super::snapshot_persist::{PersistedInference, PersistedProcess};
 pub enum DeltaKind {
     /// Present only in the newer snapshot.
     New,
-    /// Present only in the older snapshot (no longer running).
+    /// Absent from newer observations; a filtered snapshot does not prove exit.
     Resolved,
-    /// Present in both but classification/score changed.
+    /// Present in both but inference, action, or lifecycle changed.
     Changed,
     /// Present in both, effectively the same.
     Unchanged,
@@ -115,6 +115,11 @@ pub struct SessionDiff {
 pub struct DiffSummary {
     pub total_old: usize,
     pub total_new: usize,
+    /// A missing native birth on either side prevents lifecycle comparisons for that PID.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub unverified_pids: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub decision_skipped_pids: BTreeSet<u32>,
     pub new_count: usize,
     pub resolved_count: usize,
     pub changed_count: usize,
@@ -130,6 +135,8 @@ pub struct DiffSummary {
 /// Thresholds for classifying changes.
 #[derive(Debug, Clone)]
 pub struct DiffConfig {
+    /// Unscored PIDs on either side cannot establish a change in candidacy.
+    pub decision_skipped_pids: BTreeSet<u32>,
     /// Minimum absolute score drift to classify as "changed" (vs unchanged).
     pub score_drift_threshold: u32,
     /// Always treat classification changes as "changed" regardless of score.
@@ -139,6 +146,7 @@ pub struct DiffConfig {
 impl Default for DiffConfig {
     fn default() -> Self {
         Self {
+            decision_skipped_pids: BTreeSet::new(),
             score_drift_threshold: 5,
             always_flag_classification_change: true,
         }
@@ -148,6 +156,18 @@ impl Default for DiffConfig {
 // ---------------------------------------------------------------------------
 // Core diff algorithm
 // ---------------------------------------------------------------------------
+
+/// A whole PID is incomparable when either snapshot lacks its birth. Keeping
+/// only the stronger side would turn unknown continuity into an arrival or exit.
+pub fn unverified_comparison_pids<'a>(
+    observations: impl Iterator<Item = (u32, &'a str)>,
+) -> BTreeSet<u32> {
+    observations
+        .filter_map(|(pid, raw)| {
+            pt_common::StartId::is_unverified_observation_for(raw, pid).then_some(pid)
+        })
+        .collect()
+}
 
 /// Compute the diff between two session snapshots.
 ///
@@ -162,6 +182,12 @@ pub fn compute_diff(
     new_inferences: &[PersistedInference],
     config: &DiffConfig,
 ) -> SessionDiff {
+    let unverified_pids = unverified_comparison_pids(
+        old_procs
+            .iter()
+            .chain(new_procs)
+            .map(|p| (p.pid, p.start_id.as_str())),
+    );
     // Build lookup maps by identity key.
     let old_proc_map: HashMap<&str, &PersistedProcess> =
         old_procs.iter().map(|p| (p.start_id.as_str(), p)).collect();
@@ -181,6 +207,9 @@ pub fn compute_diff(
 
     // Processes in new snapshot: either New or Changed/Unchanged.
     for (key, new_proc) in &new_proc_map {
+        if unverified_pids.contains(&new_proc.pid) || config.decision_skipped_pids.contains(&new_proc.pid) {
+            continue;
+        }
         let new_inf = new_inf_map.get(key);
         let old_inf = old_inf_map.get(key);
 
@@ -219,7 +248,7 @@ pub fn compute_diff(
 
     // Processes only in old snapshot: Resolved.
     for (key, old_proc) in &old_proc_map {
-        if !new_proc_map.contains_key(key) {
+        if !unverified_pids.contains(&old_proc.pid) && !config.decision_skipped_pids.contains(&old_proc.pid) && !new_proc_map.contains_key(key) {
             let old_inf = old_inf_map.get(key);
             deltas.push(ProcessDelta {
                 pid: old_proc.pid,
@@ -228,8 +257,9 @@ pub fn compute_diff(
                 lifecycle: LifecycleDelta {
                     transition: LifecycleTransition::Resolved,
                     continuity_confidence: 1.0,
-                    reason: "present only in older snapshot".to_string(),
-                    signals: vec!["resolved_process".to_string()],
+                    reason: "absent from newer observations; this does not establish process exit"
+                        .to_string(),
+                    signals: vec!["absent_from_current_observations".to_string()],
                 },
                 old_inference: old_inf.map(|i| InferenceSummary::from(*i)),
                 new_inference: None,
@@ -256,6 +286,8 @@ pub fn compute_diff(
     let mut summary = DiffSummary {
         total_old: old_procs.len(),
         total_new: new_procs.len(),
+        unverified_pids,
+        decision_skipped_pids: config.decision_skipped_pids.clone(),
         new_count: 0,
         resolved_count: 0,
         changed_count: 0,
@@ -313,7 +345,20 @@ fn classify_change(
         _ => (None, false),
     };
 
-    let is_changed = classification_changed && config.always_flag_classification_change
+    let action_or_evidence_changed = match (old_inf, new_inf) {
+        (Some(old), Some(new)) => old.recommended_action != new.recommended_action,
+        (None, None) => false,
+        _ => true,
+    };
+    // A transition must remain visible even when the posterior is unchanged.
+    // Repeated observation of PPID 1 is continuity, not a new lifecycle change.
+    let lifecycle_changed = old_proc.ppid != new_proc.ppid
+        || old_proc.uid != new_proc.uid
+        || old_proc.state != new_proc.state
+        || old_proc.identity_quality != new_proc.identity_quality;
+    let is_changed = action_or_evidence_changed
+        || lifecycle_changed
+        || classification_changed && config.always_flag_classification_change
         || score_drift
             .map(|d| d.unsigned_abs() as u32 >= config.score_drift_threshold)
             .unwrap_or(false);
@@ -476,6 +521,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn decisions_skipped_on_either_side_do_not_create_lifecycle_changes() {
+        let old = vec![proc(1, "b:88:1"), proc(2, "b:88:2")];
+        let new = vec![proc(3, "b:88:3"), proc(4, "b:88:4")];
+        let config = DiffConfig {
+            decision_skipped_pids: [1, 3].into_iter().collect(),
+            ..Default::default()
+        };
+        let diff = compute_diff("old", "new", &old, &[], &new, &[], &config);
+        assert_eq!(
+            diff.summary.decision_skipped_pids,
+            config.decision_skipped_pids
+        );
+        assert_eq!(diff.summary.resolved_count, 1);
+        assert_eq!(diff.summary.new_count, 1);
+        assert!(diff.deltas.iter().all(|d| [2, 4].contains(&d.pid)));
+    }
+
+    #[test]
+    fn unavailable_birth_does_not_assert_a_lifecycle_change_for_either_side() {
+        let tag = pt_common::StartId::unverified(42);
+        let old = vec![proc(42, &tag.0), proc(43, "boot:15:43")];
+        for other in [&tag.0[..], "boot:20:42"] {
+            let new = vec![proc(42, other), proc(44, "boot:22:44")];
+            for (base, current) in [(&old, &new), (&new, &old)] {
+                let diff = compute_diff(
+                    "base",
+                    "current",
+                    base,
+                    &[],
+                    current,
+                    &[],
+                    &DiffConfig::default(),
+                );
+                assert_eq!(diff.summary.unverified_pids, BTreeSet::from([42]));
+                assert_eq!((diff.summary.total_old, diff.summary.total_new), (2, 2));
+                assert_eq!(
+                    (diff.summary.new_count, diff.summary.resolved_count),
+                    (1, 1)
+                );
+                assert!(diff.deltas.iter().all(|delta| delta.pid != 42));
+            }
+        }
+    }
+
     fn inf(pid: u32, start_id: &str, class: &str, score: u32, action: &str) -> PersistedInference {
         PersistedInference {
             pid,
@@ -488,6 +578,7 @@ mod tests {
             confidence: "high".to_string(),
             recommended_action: action.to_string(),
             score,
+            evidence_ledger: None,
             blast_radius_risk_level: None,
             blast_radius_total_affected: None,
             provenance_evidence_completeness: None,

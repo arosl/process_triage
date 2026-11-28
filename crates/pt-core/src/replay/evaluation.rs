@@ -1,0 +1,3415 @@
+//! Independent review and paired probability evaluation of private recordings.
+//!
+//! Labels bind to the complete captured input, not merely a PID or command
+//! pattern. Both configurations use the shared production scorer. This module
+//! evaluates P(abandoned or zombie), never final action recommendations. An
+//! explicit refit can propose bounded binary prior mass from a separate training
+//! capture; it cannot activate that proposal or execute a process action.
+
+use super::snapshot::{
+    replay_scores, ReplayError, ReplayScoreResult, ReplayScoreStatus, ReplayScoringReport,
+    ReplaySnapshot,
+};
+use crate::calibrate::empirical_bayes::{
+    compute_refit, BetaObservation, EmpiricalBayesConfig, ParamValue, RefitResult,
+};
+use crate::calibrate::{
+    compute_metrics, CalibrationCurve, CalibrationData, CalibrationError, CalibrationMetrics,
+    MIN_LABELS_PER_CLASS,
+};
+use crate::collect::ProcessRecord;
+use crate::config::{Policy, Priors};
+use crate::scoring::Scorer;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+const REVIEW_SCHEMA_VERSION: &str = "1.0.0";
+const EVALUATION_SCHEMA_VERSION: &str = "1.0.0";
+const REFIT_SCHEMA_VERSION: &str = "1.0.0";
+const REFIT_LOSS_TOLERANCE: f64 = 1e-12;
+const BINARY_PRIOR_PATH: &str = "class_mass.abandoned_or_zombie";
+const MIN_REFIT_LABELS: usize = 20;
+
+#[derive(Debug, Error)]
+pub enum ReplayEvaluationError {
+    #[error("replay review I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("replay review JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid replay review: {0}")]
+    InvalidReview(String),
+    #[error("invalid replay evaluation: {0}")]
+    InvalidEvaluation(String),
+    #[error(transparent)]
+    Replay(#[from] ReplayError),
+    #[error(transparent)]
+    Calibration(#[from] CalibrationError),
+}
+
+/// An operator declaration, not proof that a host was excluded from training.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSplit {
+    Training,
+    Holdout,
+}
+
+/// The binary event scored here is abandonment or zombie state. These are not
+/// four-class labels and do not authorize any action on the recorded process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    /// The process is not abandoned or a zombie, including useful-but-bad work.
+    Useful,
+    /// The process is abandoned or a zombie.
+    Abandoned,
+}
+
+/// One census row for independent human review. Command text is deliberately
+/// retained as a review aid, so the review file is private, not a redacted export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessReview {
+    pub pid: u32,
+    pub start_id: String,
+    pub uid: u32,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub pgid: Option<u32>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub sid: Option<u32>,
+    pub comm: String,
+    pub cmd: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub verdict: Option<ReviewVerdict>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub reviewer: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub reviewed_at: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub rationale: Option<String>,
+}
+
+impl ProcessReview {
+    fn unreviewed(process: &ProcessRecord) -> Self {
+        Self {
+            pid: process.pid.0,
+            start_id: process.start_id.to_string(),
+            uid: process.uid,
+            pgid: process.pgid,
+            sid: process.sid,
+            comm: process.comm.clone(),
+            cmd: process.cmd.clone(),
+            verdict: None,
+            reviewer: None,
+            reviewed_at: None,
+            rationale: None,
+        }
+    }
+
+    fn matches_record(&self, process: &ProcessRecord) -> bool {
+        self.pid == process.pid.0
+            && self.start_id == process.start_id.0
+            && self.uid == process.uid
+            && self.pgid == process.pgid
+            && self.sid == process.sid
+            && self.comm == process.comm
+            && self.cmd == process.cmd
+    }
+}
+
+/// A complete review template bound to one canonical, deserialized snapshot.
+/// An explicit null verdict remains unlabeled and never becomes a negative.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewLabels {
+    pub schema_version: String,
+    pub snapshot_sha256: String,
+    pub snapshot_name: String,
+    pub host_id: String,
+    pub split: ReviewSplit,
+    pub created_at: String,
+    pub processes: Vec<ProcessReview>,
+}
+
+impl ReviewLabels {
+    /// Save a new private file. Existing files and symlinks are never overwritten;
+    /// a failed write is retained for inspection rather than removed silently.
+    pub fn save_new_private(&self, path: &Path) -> Result<(), ReplayEvaluationError> {
+        use std::io::Write;
+
+        self.validate_structure()?;
+        let json = serde_json::to_vec_pretty(self)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.write_all(&json)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn validate_structure(&self) -> Result<(), ReplayEvaluationError> {
+        if self.schema_version != REVIEW_SCHEMA_VERSION {
+            return Err(ReplayEvaluationError::InvalidReview(format!(
+                "unsupported review schema {}; expected {REVIEW_SCHEMA_VERSION}",
+                self.schema_version
+            )));
+        }
+        if self.snapshot_sha256.len() != 64
+            || !self
+                .snapshot_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(ReplayEvaluationError::InvalidReview(
+                "snapshot_sha256 must be a lowercase SHA-256 digest".to_string(),
+            ));
+        }
+        if self.host_id.trim().is_empty() {
+            return Err(ReplayEvaluationError::InvalidReview(
+                "host_id must identify the declared review cohort".to_string(),
+            ));
+        }
+        parse_review_time(&self.created_at, "created_at")?;
+        let mut seen = HashSet::new();
+        for process in &self.processes {
+            if !seen.insert(process.pid) {
+                return Err(ReplayEvaluationError::InvalidReview(format!(
+                    "duplicate review row for PID {}",
+                    process.pid
+                )));
+            }
+            if process.start_id.is_empty() {
+                return Err(ReplayEvaluationError::InvalidReview(format!(
+                    "empty recorded start identity for PID {}",
+                    process.pid
+                )));
+            }
+            if process.verdict.is_some() {
+                if process
+                    .reviewer
+                    .as_ref()
+                    .is_none_or(|reviewer| reviewer.trim().is_empty())
+                    || process
+                        .rationale
+                        .as_ref()
+                        .is_none_or(|rationale| rationale.trim().is_empty())
+                {
+                    return Err(ReplayEvaluationError::InvalidReview(format!(
+                        "reviewed PID {} requires a reviewer and an independent evidence rationale",
+                        process.pid
+                    )));
+                }
+                let reviewed_at = process.reviewed_at.as_ref().ok_or_else(|| {
+                    ReplayEvaluationError::InvalidReview(format!(
+                        "reviewed PID {} requires reviewed_at",
+                        process.pid
+                    ))
+                })?;
+                parse_review_time(reviewed_at, "reviewed_at")?;
+            } else if process.reviewer.is_some()
+                || process.reviewed_at.is_some()
+                || process.rationale.is_some()
+            {
+                return Err(ReplayEvaluationError::InvalidReview(format!(
+                    "unlabeled PID {} must leave verdict and review provenance null",
+                    process.pid
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_review_time(value: &str, field: &str) -> Result<DateTime<Utc>, ReplayEvaluationError> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|time| time.with_timezone(&Utc))
+        .map_err(|error| {
+            ReplayEvaluationError::InvalidReview(format!("{field} must be RFC 3339: {error}"))
+        })
+}
+
+fn canonical_sha256(value: &impl Serialize) -> Result<String, ReplayEvaluationError> {
+    let mut value = serde_json::to_value(value)?;
+    crate::session::snapshot_persist::canonicalize_json(&mut value);
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&value)?)))
+}
+
+fn validate_census(snapshot: &ReplaySnapshot) -> Result<(), ReplayEvaluationError> {
+    if snapshot.processes.is_empty()
+        || snapshot.scan_metadata.process_count != snapshot.processes.len()
+    {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "snapshot must retain a nonempty complete recorded census".to_string(),
+        ));
+    }
+    let mut seen = HashSet::new();
+    for process in &snapshot.processes {
+        if !seen.insert(process.pid.0) {
+            return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+                "snapshot has duplicate PID {}",
+                process.pid.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Prepare every captured identity for review without assigning any verdict.
+/// This is a private review aid; no model prediction supplies a label.
+pub fn make_review_template(
+    snapshot: &ReplaySnapshot,
+    host_id: &str,
+    split: ReviewSplit,
+) -> Result<ReviewLabels, ReplayEvaluationError> {
+    validate_census(snapshot)?;
+    let labels = ReviewLabels {
+        schema_version: REVIEW_SCHEMA_VERSION.to_string(),
+        snapshot_sha256: canonical_sha256(snapshot)?,
+        snapshot_name: snapshot.name.clone(),
+        host_id: host_id.to_string(),
+        split,
+        created_at: Utc::now().to_rfc3339(),
+        processes: snapshot
+            .processes
+            .iter()
+            .map(ProcessReview::unreviewed)
+            .collect(),
+    };
+    labels.validate_structure()?;
+    Ok(labels)
+}
+
+/// Read a private review file. Its capture and identities are checked again
+/// against the actual snapshot by `evaluate_pair` before either model is scored.
+pub fn read_review_labels(path: &Path) -> Result<ReviewLabels, ReplayEvaluationError> {
+    let labels: ReviewLabels = serde_json::from_slice(&std::fs::read(path)?)?;
+    labels.validate_structure()?;
+    Ok(labels)
+}
+
+fn validate_labels<'a>(
+    snapshot: &ReplaySnapshot,
+    labels: &'a ReviewLabels,
+) -> Result<BTreeMap<u32, &'a ProcessReview>, ReplayEvaluationError> {
+    validate_census(snapshot)?;
+    labels.validate_structure()?;
+    if labels.snapshot_sha256 != canonical_sha256(snapshot)?
+        || labels.snapshot_name != snapshot.name
+    {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "review belongs to a different capture; snapshot digest or name does not match"
+                .to_string(),
+        ));
+    }
+    if labels.processes.len() != snapshot.processes.len() {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "review must retain exactly one row for every recorded process, including unlabeled rows"
+                .to_string(),
+        ));
+    }
+    let by_pid: BTreeMap<_, _> = labels
+        .processes
+        .iter()
+        .map(|process| (process.pid, process))
+        .collect();
+    for process in &snapshot.processes {
+        if !by_pid
+            .get(&process.pid.0)
+            .is_some_and(|review| review.matches_record(process))
+        {
+            return Err(ReplayEvaluationError::InvalidReview(format!(
+                "missing or mismatched identity or command text for recorded PID {}",
+                process.pid.0
+            )));
+        }
+    }
+    Ok(by_pid)
+}
+
+/// Population counts for one configuration, before restricting to paired labels.
+#[derive(Debug, Clone, Serialize)]
+pub struct EvaluationSide {
+    pub configuration_sha256: String,
+    pub evaluated_at: String,
+    pub population_size: usize,
+    pub scored_count: usize,
+    pub protected_count: usize,
+    pub too_young_count: usize,
+    pub unavailable_count: usize,
+    pub reviewed_scored_count: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EvaluationCoverage {
+    pub population_size: usize,
+    pub reviewed_count: usize,
+    pub unlabeled_count: usize,
+    pub useful_count: usize,
+    pub abandoned_count: usize,
+    pub paired_count: usize,
+    pub paired_useful_count: usize,
+    pub paired_abandoned_count: usize,
+    /// Reviewed rows scored only by the baseline: candidate coverage was lost.
+    pub baseline_only_count: usize,
+    /// Reviewed rows scored only by the candidate: absent from paired metrics.
+    pub candidate_only_count: usize,
+    pub neither_scored_count: usize,
+}
+
+/// Descriptive probability metrics from the existing calibration engine.
+/// No threshold-based precision/recall is presented as an action metric.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbabilityMetrics {
+    pub brier_score: f64,
+    pub log_loss: f64,
+    pub ece: f64,
+    pub mce: f64,
+    pub auc_roc: f64,
+    pub curve: CalibrationCurve,
+}
+
+impl ProbabilityMetrics {
+    fn from_calibration(metrics: CalibrationMetrics, data: &[CalibrationData]) -> Self {
+        Self {
+            brier_score: metrics.brier_score,
+            log_loss: metrics.log_loss,
+            ece: metrics.ece,
+            mce: metrics.mce,
+            auc_roc: metrics.auc_roc,
+            curve: CalibrationCurve::from_data(data, 10),
+        }
+    }
+}
+
+/// Candidate minus baseline on exactly the same reviewed process identities.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProbabilityMetricDelta {
+    pub brier_score: f64,
+    pub log_loss: f64,
+    pub ece: f64,
+    pub mce: f64,
+    pub auc_roc: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PairedProbabilityMetrics {
+    pub sample_count: usize,
+    pub useful_count: usize,
+    pub abandoned_count: usize,
+    pub baseline: ProbabilityMetrics,
+    pub candidate: ProbabilityMetrics,
+    pub candidate_minus_baseline: ProbabilityMetricDelta,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PairedProcessScore {
+    pub pid: u32,
+    pub start_id: String,
+    pub uid: u32,
+    pub comm: String,
+    pub verdict: Option<ReviewVerdict>,
+    pub baseline_status: ReplayScoreStatus,
+    pub baseline_reason: Option<String>,
+    pub baseline_probability: Option<f64>,
+    pub candidate_status: ReplayScoreStatus,
+    pub candidate_reason: Option<String>,
+    pub candidate_probability: Option<f64>,
+    /// Eligible for the common metric sample; metrics still require class support.
+    pub paired_sample: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PairedEvaluationReport {
+    pub schema_version: String,
+    pub engine_version: &'static str,
+    pub snapshot_sha256: String,
+    pub labels_sha256: String,
+    pub snapshot_name: String,
+    pub recorded_at: String,
+    pub evaluated_at: String,
+    pub host_id: String,
+    pub split: ReviewSplit,
+    pub scoring_only: bool,
+    pub baseline: EvaluationSide,
+    pub candidate: EvaluationSide,
+    pub coverage: EvaluationCoverage,
+    pub paired_metrics: Option<PairedProbabilityMetrics>,
+    pub metrics_unavailable_reason: Option<String>,
+    pub processes: Vec<PairedProcessScore>,
+    pub warnings: Vec<String>,
+    pub limitations: Vec<String>,
+}
+
+/// The highest abandonment probabilities from one configuration, before any
+/// action decision. Unreviewed identities keep their places in the ranking.
+#[derive(Debug, Serialize)]
+pub struct ScoreRanking {
+    /// Descending probability, then ascending PID within equal scores.
+    pub pids: Vec<u32>,
+    pub abandoned: usize,
+    pub useful: usize,
+    pub unlabeled: usize,
+    /// All reviewed positives in the capture, including unscored identities.
+    pub reviewed_abandoned_total: usize,
+    /// Fraction of the returned rows labeled abandoned, when fully reviewed.
+    pub precision: Option<f64>,
+    /// Possible precision if unknown labels are respectively all useful or all abandoned.
+    pub precision_bounds: Option<[f64; 2]>,
+    /// Share of reviewed positives in the entire capture that appear here.
+    pub reviewed_recall: Option<f64>,
+}
+
+fn rank_scores(
+    rows: impl Iterator<Item = (u32, Option<f64>, Option<ReviewVerdict>)>,
+    k: usize,
+) -> ScoreRanking {
+    let mut scored = Vec::new();
+    let mut reviewed_abandoned_total = 0;
+    for (pid, probability, verdict) in rows {
+        if verdict == Some(ReviewVerdict::Abandoned) {
+            reviewed_abandoned_total += 1;
+        }
+        if let Some(probability) = probability {
+            scored.push((probability, pid, verdict));
+        }
+    }
+    scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.truncate(k);
+    let mut abandoned = 0;
+    let mut useful = 0;
+    let mut pids = Vec::with_capacity(scored.len());
+    for (_, pid, verdict) in scored {
+        pids.push(pid);
+        match verdict {
+            Some(ReviewVerdict::Abandoned) => abandoned += 1,
+            Some(ReviewVerdict::Useful) => useful += 1,
+            None => {}
+        }
+    }
+    let returned = pids.len();
+    let unlabeled = returned - abandoned - useful;
+    let precision_bounds = (returned > 0).then(|| {
+        [
+            abandoned as f64 / returned as f64,
+            (abandoned + unlabeled) as f64 / returned as f64,
+        ]
+    });
+    ScoreRanking {
+        pids,
+        abandoned,
+        useful,
+        unlabeled,
+        reviewed_abandoned_total,
+        precision: precision_bounds.filter(|_| unlabeled == 0).map(|p| p[0]),
+        precision_bounds,
+        reviewed_recall: (reviewed_abandoned_total > 0)
+            .then_some(abandoned as f64 / reviewed_abandoned_total as f64),
+    }
+}
+
+impl PairedEvaluationReport {
+    /// Compare what an operator inspecting the first k suspicion scores would see.
+    pub fn score_rankings(&self, k: usize) -> (ScoreRanking, ScoreRanking) {
+        let baseline = rank_scores(
+            self.processes
+                .iter()
+                .map(|p| (p.pid, p.baseline_probability, p.verdict)),
+            k,
+        );
+        let candidate = rank_scores(
+            self.processes
+                .iter()
+                .map(|p| (p.pid, p.candidate_probability, p.verdict)),
+            k,
+        );
+        (baseline, candidate)
+    }
+}
+
+/// Conservative controls for an explicit binary class-prior proposal. Feature
+/// likelihoods and the relative weights within each binary group are not fitted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayRefitConfig {
+    pub prior_strength: f64,
+    pub empirical_bayes: EmpiricalBayesConfig,
+}
+
+impl Default for ReplayRefitConfig {
+    fn default() -> Self {
+        Self {
+            prior_strength: 2.0,
+            empirical_bayes: EmpiricalBayesConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefitTrainingSummary {
+    pub snapshot_sha256: String,
+    pub labels_sha256: String,
+    pub snapshot_name: String,
+    pub recorded_at: String,
+    pub host_id: String,
+    pub split: ReviewSplit,
+    pub population_size: usize,
+    pub reviewed_count: usize,
+    pub useful_count: usize,
+    pub abandoned_count: usize,
+    pub unlabeled_count: usize,
+}
+
+/// Descriptive result for the common scored holdout sample, not a quality or
+/// safety guarantee for the full census or other hosts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefitComparisonOutcome {
+    LowerPairedLogLoss,
+    EqualPairedLogLoss,
+    HigherPairedLogLoss,
+    InsufficientPairedSupport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplayRefitReport {
+    pub schema_version: String,
+    /// Content identity of this proposal and its training provenance; excludes
+    /// holdout labels and the clock, neither of which participates in fitting.
+    pub version_id: String,
+    pub created_at: String,
+    pub config: ReplayRefitConfig,
+    pub scope: &'static str,
+    pub training: RefitTrainingSummary,
+    /// Canonical JSON digests, independent of the output file's whitespace.
+    pub incumbent_priors_sha256: String,
+    pub candidate_priors_sha256: String,
+    pub incumbent_abandonment_prior: f64,
+    pub candidate_abandonment_prior: f64,
+    pub empirical_bayes: RefitResult,
+    /// Complete original parameters retained for inspection and rollback.
+    pub incumbent_priors: Priors,
+    /// Standard priors schema. This is not a complete scoring configuration:
+    /// policy, signatures and decision history belong to the incumbent context.
+    pub candidate_priors: Priors,
+    pub holdout: PairedEvaluationReport,
+    pub comparison_outcome: RefitComparisonOutcome,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ReplayRefitArtifacts {
+    pub directory: PathBuf,
+    pub priors_path: PathBuf,
+    pub report_path: PathBuf,
+    /// Digests of the actual written bytes, including formatting and newline.
+    pub priors_file_sha256: String,
+    pub report_file_sha256: String,
+    pub version_id: String,
+}
+
+/// Limits for offline binary prior-mass calibration. The search never changes
+/// feature distributions, the policy, signatures, or learned human verdicts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriorRefitOptions {
+    /// Maximum relative change of every individual class prior, at most 50%.
+    pub max_change_fraction: f64,
+    /// Odd number of equally spaced grid points, including the incumbent.
+    pub grid_points: usize,
+    /// Required independently reviewed, scored identities of each binary class.
+    pub min_labels_per_class: usize,
+    /// Descriptive probability threshold, not a final action or kill decision.
+    pub probability_threshold: f64,
+}
+
+impl Default for PriorRefitOptions {
+    fn default() -> Self {
+        Self {
+            max_change_fraction: 0.2,
+            grid_points: 21,
+            min_labels_per_class: MIN_LABELS_PER_CLASS,
+            probability_threshold: 0.5,
+        }
+    }
+}
+
+impl PriorRefitOptions {
+    fn validate(&self) -> Result<(), ReplayEvaluationError> {
+        if !self.max_change_fraction.is_finite()
+            || !(0.0..=0.5).contains(&self.max_change_fraction)
+            || !(3..=101).contains(&self.grid_points)
+            || self.grid_points.is_multiple_of(2)
+            || self.min_labels_per_class < MIN_LABELS_PER_CLASS
+            || !self.probability_threshold.is_finite()
+            || !(0.0 < self.probability_threshold && self.probability_threshold < 1.0)
+        {
+            return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+                "refit requires max_change_fraction in [0, 0.5], an odd grid_points in [3, 101], at least {MIN_LABELS_PER_CLASS} labels per class, and probability_threshold in (0, 1)"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PriorRefitStatus {
+    Improved,
+    Unchanged,
+    Rejected,
+}
+
+/// Countermetrics over every recorded identity, including rows outside the
+/// probability metric sample. A high useful score is not an executed false kill.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriorRefitSafeguards {
+    pub probability_threshold: f64,
+    pub status_changes: usize,
+    pub protected_status_changes: usize,
+    pub protected_useful_status_changes: usize,
+    pub baseline_useful_at_or_above_threshold: usize,
+    pub candidate_useful_at_or_above_threshold: usize,
+    /// A newly high-scoring useful identity cannot be offset by improving another.
+    pub newly_high_scoring_useful: usize,
+    pub passed: bool,
+}
+
+/// One candidate evaluated only against training labels. Losses use exactly the
+/// incumbent's reviewed scoring population; coverage changes make it ineligible.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriorRefitTrial {
+    pub prior_mass: f64,
+    pub configuration_sha256: String,
+    pub log_loss: Option<f64>,
+    pub brier_score: Option<f64>,
+    pub paired_count: usize,
+    pub eligible: bool,
+    pub reasons: Vec<String>,
+    pub safeguards: PriorRefitSafeguards,
+}
+
+/// An ordinary loadable candidate plus the evidence for retaining or rejecting
+/// it. `accepted` is an offline assessment; it never activates this candidate.
+#[derive(Debug, Clone, Serialize)]
+pub struct PriorRefitReport {
+    pub schema_version: String,
+    pub engine_version: &'static str,
+    pub method: &'static str,
+    pub evaluated_at: String,
+    pub options: PriorRefitOptions,
+    pub status: PriorRefitStatus,
+    pub accepted: bool,
+    pub reasons: Vec<String>,
+    pub incumbent_prior_mass: f64,
+    pub candidate_prior_mass: f64,
+    pub minimum_prior_mass: f64,
+    pub maximum_prior_mass: f64,
+    pub incumbent_configuration_sha256: String,
+    pub candidate_configuration_sha256: String,
+    pub incumbent_priors: Priors,
+    pub candidate_priors: Priors,
+    pub training_search: Vec<PriorRefitTrial>,
+    pub training: PairedEvaluationReport,
+    pub holdout: PairedEvaluationReport,
+    pub training_safeguards: PriorRefitSafeguards,
+    pub holdout_safeguards: PriorRefitSafeguards,
+    pub limitations: Vec<String>,
+}
+
+pub(super) fn configuration_fingerprint(
+    scorer: &Scorer,
+    policy: &Policy,
+) -> Result<String, ReplayEvaluationError> {
+    let content = serde_json::json!({
+        "priors": scorer.priors,
+        "policy": policy,
+        "fast_path": scorer.fast_path,
+        "signatures": scorer.signatures.signatures(),
+        "decisions": scorer.decisions.evaluation_snapshot()?,
+    });
+    canonical_sha256(&content)
+}
+
+fn summarize_side(
+    report: &ReplayScoringReport,
+    configuration_sha256: String,
+    reviewed_scored_count: usize,
+    evaluated_at: &str,
+) -> EvaluationSide {
+    EvaluationSide {
+        configuration_sha256,
+        evaluated_at: evaluated_at.to_string(),
+        population_size: report.population_size,
+        scored_count: report.scored_count,
+        protected_count: report.protected_count,
+        too_young_count: report.too_young_count,
+        unavailable_count: report.unavailable_count,
+        reviewed_scored_count,
+    }
+}
+
+fn recorded_probability(row: &ReplayScoreResult) -> Result<Option<f64>, ReplayEvaluationError> {
+    if row.status != ReplayScoreStatus::Scored {
+        return Ok(None);
+    }
+    let probability = row
+        .posterior
+        .as_ref()
+        .map(|posterior| posterior.abandonment_probability())
+        .filter(|probability| probability.is_finite() && (0.0..=1.0).contains(probability));
+    if probability.is_none() {
+        return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+            "shared scorer returned an invalid probability for PID {}",
+            row.pid
+        )));
+    }
+    Ok(probability)
+}
+
+fn paired_probability_metrics(
+    baseline: &[CalibrationData],
+    candidate: &[CalibrationData],
+) -> Result<PairedProbabilityMetrics, ReplayEvaluationError> {
+    let baseline_metrics =
+        ProbabilityMetrics::from_calibration(compute_metrics(baseline, 0.5)?, baseline);
+    let candidate_metrics =
+        ProbabilityMetrics::from_calibration(compute_metrics(candidate, 0.5)?, candidate);
+    let abandoned_count = baseline.iter().filter(|datum| datum.actual).count();
+    let candidate_minus_baseline = ProbabilityMetricDelta {
+        brier_score: candidate_metrics.brier_score - baseline_metrics.brier_score,
+        log_loss: candidate_metrics.log_loss - baseline_metrics.log_loss,
+        ece: candidate_metrics.ece - baseline_metrics.ece,
+        mce: candidate_metrics.mce - baseline_metrics.mce,
+        auc_roc: candidate_metrics.auc_roc - baseline_metrics.auc_roc,
+    };
+    Ok(PairedProbabilityMetrics {
+        sample_count: baseline.len(),
+        useful_count: baseline.len() - abandoned_count,
+        abandoned_count,
+        baseline: baseline_metrics,
+        candidate: candidate_metrics,
+        candidate_minus_baseline,
+    })
+}
+
+/// Score one immutable capture under both loaded configurations in this call.
+/// Only independently reviewed identities scored by both enter either metric
+/// sample. Changed coverage remains visible even when paired losses improve.
+pub fn evaluate_pair(
+    snapshot: &ReplaySnapshot,
+    labels: &ReviewLabels,
+    baseline_scorer: &Scorer,
+    baseline_policy: &Policy,
+    candidate_scorer: &Scorer,
+    candidate_policy: &Policy,
+) -> Result<PairedEvaluationReport, ReplayEvaluationError> {
+    evaluate_pair_at(
+        snapshot,
+        labels,
+        baseline_scorer,
+        baseline_policy,
+        candidate_scorer,
+        candidate_policy,
+        Utc::now(),
+    )
+}
+
+fn evaluate_pair_at(
+    snapshot: &ReplaySnapshot,
+    labels: &ReviewLabels,
+    baseline_scorer: &Scorer,
+    baseline_policy: &Policy,
+    candidate_scorer: &Scorer,
+    candidate_policy: &Policy,
+    evaluated_at: DateTime<Utc>,
+) -> Result<PairedEvaluationReport, ReplayEvaluationError> {
+    let by_pid = validate_labels(snapshot, labels)?;
+    let baseline_fingerprint = configuration_fingerprint(baseline_scorer, baseline_policy)?;
+    let candidate_fingerprint = configuration_fingerprint(candidate_scorer, candidate_policy)?;
+    let baseline_scorer = baseline_scorer.clone().with_evaluation_time(evaluated_at);
+    let candidate_scorer = candidate_scorer.clone().with_evaluation_time(evaluated_at);
+    let baseline = replay_scores(snapshot, &baseline_scorer, baseline_policy)?;
+    let candidate = replay_scores(snapshot, &candidate_scorer, candidate_policy)?;
+    if baseline.processes.len() != snapshot.processes.len()
+        || candidate.processes.len() != snapshot.processes.len()
+    {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "shared scoring did not retain the complete recorded census".to_string(),
+        ));
+    }
+    let mut coverage = EvaluationCoverage {
+        population_size: snapshot.processes.len(),
+        ..Default::default()
+    };
+    let mut baseline_data = Vec::new();
+    let mut candidate_data = Vec::new();
+    let mut processes = Vec::with_capacity(snapshot.processes.len());
+    for ((process, baseline_row), candidate_row) in snapshot
+        .processes
+        .iter()
+        .zip(&baseline.processes)
+        .zip(&candidate.processes)
+    {
+        for row in [baseline_row, candidate_row] {
+            if row.pid != process.pid.0
+                || row.start_id != process.start_id.0
+                || row.uid != process.uid
+            {
+                return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+                    "shared scoring changed the identity or order of PID {}",
+                    process.pid.0
+                )));
+            }
+        }
+        let review = by_pid[&process.pid.0];
+        let baseline_probability = recorded_probability(baseline_row)?;
+        let candidate_probability = recorded_probability(candidate_row)?;
+        let paired_sample = review.verdict.is_some()
+            && baseline_probability.is_some()
+            && candidate_probability.is_some();
+        if let Some(verdict) = review.verdict {
+            coverage.reviewed_count += 1;
+            match verdict {
+                ReviewVerdict::Useful => coverage.useful_count += 1,
+                ReviewVerdict::Abandoned => coverage.abandoned_count += 1,
+            }
+            match (baseline_probability, candidate_probability) {
+                (Some(baseline), Some(candidate)) => {
+                    coverage.paired_count += 1;
+                    let actual = verdict == ReviewVerdict::Abandoned;
+                    if actual {
+                        coverage.paired_abandoned_count += 1;
+                    } else {
+                        coverage.paired_useful_count += 1;
+                    }
+                    let datum = |predicted| CalibrationData {
+                        predicted,
+                        actual,
+                        proc_type: None,
+                        score: Some(predicted * 100.0),
+                        timestamp: None,
+                        host_id: Some(labels.host_id.clone()),
+                    };
+                    baseline_data.push(datum(baseline));
+                    candidate_data.push(datum(candidate));
+                }
+                (Some(_), None) => coverage.baseline_only_count += 1,
+                (None, Some(_)) => coverage.candidate_only_count += 1,
+                (None, None) => coverage.neither_scored_count += 1,
+            }
+        } else {
+            coverage.unlabeled_count += 1;
+        }
+        processes.push(PairedProcessScore {
+            pid: process.pid.0,
+            start_id: process.start_id.to_string(),
+            uid: process.uid,
+            comm: process.comm.clone(),
+            verdict: review.verdict,
+            baseline_status: baseline_row.status,
+            baseline_reason: baseline_row.reason.clone(),
+            baseline_probability,
+            candidate_status: candidate_row.status,
+            candidate_reason: candidate_row.reason.clone(),
+            candidate_probability,
+            paired_sample,
+        });
+    }
+
+    let supported = coverage.paired_useful_count >= MIN_LABELS_PER_CLASS
+        && coverage.paired_abandoned_count >= MIN_LABELS_PER_CLASS;
+    let (paired_metrics, metrics_unavailable_reason) = if supported {
+        (
+            Some(paired_probability_metrics(&baseline_data, &candidate_data)?),
+            None,
+        )
+    } else {
+        (
+            None,
+            Some(format!(
+                "paired metrics require at least {MIN_LABELS_PER_CLASS} reviewed useful and {MIN_LABELS_PER_CLASS} reviewed abandoned identities scored by both configurations; found {} useful and {} abandoned",
+                coverage.paired_useful_count, coverage.paired_abandoned_count
+            )),
+        )
+    };
+    let mut warnings = Vec::new();
+    if coverage.baseline_only_count > 0 {
+        warnings.push(format!(
+            "Candidate coverage dropped: {} reviewed identities scored by the baseline are not scored by the candidate. Paired losses exclude these identities and cannot establish an overall improvement.",
+            coverage.baseline_only_count
+        ));
+    }
+    if coverage.candidate_only_count > 0 || coverage.neither_scored_count > 0 {
+        warnings.push(format!(
+            "Paired coverage is incomplete: {} reviewed identities are candidate-only and {} are unscored by both configurations.",
+            coverage.candidate_only_count, coverage.neither_scored_count
+        ));
+    }
+    if coverage.unlabeled_count > 0 {
+        warnings.push(format!(
+            "{} recorded identities remain unlabeled and do not contribute a positive or negative outcome.",
+            coverage.unlabeled_count
+        ));
+    }
+    let evaluated_at = evaluated_at.to_rfc3339();
+    let baseline_side = summarize_side(
+        &baseline,
+        baseline_fingerprint,
+        coverage.paired_count + coverage.baseline_only_count,
+        &evaluated_at,
+    );
+    let candidate_side = summarize_side(
+        &candidate,
+        candidate_fingerprint,
+        coverage.paired_count + coverage.candidate_only_count,
+        &evaluated_at,
+    );
+    Ok(PairedEvaluationReport {
+        schema_version: EVALUATION_SCHEMA_VERSION.to_string(),
+        engine_version: env!("CARGO_PKG_VERSION"),
+        snapshot_sha256: labels.snapshot_sha256.clone(),
+        labels_sha256: canonical_sha256(labels)?,
+        snapshot_name: snapshot.name.clone(),
+        recorded_at: snapshot.context.recorded_at.clone(),
+        evaluated_at,
+        host_id: labels.host_id.clone(),
+        split: labels.split,
+        scoring_only: true,
+        baseline: baseline_side,
+        candidate: candidate_side,
+        coverage,
+        paired_metrics,
+        metrics_unavailable_reason,
+        processes,
+        warnings,
+        limitations: vec![
+            "Probability evaluation only: no final action decisions, kill/review precision, zombie-routing metric, execution or automatic training."
+                .to_string(),
+            "Both configurations use one shared evaluation time for learned-verdict decay. Historical predictions or training configurations are not reconstructed."
+                .to_string(),
+            "Host and training/holdout split are operator declarations. Label independence and exclusion from training are not verified."
+                .to_string(),
+            "Paired metrics cover only reviewed identities scored by both configurations. Unlabeled and unscored processes are retained in coverage and must not be interpreted as correct negatives."
+                .to_string(),
+            "Descriptive metrics on one reviewed capture do not establish empirical safety, generalization, an FDR guarantee or an independently calibrated model."
+                .to_string(),
+            "Captured placement and derived provenance are reused; raw collectors and provenance classifiers are not rerun."
+                .to_string(),
+        ],
+    })
+}
+
+fn validate_refit_config(config: &ReplayRefitConfig) -> Result<(), ReplayEvaluationError> {
+    let empirical = &config.empirical_bayes;
+    if !config.prior_strength.is_finite()
+        || config.prior_strength <= 0.0
+        || !empirical.learning_rate.is_finite()
+        || !(0.0..=1.0).contains(&empirical.learning_rate)
+        || !empirical.max_change_fraction.is_finite()
+        || !(0.0..=1.0).contains(&empirical.max_change_fraction)
+        || empirical.min_observations < MIN_REFIT_LABELS
+    {
+        return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+            "refit requires positive finite prior strength, learning rate and relative-change bound in [0,1], and at least {MIN_REFIT_LABELS} training observations"
+        )));
+    }
+    Ok(())
+}
+
+fn label_counts(labels: &ReviewLabels) -> (usize, usize) {
+    labels
+        .processes
+        .iter()
+        .fold((0, 0), |(useful, abandoned), row| match row.verdict {
+            Some(ReviewVerdict::Useful) => (useful + 1, abandoned),
+            Some(ReviewVerdict::Abandoned) => (useful, abandoned + 1),
+            None => (useful, abandoned),
+        })
+}
+
+/// Fit one bounded binary class-prior proposal, then evaluate it once on a
+/// separate reviewed capture. Holdout verdicts are never passed to the fit.
+/// Both scoring passes share the already-loaded incumbent model and policy;
+/// the clone changes only its four prior probabilities. Nothing is activated.
+pub fn refit_and_evaluate(
+    training_snapshot: &ReplaySnapshot,
+    training_labels: &ReviewLabels,
+    holdout_snapshot: &ReplaySnapshot,
+    holdout_labels: &ReviewLabels,
+    baseline_scorer: &Scorer,
+    policy: &Policy,
+    config: &ReplayRefitConfig,
+) -> Result<ReplayRefitReport, ReplayEvaluationError> {
+    validate_refit_config(config)?;
+    validate_labels(training_snapshot, training_labels)?;
+    validate_labels(holdout_snapshot, holdout_labels)?;
+    if training_labels.split != ReviewSplit::Training
+        || holdout_labels.split != ReviewSplit::Holdout
+    {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "refit requires an explicitly declared training capture and a separate holdout capture"
+                .to_string(),
+        ));
+    }
+    if training_labels.snapshot_sha256 == holdout_labels.snapshot_sha256 {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "training and holdout must not use the same capture".to_string(),
+        ));
+    }
+    let training_identities: HashSet<_> = training_labels
+        .processes
+        .iter()
+        .filter(|row| row.verdict.is_some())
+        .map(|row| (row.pid, row.start_id.as_str(), row.uid))
+        .collect();
+    if holdout_labels.processes.iter().any(|row| {
+        row.verdict.is_some()
+            && training_identities.contains(&(row.pid, row.start_id.as_str(), row.uid))
+    }) {
+        return Err(ReplayEvaluationError::InvalidReview(
+            "training and holdout contain an overlapping labeled process incarnation; changing the declared host does not make it independent"
+                .to_string(),
+        ));
+    }
+    let (useful_count, abandoned_count) = label_counts(training_labels);
+    let reviewed_count = useful_count + abandoned_count;
+    let (holdout_useful, holdout_abandoned) = label_counts(holdout_labels);
+    if useful_count < MIN_LABELS_PER_CLASS
+        || abandoned_count < MIN_LABELS_PER_CLASS
+        || reviewed_count < config.empirical_bayes.min_observations
+        || holdout_useful < MIN_LABELS_PER_CLASS
+        || holdout_abandoned < MIN_LABELS_PER_CLASS
+    {
+        return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+            "refit requires at least {} training labels and {MIN_LABELS_PER_CLASS} labels of each class in both splits; found training {useful_count} useful/{abandoned_count} abandoned, holdout {holdout_useful} useful/{holdout_abandoned} abandoned; unknown verdicts do not count",
+            config.empirical_bayes.min_observations,
+        )));
+    }
+    pt_config::validate::validate_priors(&baseline_scorer.priors)
+        .map_err(|error| ReplayEvaluationError::InvalidEvaluation(error.to_string()))?;
+    let classes = &baseline_scorer.priors.classes;
+    let abandoned_mass = classes.abandoned.prior_prob + classes.zombie.prior_prob;
+    let useful_mass = classes.useful.prior_prob + classes.useful_bad.prior_prob;
+    let incumbent_abandonment_prior = abandoned_mass / (abandoned_mass + useful_mass);
+    let alpha = config.prior_strength * incumbent_abandonment_prior;
+    let beta = config.prior_strength * (1.0 - incumbent_abandonment_prior);
+    if !alpha.is_finite() || alpha <= 0.0 || !beta.is_finite() || beta <= 0.0 {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "binary refit requires finite positive prior mass for both class groups".to_string(),
+        ));
+    }
+    let observations = [BetaObservation {
+        path: BINARY_PRIOR_PATH.to_string(),
+        successes: u64::try_from(abandoned_count).map_err(|_| {
+            ReplayEvaluationError::InvalidEvaluation("too many training labels".to_string())
+        })?,
+        trials: u64::try_from(reviewed_count).map_err(|_| {
+            ReplayEvaluationError::InvalidEvaluation("too many training labels".to_string())
+        })?,
+    }];
+    let parameters = HashMap::from([(
+        BINARY_PRIOR_PATH.to_string(),
+        ParamValue::Beta { alpha, beta },
+    )]);
+    let empirical_bayes = compute_refit(
+        &observations,
+        &[],
+        &[],
+        &parameters,
+        &config.empirical_bayes,
+        0,
+    );
+    let (fitted_alpha, fitted_beta) = empirical_bayes
+        .changes
+        .iter()
+        .find_map(|change| match &change.after {
+            ParamValue::Beta { alpha, beta } if change.path == BINARY_PRIOR_PATH => {
+                Some((*alpha, *beta))
+            }
+            _ => None,
+        })
+        .unwrap_or((alpha, beta));
+    let candidate_abandonment_prior = fitted_alpha / (fitted_alpha + fitted_beta);
+    if !candidate_abandonment_prior.is_finite()
+        || candidate_abandonment_prior <= 0.0
+        || candidate_abandonment_prior >= 1.0
+    {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "refit produced an invalid binary prior".to_string(),
+        ));
+    }
+    let mut candidate_priors = baseline_scorer.priors.clone();
+    if candidate_abandonment_prior != incumbent_abandonment_prior {
+        candidate_priors.classes.abandoned.prior_prob =
+            candidate_abandonment_prior * (classes.abandoned.prior_prob / abandoned_mass);
+        candidate_priors.classes.zombie.prior_prob =
+            candidate_abandonment_prior * (classes.zombie.prior_prob / abandoned_mass);
+        candidate_priors.classes.useful.prior_prob =
+            (1.0 - candidate_abandonment_prior) * (classes.useful.prior_prob / useful_mass);
+        candidate_priors.classes.useful_bad.prior_prob =
+            (1.0 - candidate_abandonment_prior) * (classes.useful_bad.prior_prob / useful_mass);
+    }
+    pt_config::validate::validate_priors(&candidate_priors)
+        .map_err(|error| ReplayEvaluationError::InvalidEvaluation(error.to_string()))?;
+
+    let training = RefitTrainingSummary {
+        snapshot_sha256: training_labels.snapshot_sha256.clone(),
+        labels_sha256: canonical_sha256(training_labels)?,
+        snapshot_name: training_snapshot.name.clone(),
+        recorded_at: training_snapshot.context.recorded_at.clone(),
+        host_id: training_labels.host_id.clone(),
+        split: training_labels.split,
+        population_size: training_snapshot.processes.len(),
+        reviewed_count,
+        useful_count,
+        abandoned_count,
+        unlabeled_count: training_snapshot.processes.len() - reviewed_count,
+    };
+    let incumbent_priors_sha256 = canonical_sha256(&baseline_scorer.priors)?;
+    let candidate_priors_sha256 = canonical_sha256(&candidate_priors)?;
+    let version_id = canonical_sha256(&serde_json::json!({
+        "schema_version": REFIT_SCHEMA_VERSION,
+        "incumbent_priors_sha256": incumbent_priors_sha256,
+        "candidate_priors_sha256": candidate_priors_sha256,
+        "training_snapshot_sha256": training.snapshot_sha256,
+        "training_labels_sha256": training.labels_sha256,
+        "config": config,
+    }))?;
+    let mut candidate_scorer = baseline_scorer.clone();
+    candidate_scorer.priors = candidate_priors.clone();
+    let holdout = evaluate_pair(
+        holdout_snapshot,
+        holdout_labels,
+        baseline_scorer,
+        policy,
+        &candidate_scorer,
+        policy,
+    )?;
+    let comparison_outcome = match holdout.paired_metrics.as_ref() {
+        Some(metrics) if metrics.candidate_minus_baseline.log_loss < 0.0 => {
+            RefitComparisonOutcome::LowerPairedLogLoss
+        }
+        Some(metrics) if metrics.candidate_minus_baseline.log_loss > 0.0 => {
+            RefitComparisonOutcome::HigherPairedLogLoss
+        }
+        Some(_) => RefitComparisonOutcome::EqualPairedLogLoss,
+        None => RefitComparisonOutcome::InsufficientPairedSupport,
+    };
+    Ok(ReplayRefitReport {
+        schema_version: REFIT_SCHEMA_VERSION.to_string(),
+        version_id,
+        created_at: empirical_bayes.computed_at.to_rfc3339(),
+        config: config.clone(),
+        scope: "binary_class_prior_mass_only",
+        training,
+        incumbent_priors_sha256,
+        candidate_priors_sha256,
+        incumbent_abandonment_prior,
+        candidate_abandonment_prior,
+        empirical_bayes,
+        incumbent_priors: baseline_scorer.priors.clone(),
+        candidate_priors,
+        holdout,
+        comparison_outcome,
+        limitations: vec![
+            "Only P(abandoned or zombie) prior mass is fitted. Within-group class ratios and every feature likelihood remain unchanged; binary labels do not identify four latent classes.".to_string(),
+            "The exported priors are not a standalone scoring configuration. Evaluation keeps the incumbent policy, signatures, decision history and other scorer settings unchanged; their fingerprints are in the paired report.".to_string(),
+            "Known labeled-incarnation overlap between the supplied splits is rejected. Host names, reviewer independence and exclusion from the incumbent's earlier learning remain operator declarations; this command cannot prove them.".to_string(),
+            "Unknown verdicts do not train the candidate. Reviewed-label prevalence may be selected or biased; paired holdout losses describe only scored reviewed identities, with exclusions retained in coverage.".to_string(),
+            "A candidate is never activated automatically. One capture's lower loss does not establish fleet calibration, action safety or an FDR guarantee; higher loss and unavailable metrics are retained.".to_string(),
+        ],
+    })
+}
+
+/// Write a priors-only candidate and its report into a new private directory.
+/// Existing directories and symlinks are refused. Every file is created
+/// exclusively and synchronized; a partial failure is retained for inspection,
+/// never cleaned up by deleting files or replaced with the incumbent config.
+/// The active config location is excluded even when it does not yet exist or
+/// becomes an alias for the fresh output directory only after creation.
+#[cfg(unix)]
+pub fn write_refit_artifacts(
+    output: &Path,
+    report: &ReplayRefitReport,
+    incumbent_config_dir: &Path,
+) -> Result<ReplayRefitArtifacts, ReplayEvaluationError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+    if prospective_refit_directory(output)? == prospective_refit_directory(incumbent_config_dir)? {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "refit output must be separate from the active configuration directory; candidate priors cannot be activated by export".to_string(),
+        ));
+    }
+    pt_config::validate::validate_priors(&report.candidate_priors)
+        .map_err(|error| ReplayEvaluationError::InvalidEvaluation(error.to_string()))?;
+    if canonical_sha256(&report.candidate_priors)? != report.candidate_priors_sha256 {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "candidate priors no longer match the evaluated proposal".to_string(),
+        ));
+    }
+    let mut priors_bytes = serde_json::to_vec_pretty(&report.candidate_priors)?;
+    priors_bytes.push(b'\n');
+    let mut report_bytes = serde_json::to_vec_pretty(report)?;
+    report_bytes.push(b'\n');
+    let artifacts = ReplayRefitArtifacts {
+        directory: output.to_path_buf(),
+        priors_path: output.join("priors.json"),
+        report_path: output.join("refit.json"),
+        priors_file_sha256: hex::encode(Sha256::digest(&priors_bytes)),
+        report_file_sha256: hex::encode(Sha256::digest(&report_bytes)),
+        version_id: report.version_id.clone(),
+    };
+    std::fs::DirBuilder::new().mode(0o700).create(output)?;
+    let directory = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(output)?;
+    let revalidate = || -> std::io::Result<()> {
+        let current = std::fs::symlink_metadata(output)?;
+        let opened = directory.metadata()?;
+        if !current.is_dir() || current.dev() != opened.dev() || current.ino() != opened.ino() {
+            return Err(std::io::Error::other(
+                "refit artifact directory identity changed",
+            ));
+        }
+        Ok(())
+    };
+    revalidate()?;
+    // A dangling active-config symlink or a case-insensitive path alias may
+    // resolve only now that the output exists. Compare the actual directory
+    // inode before creating priors.json, which would otherwise activate it.
+    match std::fs::metadata(incumbent_config_dir) {
+        Ok(active) => {
+            let opened = directory.metadata()?;
+            if active.dev() == opened.dev() && active.ino() == opened.ino() {
+                return Err(ReplayEvaluationError::InvalidEvaluation(
+                    "refit output aliases the active configuration directory; no candidate files were written".to_string(),
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    write_new_refit_file(&directory, c"priors.json", &priors_bytes)?;
+    write_new_refit_file(&directory, c"refit.json", &report_bytes)?;
+    directory.sync_all()?;
+    // Synchronize the new directory entry too; success means both complete
+    // files and their containing directory have been made durable.
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::File::open(parent)?.sync_all()?;
+    revalidate()?;
+    Ok(artifacts)
+}
+
+/// Resolve existing ancestors before appending an absent suffix. This preserves
+/// filesystem semantics for symlink ancestors and `..`, unlike normalizing the
+/// spelling first. An unresolved path error is a refusal, never permission to
+/// publish into a potentially active configuration location.
+#[cfg(unix)]
+fn prospective_refit_directory(path: &Path) -> std::io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut ancestor = absolute.as_path();
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                for component in suffix.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = ancestor.file_name() else {
+                    return Err(error);
+                };
+                let Some(parent) = ancestor.parent() else {
+                    return Err(error);
+                };
+                suffix.push(name.to_os_string());
+                ancestor = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn write_new_refit_file(
+    directory: &std::fs::File,
+    name: &std::ffi::CStr,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    // SAFETY: the directory descriptor and fixed, single-component C filename
+    // stay live throughout openat. O_EXCL and O_NOFOLLOW prohibit replacement;
+    // relative lookup stays bound to this private directory inode if it moves.
+    let descriptor = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a new descriptor; this File takes ownership once.
+    let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+#[cfg(not(unix))]
+pub fn write_refit_artifacts(
+    _output: &Path,
+    _report: &ReplayRefitReport,
+    _incumbent_config_dir: &Path,
+) -> Result<ReplayRefitArtifacts, ReplayEvaluationError> {
+    Err(ReplayEvaluationError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "private refit artifact publication requires a supported Unix platform",
+    )))
+}
+
+fn refit_birth_identities(
+    snapshot: &ReplaySnapshot,
+    labels: &ReviewLabels,
+    split: ReviewSplit,
+) -> Result<HashSet<(String, u64, u32)>, ReplayEvaluationError> {
+    validate_labels(snapshot, labels)?;
+    if labels.split != split {
+        return Err(ReplayEvaluationError::InvalidReview(format!(
+            "refit requires a {split:?} review for capture {}",
+            snapshot.name
+        )));
+    }
+    let boot_id = snapshot
+        .context
+        .boot_id
+        .as_deref()
+        .filter(|boot| !boot.trim().is_empty() && !matches!(*boot, "unknown" | "synthetic"))
+        .ok_or_else(|| {
+            ReplayEvaluationError::InvalidEvaluation(
+                "refit requires a recorded boot ID; weak identities cannot establish holdout separation"
+                    .to_string(),
+            )
+        })?;
+    let context = snapshot.scoring_context.as_ref().ok_or_else(|| {
+        ReplayEvaluationError::InvalidEvaluation(
+            "refit requires complete captured scoring observations".to_string(),
+        )
+    })?;
+    let mut births = HashSet::new();
+    for process in &snapshot.processes {
+        let invalid = || {
+            ReplayEvaluationError::InvalidEvaluation(format!(
+                "refit requires a full boot-bound identity matching the capture for PID {}",
+                process.pid.0
+            ))
+        };
+        let input = context.processes.get(&process.pid.0).ok_or_else(invalid)?;
+        let mut parts = process.start_id.0.split(':');
+        let (Some(boot), Some(start), Some(pid), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(invalid());
+        };
+        let started = start.parse::<u64>().map_err(|_| invalid())?;
+        let pid = pid.parse::<u32>().map_err(|_| invalid())?;
+        if boot != boot_id
+            || pid != process.pid.0
+            || input.identity.quality != pt_common::IdentityQuality::Full
+            || input.identity.pid != process.pid
+            || input.identity.start_id != process.start_id
+        {
+            return Err(invalid());
+        }
+        // Deliberately omit UID, command text and declared host_id. Exec, setuid,
+        // or editing a review's host name cannot turn one birth into two samples.
+        if !births.insert((boot.to_string(), started, pid)) {
+            return Err(ReplayEvaluationError::InvalidEvaluation(
+                "refit capture contains a duplicate process birth".to_string(),
+            ));
+        }
+    }
+    Ok(births)
+}
+
+fn validated_prior_mass(priors: &Priors) -> Result<f64, ReplayEvaluationError> {
+    // The same validator configuration loading applies, so an accepted
+    // candidate is one that `--config` can actually load.
+    pt_config::validate::validate_priors(priors).map_err(|error| {
+        ReplayEvaluationError::InvalidEvaluation(format!("invalid refit priors: {error}"))
+    })?;
+    if priors.schema_version != crate::config::CONFIG_SCHEMA_VERSION {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "refit priors must use the current configuration schema".to_string(),
+        ));
+    }
+    let probabilities = [
+        priors.classes.useful.prior_prob,
+        priors.classes.useful_bad.prior_prob,
+        priors.classes.abandoned.prior_prob,
+        priors.classes.zombie.prior_prob,
+    ];
+    if probabilities
+        .iter()
+        .any(|probability| !probability.is_finite() || *probability <= 0.0)
+        || (probabilities.iter().sum::<f64>() - 1.0).abs() > 1e-10
+    {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "refit requires four finite positive class priors summing to one".to_string(),
+        ));
+    }
+    Ok(priors.classes.abandoned.prior_prob + priors.classes.zombie.prior_prob)
+}
+
+fn priors_at_mass(priors: &Priors, mass: f64) -> Result<Priors, ReplayEvaluationError> {
+    let old_mass = validated_prior_mass(priors)?;
+    if mass == old_mass {
+        return Ok(priors.clone());
+    }
+    if !mass.is_finite() || !(0.0 < mass && mass < 1.0) {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "candidate prior mass must be finite and strictly between zero and one".to_string(),
+        ));
+    }
+    let other_mass = priors.classes.useful.prior_prob + priors.classes.useful_bad.prior_prob;
+    let mut candidate = priors.clone();
+    candidate.classes.abandoned.prior_prob *= mass / old_mass;
+    candidate.classes.zombie.prior_prob *= mass / old_mass;
+    candidate.classes.useful.prior_prob *= (1.0 - mass) / other_mass;
+    candidate.classes.useful_bad.prior_prob *= (1.0 - mass) / other_mass;
+    validated_prior_mass(&candidate)?;
+    Ok(candidate)
+}
+
+fn refit_safeguards(
+    report: &PairedEvaluationReport,
+    probability_threshold: f64,
+) -> PriorRefitSafeguards {
+    let mut result = PriorRefitSafeguards {
+        probability_threshold,
+        status_changes: 0,
+        protected_status_changes: 0,
+        protected_useful_status_changes: 0,
+        baseline_useful_at_or_above_threshold: 0,
+        candidate_useful_at_or_above_threshold: 0,
+        newly_high_scoring_useful: 0,
+        passed: false,
+    };
+    for process in &report.processes {
+        let status_changed = process.baseline_status != process.candidate_status;
+        result.status_changes += usize::from(status_changed);
+        let protection_changed = (process.baseline_status == ReplayScoreStatus::Protected)
+            != (process.candidate_status == ReplayScoreStatus::Protected);
+        result.protected_status_changes += usize::from(protection_changed);
+        if process.verdict != Some(ReviewVerdict::Useful) {
+            continue;
+        }
+        result.protected_useful_status_changes += usize::from(protection_changed);
+        let baseline_high = process
+            .baseline_probability
+            .is_some_and(|probability| probability >= probability_threshold);
+        let candidate_high = process
+            .candidate_probability
+            .is_some_and(|probability| probability >= probability_threshold);
+        result.baseline_useful_at_or_above_threshold += usize::from(baseline_high);
+        result.candidate_useful_at_or_above_threshold += usize::from(candidate_high);
+        result.newly_high_scoring_useful += usize::from(candidate_high && !baseline_high);
+    }
+    result.passed = result.status_changes == 0
+        && result.protected_status_changes == 0
+        && result.newly_high_scoring_useful == 0
+        && result.candidate_useful_at_or_above_threshold
+            <= result.baseline_useful_at_or_above_threshold;
+    result
+}
+
+fn require_refit_baseline_support(
+    report: &PairedEvaluationReport,
+    options: &PriorRefitOptions,
+    split: &str,
+) -> Result<(), ReplayEvaluationError> {
+    let count = |verdict| {
+        report
+            .processes
+            .iter()
+            .filter(|process| {
+                process.verdict == Some(verdict)
+                    && process.baseline_status == ReplayScoreStatus::Scored
+            })
+            .count()
+    };
+    let useful = count(ReviewVerdict::Useful);
+    let abandoned = count(ReviewVerdict::Abandoned);
+    if useful < options.min_labels_per_class || abandoned < options.min_labels_per_class {
+        return Err(ReplayEvaluationError::InvalidEvaluation(format!(
+            "refit {split} requires at least {} independently reviewed identities of each class scored by the incumbent; found {useful} useful and {abandoned} abandoned",
+            options.min_labels_per_class
+        )));
+    }
+    Ok(())
+}
+
+fn refit_comparison_reasons(
+    report: &PairedEvaluationReport,
+    safeguards: &PriorRefitSafeguards,
+    options: &PriorRefitOptions,
+) -> Vec<String> {
+    let mut reasons = Vec::new();
+    if report.coverage.paired_useful_count < options.min_labels_per_class
+        || report.coverage.paired_abandoned_count < options.min_labels_per_class
+        || report.paired_metrics.is_none()
+    {
+        reasons.push("insufficient paired class support for candidate comparison".to_string());
+    }
+    if safeguards.status_changes > 0 {
+        reasons.push(format!(
+            "candidate changed scoring coverage or status for {} recorded identities",
+            safeguards.status_changes
+        ));
+    }
+    if safeguards.protected_status_changes > 0 {
+        reasons.push(format!(
+            "candidate changed protection status for {} identities ({} reviewed useful)",
+            safeguards.protected_status_changes, safeguards.protected_useful_status_changes
+        ));
+    }
+    if safeguards.newly_high_scoring_useful > 0 {
+        reasons.push(format!(
+            "candidate newly placed {} reviewed useful identities at or above probability {:.3}",
+            safeguards.newly_high_scoring_useful, safeguards.probability_threshold
+        ));
+    }
+    reasons
+}
+
+fn refit_trial(
+    mass: f64,
+    report: &PairedEvaluationReport,
+    options: &PriorRefitOptions,
+) -> PriorRefitTrial {
+    let safeguards = refit_safeguards(report, options.probability_threshold);
+    let reasons = refit_comparison_reasons(report, &safeguards, options);
+    PriorRefitTrial {
+        prior_mass: mass,
+        configuration_sha256: report.candidate.configuration_sha256.clone(),
+        log_loss: report
+            .paired_metrics
+            .as_ref()
+            .map(|metrics| metrics.candidate.log_loss),
+        brier_score: report
+            .paired_metrics
+            .as_ref()
+            .map(|metrics| metrics.candidate.brier_score),
+        paired_count: report.coverage.paired_count,
+        eligible: reasons.is_empty() && safeguards.passed,
+        reasons,
+        safeguards,
+    }
+}
+
+/// Fit only P(abandoned or zombie), preserving the incumbent's within-group
+/// four-class ratios. Every candidate uses the production scorer on training
+/// data; the selected candidate is evaluated on holdout exactly once. All model
+/// inputs and the learned-verdict decay clock remain fixed for the whole search.
+///
+/// Captures must have disjoint, full boot-bound process identities. Labels must
+/// be independent reviews bound to those captures. This function writes no files
+/// and returns rejected candidates as well as improvements for honest reporting.
+pub fn refit_prior_mass(
+    training_snapshot: &ReplaySnapshot,
+    training_labels: &ReviewLabels,
+    holdout_snapshot: &ReplaySnapshot,
+    holdout_labels: &ReviewLabels,
+    incumbent: &Scorer,
+    policy: &Policy,
+    options: &PriorRefitOptions,
+) -> Result<PriorRefitReport, ReplayEvaluationError> {
+    options.validate()?;
+    let old_mass = validated_prior_mass(&incumbent.priors)?;
+    let training_births =
+        refit_birth_identities(training_snapshot, training_labels, ReviewSplit::Training)?;
+    let holdout_births =
+        refit_birth_identities(holdout_snapshot, holdout_labels, ReviewSplit::Holdout)?;
+    if training_labels.snapshot_sha256 == holdout_labels.snapshot_sha256 {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "refit training and holdout must not reuse the same capture".to_string(),
+        ));
+    }
+    if !training_births.is_disjoint(&holdout_births) {
+        return Err(ReplayEvaluationError::InvalidEvaluation(
+            "refit training and holdout censuses share a process incarnation".to_string(),
+        ));
+    }
+
+    let evaluated_at = Utc::now();
+    let incumbent = incumbent.clone().with_evaluation_time(evaluated_at);
+    let mut selected = incumbent.clone();
+    let mut selected_mass = old_mass;
+    let mut training = evaluate_pair_at(
+        training_snapshot,
+        training_labels,
+        &incumbent,
+        policy,
+        &incumbent,
+        policy,
+        evaluated_at,
+    )?;
+    require_refit_baseline_support(&training, options, "training")?;
+    let initial = refit_trial(old_mass, &training, options);
+    let mut best_loss = initial.log_loss.ok_or_else(|| {
+        ReplayEvaluationError::InvalidEvaluation(
+            "incumbent training probability metrics are unavailable".to_string(),
+        )
+    })?;
+    let mut training_search = vec![initial];
+
+    // Moving either group by this radius changes every member by at most the
+    // requested fraction, including when the useful group is the smaller one.
+    let other_mass =
+        incumbent.priors.classes.useful.prior_prob + incumbent.priors.classes.useful_bad.prior_prob;
+    let radius = options.max_change_fraction * old_mass.min(other_mass);
+    let midpoint = options.grid_points / 2;
+    for index in 0..options.grid_points {
+        let fraction = (index as f64 - midpoint as f64) / midpoint as f64;
+        let mass = old_mass + fraction * radius;
+        if mass == old_mass {
+            continue;
+        }
+        let mut candidate = incumbent.clone();
+        candidate.priors = priors_at_mass(&incumbent.priors, mass)?;
+        let comparison = evaluate_pair_at(
+            training_snapshot,
+            training_labels,
+            &incumbent,
+            policy,
+            &candidate,
+            policy,
+            evaluated_at,
+        )?;
+        let trial = refit_trial(mass, &comparison, options);
+        if trial.eligible {
+            if let Some(loss) = trial.log_loss {
+                // Retain the incumbent on numerical ties; a later tie is never
+                // broken using held-out labels or a second holdout evaluation.
+                if loss < best_loss - REFIT_LOSS_TOLERANCE {
+                    best_loss = loss;
+                    selected = candidate;
+                    selected_mass = mass;
+                    training = comparison;
+                }
+            }
+        }
+        training_search.push(trial);
+    }
+
+    let holdout = evaluate_pair_at(
+        holdout_snapshot,
+        holdout_labels,
+        &incumbent,
+        policy,
+        &selected,
+        policy,
+        evaluated_at,
+    )?;
+    require_refit_baseline_support(&holdout, options, "holdout")?;
+    let training_safeguards = refit_safeguards(&training, options.probability_threshold);
+    let holdout_safeguards = refit_safeguards(&holdout, options.probability_threshold);
+    let mut reasons = refit_comparison_reasons(&holdout, &holdout_safeguards, options);
+    let changed = selected_mass != old_mass;
+    let heldout_improved = holdout
+        .paired_metrics
+        .as_ref()
+        .is_some_and(|metrics| metrics.candidate_minus_baseline.log_loss < -REFIT_LOSS_TOLERANCE);
+    if !changed {
+        reasons.push(
+            "no eligible grid candidate improved training log loss; the incumbent is retained"
+                .to_string(),
+        );
+    } else if !heldout_improved {
+        reasons.push(
+            "the training-selected candidate did not strictly improve held-out log loss"
+                .to_string(),
+        );
+    }
+    let accepted = changed
+        && heldout_improved
+        && reasons.is_empty()
+        && training_safeguards.passed
+        && holdout_safeguards.passed;
+    let status = if accepted {
+        reasons.push(
+            "the training-selected candidate improved held-out log loss with unchanged coverage and no newly high-scoring reviewed useful identities; no model was activated"
+                .to_string(),
+        );
+        PriorRefitStatus::Improved
+    } else if changed {
+        PriorRefitStatus::Rejected
+    } else {
+        PriorRefitStatus::Unchanged
+    };
+    Ok(PriorRefitReport {
+        schema_version: REFIT_SCHEMA_VERSION.to_string(),
+        engine_version: env!("CARGO_PKG_VERSION"),
+        method: "bounded_binary_prior_mass_grid",
+        evaluated_at: evaluated_at.to_rfc3339(),
+        options: options.clone(),
+        status,
+        accepted,
+        reasons,
+        incumbent_prior_mass: old_mass,
+        candidate_prior_mass: selected_mass,
+        minimum_prior_mass: old_mass - radius,
+        maximum_prior_mass: old_mass + radius,
+        incumbent_configuration_sha256: training.baseline.configuration_sha256.clone(),
+        candidate_configuration_sha256: training.candidate.configuration_sha256.clone(),
+        incumbent_priors: incumbent.priors,
+        candidate_priors: selected.priors,
+        training_search,
+        training,
+        holdout,
+        training_safeguards,
+        holdout_safeguards,
+        limitations: vec![
+            "Binary labels fit only the total prior mass of abandoned or zombie. They do not identify all four classes, fit feature distributions, or implement full empirical-Bayes hyperparameter estimation."
+                .to_string(),
+            "Acceptance describes paired probabilities on this held-out capture, not final action decisions, a false-kill bound, fleet generalization, or an FDR guarantee."
+                .to_string(),
+            "All capture rows retain their status. Unknown labels and unscored identities remain outside probability losses; the reviewed sample may not represent the deployment population."
+                .to_string(),
+            "Boot-bound identities prevent reuse across these two captures. Independence of human judgments and exclusion from earlier learned verdicts, signatures, or previous fitting runs remain operator responsibilities."
+                .to_string(),
+            "The prior, policy, signatures, and decision memory are frozen at the reported evaluation time. Repeating the search using holdout feedback invalidates its role as unseen data."
+                .to_string(),
+            "Improvement requires more than 1e-12 log-loss reduction; numerical ties retain the incumbent. No configuration or process was changed by this computation."
+                .to_string(),
+        ],
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collect::cgroup::CgroupRole;
+    use crate::config::Priors;
+    use crate::decision::decision_store::{DecisionStore, Verdict};
+    use crate::inference::{Evidence, FastPathConfig};
+    use crate::mock_process::{MockProcessBuilder, MockScanBuilder};
+    use crate::replay::{
+        record_snapshot, DeepSignalRecord, ReplayProcessInputs, ReplayScoringContext,
+    };
+    use crate::supervision::signature::{SignatureDatabase, SupervisorSignature};
+    use crate::supervision::SupervisorCategory;
+    use pt_common::{IdentityQuality, ProcessIdentity, StartId};
+    use std::collections::{BTreeSet, HashMap};
+    use std::path::PathBuf;
+
+    fn scorer() -> Scorer {
+        Scorer::new(
+            Priors::default(),
+            DecisionStore::default(),
+            SignatureDatabase::new(),
+            FastPathConfig::disabled(),
+        )
+    }
+
+    fn policy() -> Policy {
+        let mut policy = Policy::default();
+        policy.guardrails.min_process_age_seconds = 0;
+        policy.guardrails.builtin_protection = false;
+        policy.guardrails.protected_users.clear();
+        policy.guardrails.protected_patterns.clear();
+        policy.guardrails.never_kill_pid.clear();
+        policy.guardrails.never_kill_ppid.clear();
+        policy
+    }
+
+    /// Synthetic observations exercise evaluator contracts only, not fleet quality.
+    fn snapshot(count: u32) -> ReplaySnapshot {
+        snapshot_from(count, 100)
+    }
+
+    fn snapshot_from(count: u32, first_pid: u32) -> ReplaySnapshot {
+        let scorer = scorer();
+        let processes = (first_pid..first_pid + count)
+            .map(|pid| {
+                MockProcessBuilder::new()
+                    .pid(pid)
+                    .ppid(7)
+                    .pgid(pid)
+                    .sid(pid)
+                    .uid(1000)
+                    .user("alice")
+                    .comm("worker")
+                    .cmd("worker --job")
+                    .elapsed_secs(7200)
+                    .build()
+            })
+            .collect::<Vec<_>>();
+        let scan = MockScanBuilder::new()
+            .platform(std::env::consts::OS)
+            .with_processes(processes)
+            .build();
+        let mut snapshot = record_snapshot(&scan, Some("evaluation-contract-fixture")).unwrap();
+        let inputs = snapshot
+            .processes
+            .iter()
+            .map(|process| {
+                let observations = scorer.recorded_observations(process, None);
+                #[cfg(target_os = "linux")]
+                let observations = {
+                    let mut observations = observations;
+                    observations.provenance = Some(crate::scoring::derive_provenance_adjustment(
+                        process.pid.0,
+                        &crate::scoring::ProvenanceInferenceBundle {
+                            resource_graph: crate::collect::SharedResourceGraph::default(),
+                            lineages: HashMap::new(),
+                            children: HashMap::new(),
+                            ..Default::default()
+                        },
+                    ));
+                    observations
+                };
+                (
+                    process.pid.0,
+                    ReplayProcessInputs {
+                        identity: ProcessIdentity::full(
+                            process.pid.0,
+                            process.start_id.clone(),
+                            process.uid,
+                            process.pgid,
+                            process.sid,
+                            IdentityQuality::Full,
+                        ),
+                        cgroup_role: Some(CgroupRole::LoginSession),
+                        observations: Some(observations),
+                        unavailable_reason: None,
+                    },
+                )
+            })
+            .collect();
+        snapshot.scoring_context = Some(ReplayScoringContext {
+            schema_version: 1,
+            platform: std::env::consts::OS.to_string(),
+            requested_window_ms: 0,
+            invoker_chain: BTreeSet::new(),
+            processes: inputs,
+        });
+        snapshot
+    }
+
+    fn snapshot_with_boot(count: u32, boot_id: &str) -> ReplaySnapshot {
+        let scorer = scorer();
+        let processes = (100..100 + count)
+            .map(|pid| {
+                MockProcessBuilder::new()
+                    .pid(pid)
+                    .start_id(StartId::from_linux(boot_id, 1234567890, pid))
+                    .ppid(7)
+                    .pgid(pid)
+                    .sid(pid)
+                    .uid(1000)
+                    .user("alice")
+                    .comm("worker")
+                    .cmd("worker --job")
+                    .elapsed_secs(7200)
+                    .build()
+            })
+            .collect::<Vec<_>>();
+        let scan = MockScanBuilder::new()
+            .platform(std::env::consts::OS)
+            .boot_id(boot_id)
+            .with_processes(processes)
+            .build();
+        let mut snapshot = record_snapshot(&scan, Some("evaluation-contract-fixture")).unwrap();
+        let inputs = snapshot
+            .processes
+            .iter()
+            .map(|process| {
+                let observations = scorer.recorded_observations(process, None);
+                #[cfg(target_os = "linux")]
+                let observations = {
+                    let mut observations = observations;
+                    observations.provenance = Some(crate::scoring::derive_provenance_adjustment(
+                        process.pid.0,
+                        &crate::scoring::ProvenanceInferenceBundle {
+                            resource_graph: crate::collect::SharedResourceGraph::default(),
+                            lineages: HashMap::new(),
+                            children: HashMap::new(),
+                            ..Default::default()
+                        },
+                    ));
+                    observations
+                };
+                (
+                    process.pid.0,
+                    ReplayProcessInputs {
+                        identity: ProcessIdentity::full(
+                            process.pid.0,
+                            process.start_id.clone(),
+                            process.uid,
+                            process.pgid,
+                            process.sid,
+                            IdentityQuality::Full,
+                        ),
+                        cgroup_role: Some(CgroupRole::LoginSession),
+                        observations: Some(observations),
+                        unavailable_reason: None,
+                    },
+                )
+            })
+            .collect();
+        snapshot.scoring_context = Some(ReplayScoringContext {
+            schema_version: 1,
+            platform: std::env::consts::OS.to_string(),
+            requested_window_ms: 0,
+            invoker_chain: BTreeSet::new(),
+            processes: inputs,
+        });
+        snapshot
+    }
+
+    fn review(row: &mut ProcessReview, verdict: ReviewVerdict) {
+        row.verdict = Some(verdict);
+        row.reviewer = Some("contract-test-reviewer".to_string());
+        row.reviewed_at = Some("2026-11-09T00:00:00Z".to_string());
+        row.rationale = Some("Synthetic label for evaluator contract arithmetic only".to_string());
+    }
+
+    fn balanced_labels(snapshot: &ReplaySnapshot) -> ReviewLabels {
+        let mut labels =
+            make_review_template(snapshot, "contract-host", ReviewSplit::Holdout).unwrap();
+        for (index, process) in labels.processes.iter_mut().enumerate() {
+            review(
+                process,
+                if index % 2 == 0 {
+                    ReviewVerdict::Useful
+                } else {
+                    ReviewVerdict::Abandoned
+                },
+            );
+        }
+        labels
+    }
+
+    fn refit_labels(
+        snapshot: &ReplaySnapshot,
+        split: ReviewSplit,
+        abandoned: usize,
+        useful: usize,
+    ) -> ReviewLabels {
+        let mut labels = make_review_template(snapshot, "refit-contract-host", split).unwrap();
+        for (index, process) in labels.processes.iter_mut().enumerate() {
+            if index < abandoned + useful {
+                review(
+                    process,
+                    if index < abandoned {
+                        ReviewVerdict::Abandoned
+                    } else {
+                        ReviewVerdict::Useful
+                    },
+                );
+            }
+        }
+        labels
+    }
+
+    // Equal likelihoods make the expected holdout loss independently computable
+    // from the class-prior mass; production replay still performs both scorings.
+    fn refit_scorer() -> Scorer {
+        let mut model = scorer();
+        let common = model.priors.classes.useful.clone();
+        for (class, probability) in [
+            (&mut model.priors.classes.useful, 0.7),
+            (&mut model.priors.classes.useful_bad, 0.05),
+            (&mut model.priors.classes.abandoned, 0.2),
+            (&mut model.priors.classes.zombie, 0.05),
+        ] {
+            *class = common.clone();
+            class.prior_prob = probability;
+        }
+        model.priors.state_flags = None;
+        model.priors.command_categories = None;
+        model
+    }
+
+    fn bounded_refit_labels(
+        snapshot: &ReplaySnapshot,
+        split: ReviewSplit,
+        useful_count: usize,
+    ) -> ReviewLabels {
+        let mut labels = make_review_template(snapshot, "declared-cohort", split).unwrap();
+        for (index, process) in labels.processes.iter_mut().enumerate() {
+            review(
+                process,
+                if index < useful_count {
+                    ReviewVerdict::Useful
+                } else {
+                    ReviewVerdict::Abandoned
+                },
+            );
+        }
+        labels
+    }
+
+    /// Equal feature likelihoods give the independent arithmetic oracle P=q.
+    fn neutral_refit_scorer(mass: f64) -> Scorer {
+        let mut model = scorer();
+        let params = model.priors.classes.useful.clone();
+        for (class, probability) in [
+            (&mut model.priors.classes.useful, 0.75 * (1.0 - mass)),
+            (&mut model.priors.classes.useful_bad, 0.25 * (1.0 - mass)),
+            (&mut model.priors.classes.abandoned, 0.75 * mass),
+            (&mut model.priors.classes.zombie, 0.25 * mass),
+        ] {
+            *class = params.clone();
+            class.prior_prob = probability;
+        }
+        model.priors.state_flags = None;
+        model.priors.command_categories = None;
+        model
+    }
+
+    fn evidence_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "pt-replay-evaluation-{name}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        eprintln!("retained replay evaluation evidence: {}", path.display());
+        path
+    }
+
+    #[test]
+    fn review_template_preserves_every_identity_without_inventing_labels() {
+        let snapshot = snapshot(3);
+        let labels =
+            make_review_template(&snapshot, "declared-host", ReviewSplit::Training).unwrap();
+        assert_eq!(labels.processes.len(), snapshot.processes.len());
+        assert_eq!(labels.host_id, "declared-host");
+        assert_eq!(labels.split, ReviewSplit::Training);
+        assert_eq!(labels.snapshot_sha256.len(), 64);
+        for (review, recorded) in labels.processes.iter().zip(&snapshot.processes) {
+            assert!(review.matches_record(recorded));
+            assert!(review.verdict.is_none());
+            assert!(review.reviewer.is_none());
+            assert!(review.reviewed_at.is_none());
+            assert!(review.rationale.is_none());
+        }
+        let model = scorer();
+        let report =
+            evaluate_pair(&snapshot, &labels, &model, &policy(), &model, &policy()).unwrap();
+        assert_eq!(report.coverage.population_size, 3);
+        assert_eq!(report.coverage.unlabeled_count, 3);
+        assert_eq!(report.coverage.reviewed_count, 0);
+        assert!(report.paired_metrics.is_none());
+        assert!(report.metrics_unavailable_reason.is_some());
+        assert!(report.processes.iter().all(|row| !row.paired_sample));
+    }
+
+    #[test]
+    fn capture_binding_is_canonical_and_covers_observations_not_just_pids() {
+        let mut snapshot = snapshot(2);
+        snapshot.deep_signals = HashMap::from([
+            (
+                100,
+                DeepSignalRecord {
+                    net_active: Some(true),
+                    io_active: None,
+                },
+            ),
+            (
+                101,
+                DeepSignalRecord {
+                    net_active: None,
+                    io_active: Some(false),
+                },
+            ),
+        ]);
+        let labels = balanced_labels(&snapshot);
+        let mut reordered: ReplaySnapshot =
+            serde_json::from_slice(&serde_json::to_vec_pretty(&snapshot).unwrap()).unwrap();
+        reordered.deep_signals = [101, 100]
+            .into_iter()
+            .map(|pid| (pid, snapshot.deep_signals[&pid].clone()))
+            .collect();
+        assert_eq!(
+            canonical_sha256(&snapshot).unwrap(),
+            canonical_sha256(&reordered).unwrap()
+        );
+        assert!(validate_labels(&reordered, &labels).is_ok());
+
+        reordered.processes[0].cpu_percent = 51.0;
+        assert!(matches!(
+            validate_labels(&reordered, &labels),
+            Err(ReplayEvaluationError::InvalidReview(_))
+        ));
+        let mut changed = snapshot.clone();
+        changed
+            .scoring_context
+            .as_mut()
+            .unwrap()
+            .invoker_chain
+            .insert(100);
+        assert!(validate_labels(&changed, &labels).is_err());
+        let mut changed = snapshot;
+        changed.context.recorded_at = "2026-01-01T00:00:00Z".to_string();
+        assert!(validate_labels(&changed, &labels).is_err());
+    }
+
+    #[test]
+    fn review_rejects_missing_extra_duplicate_and_changed_identity_rows() {
+        let snapshot = snapshot(2);
+        let labels = balanced_labels(&snapshot);
+        let reject = |changed: ReviewLabels| {
+            assert!(matches!(
+                validate_labels(&snapshot, &changed),
+                Err(ReplayEvaluationError::InvalidReview(_))
+            ));
+        };
+
+        let mut changed = labels.clone();
+        changed.processes.pop();
+        reject(changed);
+        let mut changed = labels.clone();
+        let mut extra = changed.processes[0].clone();
+        extra.pid = 999;
+        changed.processes.push(extra);
+        reject(changed);
+        let mut changed = labels.clone();
+        changed.processes[1] = changed.processes[0].clone();
+        reject(changed);
+        for field in ["pid", "start_id", "uid", "pgid", "sid", "comm", "cmd"] {
+            let mut changed = labels.clone();
+            let row = &mut changed.processes[0];
+            match field {
+                "pid" => row.pid += 500,
+                "start_id" => row.start_id.push_str("-reused"),
+                "uid" => row.uid += 1,
+                "pgid" => row.pgid = None,
+                "sid" => row.sid = None,
+                "comm" => row.comm.push_str("-edited"),
+                "cmd" => row.cmd.push_str(" --edited"),
+                _ => unreachable!(),
+            }
+            reject(changed);
+        }
+        let mut reordered = labels;
+        reordered.processes.reverse();
+        assert!(validate_labels(&snapshot, &reordered).is_ok());
+    }
+
+    #[test]
+    fn reviewed_verdict_requires_complete_provenance_and_explicit_nullable_keys() {
+        let snapshot = snapshot(1);
+        let labels = balanced_labels(&snapshot);
+        for field in ["reviewer", "reviewed_at", "rationale"] {
+            let mut changed = labels.clone();
+            let row = &mut changed.processes[0];
+            match field {
+                "reviewer" => row.reviewer = Some("  ".to_string()),
+                "reviewed_at" => row.reviewed_at = Some("yesterday".to_string()),
+                "rationale" => row.rationale = None,
+                _ => unreachable!(),
+            }
+            assert!(changed.validate_structure().is_err());
+        }
+        let mut changed = labels.clone();
+        changed.processes[0].verdict = None;
+        assert!(changed.validate_structure().is_err());
+        let serialized = serde_json::to_value(&labels).unwrap();
+        for field in [
+            "pgid",
+            "sid",
+            "verdict",
+            "reviewer",
+            "reviewed_at",
+            "rationale",
+        ] {
+            let mut incomplete = serialized.clone();
+            incomplete["processes"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(
+                serde_json::from_value::<ReviewLabels>(incomplete).is_err(),
+                "{field}"
+            );
+        }
+        let mut unsupported = serialized;
+        unsupported["processes"][0]["verdict"] = serde_json::json!("review_ok");
+        assert!(serde_json::from_value::<ReviewLabels>(unsupported).is_err());
+    }
+
+    #[test]
+    fn private_review_persistence_roundtrips_and_refuses_existing_destinations() {
+        let dir = evidence_dir("private-save");
+        let path = dir.join("review.json");
+        let labels = make_review_template(&snapshot(2), "host", ReviewSplit::Holdout).unwrap();
+        labels.save_new_private(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let restored = read_review_labels(&path).unwrap();
+        assert_eq!(restored.snapshot_sha256, labels.snapshot_sha256);
+        assert_eq!(restored.processes.len(), 2);
+        assert!(matches!(
+            labels.save_new_private(&path),
+            Err(ReplayEvaluationError::Io(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+            let link = dir.join("review-link.json");
+            symlink(&path, &link).unwrap();
+            assert!(labels.save_new_private(&link).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn paired_losses_use_known_probabilities_and_preserve_minimum_support() {
+        let baseline = (0..10)
+            .map(|index| CalibrationData {
+                predicted: 0.5,
+                actual: index < 5,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let candidate = baseline
+            .iter()
+            .map(|datum| CalibrationData {
+                predicted: if datum.actual { 0.8 } else { 0.2 },
+                ..datum.clone()
+            })
+            .collect::<Vec<_>>();
+        let metrics = paired_probability_metrics(&baseline, &candidate).unwrap();
+        assert_eq!(metrics.sample_count, 10);
+        assert_eq!((metrics.useful_count, metrics.abandoned_count), (5, 5));
+        assert!((metrics.baseline.brier_score - 0.25).abs() < 1e-12);
+        assert!((metrics.candidate.brier_score - 0.04).abs() < 1e-12);
+        assert!((metrics.candidate_minus_baseline.brier_score + 0.21).abs() < 1e-12);
+        assert!((metrics.baseline.log_loss - 2.0_f64.ln()).abs() < 1e-12);
+        assert!((metrics.candidate.log_loss + 0.8_f64.ln()).abs() < 1e-12);
+        assert!((metrics.baseline.auc_roc - 0.5).abs() < 1e-12);
+        assert!((metrics.candidate.auc_roc - 1.0).abs() < 1e-12);
+        assert_eq!(
+            metrics
+                .baseline
+                .curve
+                .bins
+                .iter()
+                .map(|bin| bin.count)
+                .sum::<usize>(),
+            10
+        );
+        assert!(matches!(
+            paired_probability_metrics(&baseline[..9], &candidate[..9]),
+            Err(ReplayEvaluationError::Calibration(
+                CalibrationError::InsufficientData { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn suspicion_ranking_retains_unknowns_and_counts_missed_reviewed_positives() {
+        use ReviewVerdict::{Abandoned, Useful};
+        let rows = [
+            (3, Some(0.8), Some(Useful)),
+            (2, Some(0.8), Some(Abandoned)),
+            (1, Some(0.9), None),
+            (5, None, Some(Abandoned)),
+        ];
+        let top = rank_scores(rows.into_iter(), 2);
+        assert_eq!(top.pids, [1, 2]);
+        assert_eq!((top.abandoned, top.useful, top.unlabeled), (1, 0, 1));
+        assert_eq!(top.precision, None);
+        assert_eq!(top.precision_bounds, Some([0.5, 1.0]));
+        assert_eq!(top.reviewed_recall, Some(0.5));
+        assert_eq!(rank_scores(rows.into_iter().rev(), 2).pids, top.pids);
+
+        let complete = rank_scores(rows.into_iter().filter(|row| row.2.is_some()), 10);
+        assert_eq!(complete.pids, [2, 3]);
+        assert_eq!(complete.precision, Some(0.5));
+        assert_eq!(complete.precision_bounds, Some([0.5, 0.5]));
+        assert_eq!(complete.reviewed_recall, Some(0.5));
+
+        let unscored = rank_scores([(5, None, Some(Abandoned))].into_iter(), 1);
+        assert!(unscored.pids.is_empty());
+        assert!(unscored.precision_bounds.is_none());
+        assert_eq!(unscored.reviewed_recall, Some(0.0));
+        let no_positives = rank_scores([(3, Some(0.8), Some(Useful))].into_iter(), 1);
+        assert_eq!(no_positives.precision, Some(0.0));
+        assert!(no_positives.reviewed_recall.is_none());
+    }
+
+    #[test]
+    fn policy_coverage_loss_never_turns_missing_reviewed_processes_into_negatives() {
+        let mut snapshot = snapshot(12);
+        let unavailable = snapshot
+            .scoring_context
+            .as_mut()
+            .unwrap()
+            .processes
+            .get_mut(&110)
+            .unwrap();
+        unavailable.cgroup_role = None;
+        unavailable.observations = None;
+        unavailable.unavailable_reason = Some("captured identity was unavailable".to_string());
+        let mut labels = balanced_labels(&snapshot);
+        labels.processes[11] = ProcessReview::unreviewed(&snapshot.processes[11]);
+        let model = scorer();
+        let baseline_policy = policy();
+        let mut candidate_policy = policy();
+        candidate_policy.guardrails.never_kill_pid.push(100);
+        let report = evaluate_pair(
+            &snapshot,
+            &labels,
+            &model,
+            &baseline_policy,
+            &model,
+            &candidate_policy,
+        )
+        .unwrap();
+        assert_eq!(report.processes.len(), 12);
+        assert_eq!(report.coverage.population_size, 12);
+        assert_eq!(report.coverage.reviewed_count, 11);
+        assert_eq!(report.coverage.unlabeled_count, 1);
+        assert_eq!(report.coverage.paired_count, 9);
+        assert_eq!(report.coverage.baseline_only_count, 1);
+        assert_eq!(report.coverage.neither_scored_count, 1);
+        assert_eq!(report.baseline.scored_count, 11);
+        assert_eq!(report.candidate.scored_count, 10);
+        assert_eq!(report.baseline.reviewed_scored_count, 10);
+        assert_eq!(report.candidate.reviewed_scored_count, 9);
+        assert_eq!(
+            report.processes[0].candidate_status,
+            ReplayScoreStatus::Protected
+        );
+        assert!(!report.processes[0].paired_sample);
+        assert_eq!(
+            report.processes[10].baseline_status,
+            ReplayScoreStatus::Unavailable
+        );
+        assert!(report.paired_metrics.is_none());
+        assert!(report.warnings[0].starts_with("Candidate coverage dropped:"));
+
+        candidate_policy.guardrails.min_process_age_seconds = u64::MAX;
+        let dropped = evaluate_pair(
+            &snapshot,
+            &labels,
+            &model,
+            &baseline_policy,
+            &model,
+            &candidate_policy,
+        )
+        .unwrap();
+        assert_eq!(dropped.coverage.paired_count, 0);
+        assert_eq!(dropped.coverage.baseline_only_count, 10);
+        assert_eq!(dropped.processes.len(), 12);
+        assert!(dropped.paired_metrics.is_none());
+    }
+
+    #[test]
+    fn one_class_cannot_claim_calibration_despite_ten_reviewed_samples() {
+        let snapshot = snapshot(10);
+        let mut labels = balanced_labels(&snapshot);
+        for row in &mut labels.processes {
+            review(row, ReviewVerdict::Useful);
+        }
+        let model = scorer();
+        let report =
+            evaluate_pair(&snapshot, &labels, &model, &policy(), &model, &policy()).unwrap();
+        assert_eq!(report.coverage.paired_count, 10);
+        assert_eq!(report.coverage.paired_abandoned_count, 0);
+        assert!(report.paired_metrics.is_none());
+        assert!(report
+            .metrics_unavailable_reason
+            .unwrap()
+            .contains("10 useful and 0 abandoned"));
+    }
+
+    #[test]
+    fn same_loaded_models_use_one_decay_clock_and_have_exactly_equal_predictions() {
+        let snapshot = snapshot(10);
+        let labels = balanced_labels(&snapshot);
+        let mut model = scorer();
+        for _ in 0..10 {
+            model
+                .decisions
+                .record("worker", "worker --job", Verdict::Kill);
+        }
+        let now = Utc::now();
+        let early = model
+            .clone()
+            .with_evaluation_time(now - chrono::Duration::days(1));
+        let late = model.with_evaluation_time(now + chrono::Duration::days(1800));
+        let process = &snapshot.processes[0];
+        let observations = snapshot.scoring_context.as_ref().unwrap().processes[&process.pid.0]
+            .observations
+            .as_ref()
+            .unwrap();
+        let early_count = early
+            .score_recorded(
+                process,
+                Evidence::from_snapshot(process),
+                observations.clone(),
+            )
+            .unwrap()
+            .learned_prior
+            .unwrap()
+            .effective_sample_count;
+        let late_count = late
+            .score_recorded(
+                process,
+                Evidence::from_snapshot(process),
+                observations.clone(),
+            )
+            .unwrap()
+            .learned_prior
+            .unwrap()
+            .effective_sample_count;
+        assert!(early_count > late_count);
+
+        let report =
+            evaluate_pair(&snapshot, &labels, &early, &policy(), &late, &policy()).unwrap();
+        assert_eq!(
+            report.baseline.configuration_sha256,
+            report.candidate.configuration_sha256
+        );
+        assert_eq!(report.evaluated_at, report.baseline.evaluated_at);
+        assert_eq!(report.evaluated_at, report.candidate.evaluated_at);
+        for row in &report.processes {
+            assert!(row.paired_sample);
+            assert_eq!(row.baseline_probability, row.candidate_probability);
+        }
+        let metrics = report.paired_metrics.unwrap();
+        assert_eq!(metrics.candidate_minus_baseline.brier_score, 0.0);
+        assert_eq!(metrics.candidate_minus_baseline.log_loss, 0.0);
+        assert_eq!(metrics.candidate_minus_baseline.ece, 0.0);
+    }
+
+    #[test]
+    fn refit_changes_only_binary_mass_and_measures_the_holdout_through_shared_scoring() {
+        let training = snapshot_from(25, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(20, 200);
+        let holdout_labels = refit_labels(&holdout, ReviewSplit::Holdout, 15, 5);
+        let model = refit_scorer();
+        let policy = policy();
+        let fingerprint = configuration_fingerprint(&model, &policy).unwrap();
+        let report = refit_and_evaluate(
+            &training,
+            &training_labels,
+            &holdout,
+            &holdout_labels,
+            &model,
+            &policy,
+            &ReplayRefitConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.training.population_size, 25);
+        assert_eq!(report.training.reviewed_count, 20);
+        assert_eq!(report.training.unlabeled_count, 5);
+        assert_eq!(report.empirical_bayes.snapshot_before.observation_count, 20);
+        assert_eq!(report.version_id.len(), 64);
+        let expected = 0.65 / 2.2;
+        assert!((report.incumbent_abandonment_prior - 0.25).abs() < 1e-12);
+        assert!((report.candidate_abandonment_prior - expected).abs() < 1e-12);
+        let fitted = &report.candidate_priors.classes;
+        assert!((fitted.abandoned.prior_prob / fitted.zombie.prior_prob - 4.0).abs() < 1e-12);
+        assert!((fitted.useful.prior_prob / fitted.useful_bad.prior_prob - 14.0).abs() < 1e-12);
+        assert!(
+            (fitted.useful.prior_prob
+                + fitted.useful_bad.prior_prob
+                + fitted.abandoned.prior_prob
+                + fitted.zombie.prior_prob
+                - 1.0)
+                .abs()
+                < 1e-12
+        );
+        let mut without_prior_changes = report.candidate_priors.clone();
+        without_prior_changes.classes.useful.prior_prob = model.priors.classes.useful.prior_prob;
+        without_prior_changes.classes.useful_bad.prior_prob =
+            model.priors.classes.useful_bad.prior_prob;
+        without_prior_changes.classes.abandoned.prior_prob =
+            model.priors.classes.abandoned.prior_prob;
+        without_prior_changes.classes.zombie.prior_prob = model.priors.classes.zombie.prior_prob;
+        assert_eq!(
+            serde_json::to_value(&without_prior_changes).unwrap(),
+            serde_json::to_value(&model.priors).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&report.incumbent_priors).unwrap(),
+            serde_json::to_value(&model.priors).unwrap()
+        );
+        assert_eq!(
+            configuration_fingerprint(&model, &policy).unwrap(),
+            fingerprint
+        );
+        let metrics = report.holdout.paired_metrics.as_ref().unwrap();
+        let log_loss =
+            |probability: f64| -0.75 * probability.ln() - 0.25 * (1.0 - probability).ln();
+        assert!((metrics.baseline.log_loss - log_loss(0.25)).abs() < 1e-10);
+        assert!((metrics.candidate.log_loss - log_loss(expected)).abs() < 1e-10);
+        assert_eq!(
+            report.comparison_outcome,
+            RefitComparisonOutcome::LowerPairedLogLoss
+        );
+        assert_eq!(report.holdout.coverage.paired_count, 20);
+        assert_eq!(
+            report.holdout.baseline.evaluated_at,
+            report.holdout.candidate.evaluated_at
+        );
+    }
+
+    #[test]
+    fn refit_does_not_train_on_holdout_labels_and_reports_a_real_loss() {
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(20, 200);
+        let useful_holdout = refit_labels(&holdout, ReviewSplit::Holdout, 5, 15);
+        let abandoned_holdout = refit_labels(&holdout, ReviewSplit::Holdout, 15, 5);
+        let model = refit_scorer();
+        let fit = |labels: &ReviewLabels| {
+            refit_and_evaluate(
+                &training,
+                &training_labels,
+                &holdout,
+                labels,
+                &model,
+                &policy(),
+                &ReplayRefitConfig::default(),
+            )
+            .unwrap()
+        };
+        let lost = fit(&useful_holdout);
+        let won = fit(&abandoned_holdout);
+        assert_eq!(lost.version_id, won.version_id);
+        assert_eq!(lost.candidate_priors_sha256, won.candidate_priors_sha256);
+        assert_eq!(
+            serde_json::to_value(&lost.candidate_priors).unwrap(),
+            serde_json::to_value(&won.candidate_priors).unwrap()
+        );
+        assert_ne!(lost.holdout.labels_sha256, won.holdout.labels_sha256);
+        assert_eq!(
+            lost.comparison_outcome,
+            RefitComparisonOutcome::HigherPairedLogLoss
+        );
+        assert!(
+            lost.holdout
+                .paired_metrics
+                .unwrap()
+                .candidate_minus_baseline
+                .log_loss
+                > 0.0
+        );
+        assert_eq!(
+            won.comparison_outcome,
+            RefitComparisonOutcome::LowerPairedLogLoss
+        );
+    }
+
+    #[test]
+    fn refit_refuses_capture_reuse_incarnation_overlap_and_malformed_reviews() {
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(20, 200);
+        let holdout_labels = refit_labels(&holdout, ReviewSplit::Holdout, 10, 10);
+        let model = refit_scorer();
+        let reject = |train: &ReviewLabels, capture: &ReplaySnapshot, labels: &ReviewLabels| {
+            assert!(refit_and_evaluate(
+                &training,
+                train,
+                capture,
+                labels,
+                &model,
+                &policy(),
+                &ReplayRefitConfig::default(),
+            )
+            .is_err());
+        };
+        let reused = refit_labels(&training, ReviewSplit::Holdout, 10, 10);
+        reject(&training_labels, &training, &reused);
+        let mut renamed = training.clone();
+        renamed.name.push_str("-a-different-file");
+        let mut overlapping = refit_labels(&renamed, ReviewSplit::Holdout, 10, 10);
+        overlapping.host_id = "a-different-declared-host".to_string();
+        reject(&training_labels, &renamed, &overlapping);
+
+        let mut wrong_split = training_labels.clone();
+        wrong_split.split = ReviewSplit::Holdout;
+        reject(&wrong_split, &holdout, &holdout_labels);
+        let mut wrong_split = holdout_labels.clone();
+        wrong_split.split = ReviewSplit::Training;
+        reject(&training_labels, &holdout, &wrong_split);
+        let mut corrupt = holdout.clone();
+        corrupt.processes[0].cpu_percent += 1.0;
+        reject(&training_labels, &corrupt, &holdout_labels);
+        let mut missing_provenance = training_labels.clone();
+        missing_provenance.processes[0].reviewer = None;
+        reject(&missing_provenance, &holdout, &holdout_labels);
+        let mut unknown_verdict = serde_json::to_value(&training_labels).unwrap();
+        unknown_verdict["processes"][0]["verdict"] = serde_json::json!("unreviewed_guess");
+        assert!(serde_json::from_value::<ReviewLabels>(unknown_verdict).is_err());
+    }
+
+    #[test]
+    fn refit_unknowns_do_not_satisfy_class_or_total_support() {
+        let training = snapshot_from(25, 100);
+        let holdout = snapshot_from(20, 200);
+        let model = refit_scorer();
+        for (training_labels, holdout_labels) in [
+            (
+                refit_labels(&training, ReviewSplit::Training, 4, 16),
+                refit_labels(&holdout, ReviewSplit::Holdout, 10, 10),
+            ),
+            (
+                refit_labels(&training, ReviewSplit::Training, 5, 14),
+                refit_labels(&holdout, ReviewSplit::Holdout, 10, 10),
+            ),
+            (
+                refit_labels(&training, ReviewSplit::Training, 0, 0),
+                refit_labels(&holdout, ReviewSplit::Holdout, 10, 10),
+            ),
+            (
+                refit_labels(&training, ReviewSplit::Training, 15, 5),
+                refit_labels(&holdout, ReviewSplit::Holdout, 4, 16),
+            ),
+        ] {
+            let error = refit_and_evaluate(
+                &training,
+                &training_labels,
+                &holdout,
+                &holdout_labels,
+                &model,
+                &policy(),
+                &ReplayRefitConfig::default(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("unknown verdicts do not count"));
+        }
+    }
+
+    #[test]
+    fn refit_retains_unscored_holdout_coverage_without_claiming_improvement() {
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let mut holdout = snapshot_from(10, 200);
+        let unavailable = holdout
+            .scoring_context
+            .as_mut()
+            .unwrap()
+            .processes
+            .get_mut(&200)
+            .unwrap();
+        unavailable.cgroup_role = None;
+        unavailable.observations = None;
+        unavailable.unavailable_reason =
+            Some("capture did not obtain an identity-bound sample".to_string());
+        let labels = refit_labels(&holdout, ReviewSplit::Holdout, 5, 5);
+        let report = refit_and_evaluate(
+            &training,
+            &training_labels,
+            &holdout,
+            &labels,
+            &refit_scorer(),
+            &policy(),
+            &ReplayRefitConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            report.comparison_outcome,
+            RefitComparisonOutcome::InsufficientPairedSupport
+        );
+        assert_eq!(report.holdout.coverage.reviewed_count, 10);
+        assert_eq!(report.holdout.coverage.paired_count, 9);
+        assert_eq!(report.holdout.coverage.neither_scored_count, 1);
+        assert_eq!(report.holdout.coverage.paired_abandoned_count, 4);
+        assert!(report.holdout.paired_metrics.is_none());
+        assert!(report.holdout.metrics_unavailable_reason.is_some());
+    }
+
+    #[test]
+    fn refit_rejects_invalid_controls_and_zero_group_prior_mass() {
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(10, 200);
+        let holdout_labels = refit_labels(&holdout, ReviewSplit::Holdout, 5, 5);
+        for invalid in 0..7 {
+            let mut config = ReplayRefitConfig::default();
+            match invalid {
+                0 => config.prior_strength = 0.0,
+                1 => config.prior_strength = f64::INFINITY,
+                2 => config.empirical_bayes.learning_rate = f64::NAN,
+                3 => config.empirical_bayes.learning_rate = -1.0,
+                4 => config.empirical_bayes.max_change_fraction = f64::NAN,
+                5 => config.empirical_bayes.max_change_fraction = 1.1,
+                _ => config.empirical_bayes.min_observations = 19,
+            }
+            assert!(
+                refit_and_evaluate(
+                    &training,
+                    &training_labels,
+                    &holdout,
+                    &holdout_labels,
+                    &refit_scorer(),
+                    &policy(),
+                    &config,
+                )
+                .is_err(),
+                "invalid control {invalid}"
+            );
+        }
+        let mut zero_group = refit_scorer();
+        zero_group.priors.classes.abandoned.prior_prob = 0.0;
+        zero_group.priors.classes.zombie.prior_prob = 0.0;
+        zero_group.priors.classes.useful.prior_prob = 0.9;
+        zero_group.priors.classes.useful_bad.prior_prob = 0.1;
+        assert!(refit_and_evaluate(
+            &training,
+            &training_labels,
+            &holdout,
+            &holdout_labels,
+            &zero_group,
+            &policy(),
+            &ReplayRefitConfig::default(),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("positive prior mass"));
+    }
+
+    #[test]
+    fn refit_with_learning_disabled_preserves_the_exact_incumbent() {
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(10, 200);
+        let labels = refit_labels(&holdout, ReviewSplit::Holdout, 5, 5);
+        let mut config = ReplayRefitConfig::default();
+        config.empirical_bayes.learning_rate = 0.0;
+        let report = refit_and_evaluate(
+            &training,
+            &training_labels,
+            &holdout,
+            &labels,
+            &refit_scorer(),
+            &policy(),
+            &config,
+        )
+        .unwrap();
+        assert_eq!(
+            report.incumbent_priors_sha256,
+            report.candidate_priors_sha256
+        );
+        assert_eq!(
+            report.holdout.baseline.configuration_sha256,
+            report.holdout.candidate.configuration_sha256
+        );
+        assert_eq!(
+            report.comparison_outcome,
+            RefitComparisonOutcome::EqualPairedLogLoss
+        );
+        assert!(!report.empirical_bayes.has_changes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refit_artifacts_are_loadable_private_and_never_replace_existing_outputs() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(10, 200);
+        let labels = refit_labels(&holdout, ReviewSplit::Holdout, 5, 5);
+        let report = refit_and_evaluate(
+            &training,
+            &training_labels,
+            &holdout,
+            &labels,
+            &refit_scorer(),
+            &policy(),
+            &ReplayRefitConfig::default(),
+        )
+        .unwrap();
+        let directory = evidence_dir("refit-artifacts");
+        let output = directory.join("candidate");
+        let active_config = directory.join("incumbent-config");
+        let artifacts = write_refit_artifacts(&output, &report, &active_config).unwrap();
+        let priors_bytes = std::fs::read(&artifacts.priors_path).unwrap();
+        let report_bytes = std::fs::read(&artifacts.report_path).unwrap();
+        let loaded: Priors = serde_json::from_slice(&priors_bytes).unwrap();
+        pt_config::validate::validate_priors(&loaded).unwrap();
+        assert_eq!(
+            canonical_sha256(&loaded).unwrap(),
+            report.candidate_priors_sha256
+        );
+        assert_eq!(
+            artifacts.priors_file_sha256,
+            hex::encode(Sha256::digest(&priors_bytes))
+        );
+        assert_eq!(
+            artifacts.report_file_sha256,
+            hex::encode(Sha256::digest(&report_bytes))
+        );
+        let saved_report: serde_json::Value = serde_json::from_slice(&report_bytes).unwrap();
+        assert_eq!(saved_report["version_id"], report.version_id);
+        assert_eq!(saved_report["scope"], "binary_class_prior_mass_only");
+        assert_eq!(
+            saved_report["incumbent_priors"],
+            serde_json::to_value(&report.incumbent_priors).unwrap()
+        );
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for path in [&artifacts.priors_path, &artifacts.report_path] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(write_refit_artifacts(&output, &report, &active_config).is_err());
+        assert_eq!(std::fs::read(&artifacts.priors_path).unwrap(), priors_bytes);
+        assert_eq!(std::fs::read(&artifacts.report_path).unwrap(), report_bytes);
+        let alias = directory.join("alias");
+        symlink(&output, &alias).unwrap();
+        assert!(write_refit_artifacts(&alias, &report, &active_config).is_err());
+        assert_eq!(std::fs::read(&artifacts.priors_path).unwrap(), priors_bytes);
+
+        let mut changed = report.clone();
+        changed.candidate_priors.classes.useful.prior_prob -= 0.01;
+        changed.candidate_priors.classes.abandoned.prior_prob += 0.01;
+        let invalid_output = directory.join("unverified-candidate");
+        assert!(write_refit_artifacts(&invalid_output, &changed, &active_config).is_err());
+        assert!(!invalid_output.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refit_artifacts_cannot_activate_absent_or_aliased_configurations() {
+        use std::os::unix::fs::symlink;
+
+        let training = snapshot_from(20, 100);
+        let training_labels = refit_labels(&training, ReviewSplit::Training, 15, 5);
+        let holdout = snapshot_from(10, 200);
+        let labels = refit_labels(&holdout, ReviewSplit::Holdout, 5, 5);
+        let report = refit_and_evaluate(
+            &training,
+            &training_labels,
+            &holdout,
+            &labels,
+            &refit_scorer(),
+            &policy(),
+            &ReplayRefitConfig::default(),
+        )
+        .unwrap();
+        let directory = evidence_dir("refit-no-activation");
+        let absent_config = directory.join("default-config");
+        let error = write_refit_artifacts(&absent_config, &report, &absent_config).unwrap_err();
+        assert!(error.to_string().contains("active configuration directory"));
+        assert!(!absent_config.exists());
+
+        // Construct a relative alias without changing the process-wide CWD,
+        // which would interfere with other tests running concurrently.
+        let current = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for component in current.components() {
+            if matches!(component, std::path::Component::Normal(_)) {
+                relative.push("..");
+            }
+        }
+        relative.push(absent_config.strip_prefix(Path::new("/")).unwrap());
+        assert!(write_refit_artifacts(&relative, &report, &absent_config).is_err());
+        assert!(!absent_config.exists());
+
+        // Resolve the symlink before interpreting '..': alias/.. is the
+        // target's parent, not the directory containing the symlink.
+        let nested = directory.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let real = nested.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let ancestor_alias = directory.join("ancestor-alias");
+        symlink(&real, &ancestor_alias).unwrap();
+        let aliased_output = ancestor_alias.join("../symlink-config");
+        let symlink_config = nested.join("symlink-config");
+        assert!(write_refit_artifacts(&aliased_output, &report, &symlink_config).is_err());
+        assert!(!symlink_config.exists());
+
+        // This active-config alias is dangling during the prospective check.
+        // Creating the output makes it resolvable; the inode check must refuse
+        // before priors.json can activate the candidate on the next CLI run.
+        let target = directory.join("dangling-target");
+        let active_alias = directory.join("active-config-alias");
+        symlink("dangling-target", &active_alias).unwrap();
+        assert!(!active_alias.exists());
+        let error = write_refit_artifacts(&target, &report, &active_alias).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("aliases the active configuration"));
+        assert!(target.is_dir());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert!(!active_alias.join("priors.json").exists());
+
+        // Exercise the same post-create protection when the test filesystem
+        // supports case aliases (normally macOS, not a Linux case-sensitive FS).
+        std::fs::create_dir(directory.join("CaseProbe")).unwrap();
+        if directory.join("caseprobe").is_dir() {
+            let case_output = directory.join("CaseConfig");
+            let case_active = directory.join("caseconfig");
+            assert!(write_refit_artifacts(&case_output, &report, &case_active).is_err());
+            assert_eq!(std::fs::read_dir(&case_output).unwrap().count(), 0);
+            assert!(!case_active.join("priors.json").exists());
+        }
+    }
+
+    #[test]
+    fn fingerprints_cover_loaded_priors_policy_signatures_and_learned_counts() {
+        let original = scorer();
+        let policy = policy();
+        let fingerprint = configuration_fingerprint(&original, &policy).unwrap();
+        let mut changed = original.clone();
+        changed.priors.classes.useful.cpu_beta.alpha += 1.0;
+        assert_ne!(
+            configuration_fingerprint(&changed, &policy).unwrap(),
+            fingerprint
+        );
+        let mut changed_policy = policy.clone();
+        changed_policy.guardrails.min_process_age_seconds += 1;
+        assert_ne!(
+            configuration_fingerprint(&original, &changed_policy).unwrap(),
+            fingerprint
+        );
+        let mut changed = original.clone();
+        changed
+            .signatures
+            .add(
+                SupervisorSignature::new("review-fixture", SupervisorCategory::Other)
+                    .with_process_patterns(vec!["^worker$"]),
+            )
+            .unwrap();
+        assert_ne!(
+            configuration_fingerprint(&changed, &policy).unwrap(),
+            fingerprint
+        );
+        let mut changed = original.clone();
+        changed
+            .decisions
+            .record("worker", "worker --job", Verdict::Spare);
+        assert_ne!(
+            configuration_fingerprint(&changed, &policy).unwrap(),
+            fingerprint
+        );
+        let mut changed = original;
+        changed.fast_path.enabled = !changed.fast_path.enabled;
+        assert_ne!(
+            configuration_fingerprint(&changed, &policy).unwrap(),
+            fingerprint
+        );
+    }
+
+    #[test]
+    fn refit_improvement_uses_production_scores_and_exports_only_bounded_prior_changes() {
+        let training = snapshot_with_boot(20, "training-boot");
+        let holdout = snapshot_with_boot(20, "holdout-boot");
+        let training_labels = bounded_refit_labels(&training, ReviewSplit::Training, 10);
+        let holdout_labels = bounded_refit_labels(&holdout, ReviewSplit::Holdout, 10);
+        let model = neutral_refit_scorer(0.2);
+        let original = serde_json::to_value(&model.priors).unwrap();
+        let options = PriorRefitOptions::default();
+        let report = refit_prior_mass(
+            &training,
+            &training_labels,
+            &holdout,
+            &holdout_labels,
+            &model,
+            &policy(),
+            &options,
+        )
+        .unwrap();
+        assert!(report.accepted, "{:?}", report.reasons);
+        assert_eq!(report.status, PriorRefitStatus::Improved);
+        assert!((report.candidate_prior_mass - 0.24).abs() < 1e-12);
+        assert_eq!(report.training_search.len(), options.grid_points);
+        let metrics = report.holdout.paired_metrics.as_ref().unwrap();
+        let loss = |probability: f64| -0.5 * (probability.ln() + (1.0 - probability).ln());
+        assert!((metrics.baseline.log_loss - loss(0.2)).abs() < 1e-12);
+        assert!((metrics.candidate.log_loss - loss(0.24)).abs() < 1e-12);
+        assert_eq!(metrics.sample_count, 20);
+        for process in &report.holdout.processes {
+            assert!((process.baseline_probability.unwrap() - 0.2).abs() < 1e-12);
+            assert!((process.candidate_probability.unwrap() - 0.24).abs() < 1e-12);
+        }
+        for comparison in [&report.training, &report.holdout] {
+            assert_eq!(comparison.evaluated_at, report.evaluated_at);
+            assert_eq!(comparison.baseline.evaluated_at, report.evaluated_at);
+            assert_eq!(comparison.candidate.evaluated_at, report.evaluated_at);
+            assert_eq!(
+                comparison.baseline.configuration_sha256,
+                report.incumbent_configuration_sha256
+            );
+            assert_eq!(
+                comparison.candidate.configuration_sha256,
+                report.candidate_configuration_sha256
+            );
+        }
+        let mut candidate = serde_json::to_value(&report.candidate_priors).unwrap();
+        let mut total = 0.0;
+        for class in ["useful", "useful_bad", "abandoned", "zombie"] {
+            let before = original["classes"][class]["prior_prob"].as_f64().unwrap();
+            let after = candidate["classes"][class]["prior_prob"].as_f64().unwrap();
+            assert!((after - before).abs() <= options.max_change_fraction * before + 1e-12);
+            total += after;
+            candidate["classes"][class]["prior_prob"] =
+                original["classes"][class]["prior_prob"].clone();
+        }
+        assert!((total - 1.0).abs() < 1e-12);
+        assert_eq!(
+            candidate, original,
+            "all non-probability parameters stay fixed"
+        );
+        assert!(
+            (report.candidate_priors.classes.useful.prior_prob
+                / report.candidate_priors.classes.useful_bad.prior_prob
+                - 3.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (report.candidate_priors.classes.abandoned.prior_prob
+                / report.candidate_priors.classes.zombie.prior_prob
+                - 3.0)
+                .abs()
+                < 1e-12
+        );
+        let restored: Priors =
+            serde_json::from_slice(&serde_json::to_vec(&report.candidate_priors).unwrap()).unwrap();
+        pt_config::validate::validate_priors(&restored).unwrap();
+        assert_eq!(serde_json::to_value(&model.priors).unwrap(), original);
+    }
+
+    #[test]
+    fn refit_reports_holdout_loss_without_using_holdout_labels_for_selection() {
+        let training = snapshot_with_boot(30, "training-boot");
+        let holdout = snapshot_with_boot(30, "holdout-boot");
+        let training_labels = bounded_refit_labels(&training, ReviewSplit::Training, 15);
+        let model = neutral_refit_scorer(0.2);
+        let fit = |useful_count| {
+            refit_prior_mass(
+                &training,
+                &training_labels,
+                &holdout,
+                &bounded_refit_labels(&holdout, ReviewSplit::Holdout, useful_count),
+                &model,
+                &policy(),
+                &PriorRefitOptions::default(),
+            )
+            .unwrap()
+        };
+        let improvement = fit(15);
+        let loss = fit(25);
+        assert!(improvement.accepted);
+        assert!(!loss.accepted);
+        assert_eq!(loss.status, PriorRefitStatus::Rejected);
+        assert!(
+            loss.holdout
+                .paired_metrics
+                .as_ref()
+                .unwrap()
+                .candidate_minus_baseline
+                .log_loss
+                > 0.0
+        );
+        assert_eq!(loss.candidate_prior_mass, improvement.candidate_prior_mass);
+        assert_eq!(
+            serde_json::to_value(&loss.candidate_priors).unwrap(),
+            serde_json::to_value(&improvement.candidate_priors).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&loss.training_search).unwrap(),
+            serde_json::to_value(&improvement.training_search).unwrap()
+        );
+        assert!(loss
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("held-out log loss")));
+    }
+
+    #[test]
+    fn refit_keeps_incumbent_when_training_is_optimal_or_change_is_disabled() {
+        let training = snapshot_with_boot(20, "training-boot");
+        let holdout = snapshot_with_boot(20, "holdout-boot");
+        for (mass, max_change) in [(0.5, 0.2), (0.2, 0.0)] {
+            let model = neutral_refit_scorer(mass);
+            let report = refit_prior_mass(
+                &training,
+                &bounded_refit_labels(&training, ReviewSplit::Training, 10),
+                &holdout,
+                &bounded_refit_labels(&holdout, ReviewSplit::Holdout, 10),
+                &model,
+                &policy(),
+                &PriorRefitOptions {
+                    max_change_fraction: max_change,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(report.status, PriorRefitStatus::Unchanged);
+            assert!(!report.accepted);
+            assert_eq!(report.candidate_prior_mass, report.incumbent_prior_mass);
+            assert_eq!(
+                report.candidate_configuration_sha256,
+                report.incumbent_configuration_sha256
+            );
+            assert_eq!(
+                serde_json::to_value(&report.candidate_priors).unwrap(),
+                serde_json::to_value(&model.priors).unwrap()
+            );
+            assert_eq!(
+                report
+                    .holdout
+                    .paired_metrics
+                    .unwrap()
+                    .candidate_minus_baseline
+                    .log_loss,
+                0.0
+            );
+        }
+    }
+
+    #[test]
+    fn refit_rejects_new_high_useful_scores_even_when_heldout_log_loss_improves() {
+        let training = snapshot_with_boot(20, "training-boot");
+        let mut holdout = snapshot_with_boot(20, "holdout-boot");
+        holdout.deep_signals.insert(
+            100,
+            DeepSignalRecord {
+                net_active: Some(true),
+                io_active: None,
+            },
+        );
+        let mut model = neutral_refit_scorer(0.2);
+        // The tempered network Bayes factor is sqrt((49/64)/(1/16))=3.5.
+        // That useful holdout row moves from 7/15 to 21/40, crossing 0.5.
+        for class in [
+            &mut model.priors.classes.useful,
+            &mut model.priors.classes.useful_bad,
+        ] {
+            class.net_beta = crate::config::priors::BetaParams::new(1.0, 15.0);
+        }
+        for class in [
+            &mut model.priors.classes.abandoned,
+            &mut model.priors.classes.zombie,
+        ] {
+            class.net_beta = crate::config::priors::BetaParams::new(49.0, 15.0);
+        }
+        let report = refit_prior_mass(
+            &training,
+            &bounded_refit_labels(&training, ReviewSplit::Training, 10),
+            &holdout,
+            &bounded_refit_labels(&holdout, ReviewSplit::Holdout, 10),
+            &model,
+            &policy(),
+            &PriorRefitOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(report.status, PriorRefitStatus::Rejected);
+        assert!(!report.accepted);
+        assert!(
+            report
+                .holdout
+                .paired_metrics
+                .as_ref()
+                .unwrap()
+                .candidate_minus_baseline
+                .log_loss
+                < 0.0
+        );
+        assert_eq!(report.holdout_safeguards.newly_high_scoring_useful, 1);
+        let useful = &report.holdout.processes[0];
+        assert!((useful.baseline_probability.unwrap() - 7.0 / 15.0).abs() < 1e-12);
+        assert!((useful.candidate_probability.unwrap() - 21.0 / 40.0).abs() < 1e-12);
+        assert!(report
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("reviewed useful")));
+    }
+
+    #[test]
+    fn refit_rejects_capture_leakage_weak_identity_and_wrong_split() {
+        let training = snapshot_with_boot(20, "training-boot");
+        let holdout = snapshot_with_boot(20, "holdout-boot");
+        let training_labels = bounded_refit_labels(&training, ReviewSplit::Training, 10);
+        let model = neutral_refit_scorer(0.2);
+        let fit = |capture: &ReplaySnapshot, labels: &ReviewLabels| {
+            refit_prior_mass(
+                &training,
+                &training_labels,
+                capture,
+                labels,
+                &model,
+                &policy(),
+                &PriorRefitOptions::default(),
+            )
+        };
+        let duplicate_labels = bounded_refit_labels(&training, ReviewSplit::Holdout, 10);
+        assert!(fit(&training, &duplicate_labels)
+            .unwrap_err()
+            .to_string()
+            .contains("same capture"));
+
+        let mut repeated = training.clone();
+        repeated.name = "different-name-same-processes".to_string();
+        let mut repeated_labels = bounded_refit_labels(&repeated, ReviewSplit::Holdout, 10);
+        repeated_labels.host_id = "renamed-host".to_string();
+        assert!(fit(&repeated, &repeated_labels)
+            .unwrap_err()
+            .to_string()
+            .contains("share a process incarnation"));
+
+        let wrong_split = bounded_refit_labels(&holdout, ReviewSplit::Training, 10);
+        assert!(fit(&holdout, &wrong_split).is_err());
+        let mut stale = bounded_refit_labels(&holdout, ReviewSplit::Holdout, 10);
+        stale.snapshot_sha256 = training_labels.snapshot_sha256.clone();
+        assert!(fit(&holdout, &stale).is_err());
+
+        for boot in [None, Some("unknown"), Some("different-boot")] {
+            let mut weak = holdout.clone();
+            weak.context.boot_id = boot.map(String::from);
+            assert!(fit(
+                &weak,
+                &bounded_refit_labels(&weak, ReviewSplit::Holdout, 10)
+            )
+            .is_err());
+        }
+        let mut weak = holdout;
+        weak.scoring_context
+            .as_mut()
+            .unwrap()
+            .processes
+            .get_mut(&100)
+            .unwrap()
+            .identity
+            .quality = IdentityQuality::NoBootId;
+        assert!(fit(
+            &weak,
+            &bounded_refit_labels(&weak, ReviewSplit::Holdout, 10)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refit_requires_scored_class_support_and_valid_bounded_options() {
+        let training = snapshot_with_boot(10, "training-boot");
+        let holdout = snapshot_with_boot(10, "holdout-boot");
+        let model = neutral_refit_scorer(0.2);
+        let fit = |useful_count, options: &PriorRefitOptions, selected_policy: &Policy| {
+            refit_prior_mass(
+                &training,
+                &bounded_refit_labels(&training, ReviewSplit::Training, useful_count),
+                &holdout,
+                &bounded_refit_labels(&holdout, ReviewSplit::Holdout, 5),
+                &model,
+                selected_policy,
+                options,
+            )
+        };
+        assert!(fit(6, &PriorRefitOptions::default(), &policy()).is_err());
+        let mut protected = policy();
+        protected.guardrails.never_kill_pid.push(100);
+        assert!(fit(5, &PriorRefitOptions::default(), &protected).is_err());
+        for maximum in [f64::NAN, f64::INFINITY, -0.1, 0.51] {
+            assert!(fit(
+                5,
+                &PriorRefitOptions {
+                    max_change_fraction: maximum,
+                    ..Default::default()
+                },
+                &policy()
+            )
+            .is_err());
+        }
+        for grid in [0, 1, 2, 20, 103] {
+            assert!(fit(
+                5,
+                &PriorRefitOptions {
+                    grid_points: grid,
+                    ..Default::default()
+                },
+                &policy()
+            )
+            .is_err());
+        }
+        for minimum in [0, 4, 6] {
+            assert!(fit(
+                5,
+                &PriorRefitOptions {
+                    min_labels_per_class: minimum,
+                    ..Default::default()
+                },
+                &policy()
+            )
+            .is_err());
+        }
+        for threshold in [f64::NAN, 0.0, 1.0] {
+            assert!(fit(
+                5,
+                &PriorRefitOptions {
+                    probability_threshold: threshold,
+                    ..Default::default()
+                },
+                &policy()
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn refit_safeguards_preserve_protected_and_unreviewed_coverage() {
+        let snapshot = snapshot(22);
+        let mut labels = bounded_refit_labels(&snapshot, ReviewSplit::Holdout, 10);
+        labels.processes[21] = ProcessReview::unreviewed(&snapshot.processes[21]);
+        let model = neutral_refit_scorer(0.2);
+        let mut policy = policy();
+        policy.guardrails.never_kill_pid.push(100);
+        let mut report =
+            evaluate_pair(&snapshot, &labels, &model, &policy, &model, &policy).unwrap();
+        assert!(refit_safeguards(&report, 0.5).passed);
+        report.processes[0].candidate_status = ReplayScoreStatus::Scored;
+        report.processes[0].candidate_probability = Some(0.8);
+        report.processes[21].candidate_status = ReplayScoreStatus::Unavailable;
+        report.processes[21].candidate_probability = None;
+        let safeguards = refit_safeguards(&report, 0.5);
+        assert!(!safeguards.passed);
+        assert_eq!(safeguards.status_changes, 2);
+        assert_eq!(safeguards.protected_status_changes, 1);
+        assert_eq!(safeguards.protected_useful_status_changes, 1);
+        assert_eq!(safeguards.newly_high_scoring_useful, 1);
+    }
+}

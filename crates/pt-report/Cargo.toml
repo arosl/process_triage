@@ -9,19 +9,21 @@ rust-version.workspace = true
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+# Historical bundles checksum the serialized, redacted payload in archive key
+# order. Preserve that order even when the report crate is built on its own.
+serde_json = { workspace = true, features = ["preserve_order"] }
 chrono.workspace = true
 thiserror.workspace = true
 
 # Templating
-askama = { version = "0.12", features = ["with-axum"] }
+askama = "0.16"
 
 # Asset processing
-base64 = "0.22"
-minify-html = "0.15"
+base64 = "0.23"
+minify-html = "0.16"
 
 # HTTP client (for embed mode)
-ureq = { version = "2", features = ["json"], optional = true }
+ureq = { version = "3", features = ["json"], optional = true }
 
 # Logging
 tracing = "0.1"
@@ -32,9 +34,9 @@ pt-redact = { path = "../pt-redact" }
 
 [dev-dependencies]
 tempfile = "3"
-regex = "1.13.1"
-arrow = { version = "53", features = ["prettyprint"] }
-parquet = { version = "53", features = ["zstd", "snap", "async"] }
+regex = "1.13.2"
+arrow = { version = "60", features = ["prettyprint", "chrono-tz"] }
+parquet = { version = "60", features = ["zstd", "async"] }
 pt-telemetry = { path = "../pt-telemetry" }
 
 [features]

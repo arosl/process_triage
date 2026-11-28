@@ -148,7 +148,7 @@ pub struct ProcessCandidate {
     pub cmdline: String,
     /// Process owner username.
     pub user: Option<String>,
-    /// Process owner group.
+    /// Canonical directory name for the process's effective GID.
     pub group: Option<String>,
     /// Process category (e.g., "daemon", "shell").
     pub category: Option<String>,
@@ -160,7 +160,7 @@ pub struct ProcessCandidate {
     pub memory_mb: Option<f64>,
     /// Whether process has known signature.
     pub has_known_signature: bool,
-    /// Open write file descriptors.
+    /// Open write file descriptors; None cannot satisfy an enabled data-loss gate.
     pub open_write_fds: Option<u32>,
     /// Whether process has locked files.
     pub has_locked_files: Option<bool>,
@@ -351,6 +351,10 @@ pub struct PolicyEnforcer {
     protected_users: HashSet<String>,
     /// Protected groups (lowercase).
     protected_groups: HashSet<String>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    planning_group_names: crate::collect::protected::PlanningGroupNames,
+    #[cfg(target_os = "linux")]
+    planning_fuse_peers: crate::collect::fuse_transport::FusePeerLookup,
     /// Protected categories (lowercase).
     protected_categories: HashSet<String>,
     /// Never kill these PIDs.
@@ -449,6 +453,10 @@ impl PolicyEnforcer {
             force_review_patterns,
             protected_users,
             protected_groups,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            planning_group_names: Default::default(),
+            #[cfg(target_os = "linux")]
+            planning_fuse_peers: Default::default(),
             protected_categories,
             never_kill_pid,
             never_kill_ppid,
@@ -505,6 +513,23 @@ impl PolicyEnforcer {
         Ok(enforcer)
     }
 
+    /// Preserve both policy predicates and the existing rate-limit history,
+    /// while isolating all subsequent accounting to this preview's memory.
+    /// Use this before checking a dry-run batch: ordinary limiter reads may
+    /// reconcile an abandoned intent, which a preview must not persist.
+    pub fn into_preview(mut self) -> Result<Self, EnforcerError> {
+        let limiter = Arc::new(
+            self.rate_limiter
+                .preview()
+                .map_err(|error| EnforcerError::PolicyInvalid(error.to_string()))?,
+        );
+        if let Some(recorded) = &mut self.recorded_policy {
+            recorded.rate_limiter = Arc::clone(&limiter);
+        }
+        self.rate_limiter = limiter;
+        Ok(self)
+    }
+
     /// Collect evidence needed by either policy, even if the current policy
     /// removed every protected group or disabled built-in protection.
     pub fn requires_group_evidence(&self) -> bool {
@@ -513,6 +538,63 @@ impl PolicyEnforcer {
                 .recorded_policy
                 .as_ref()
                 .is_some_and(|policy| policy.requires_group_evidence())
+    }
+
+    pub fn requires_lock_evidence(&self) -> bool {
+        self.data_loss_gates.block_if_locked_files
+            || self
+                .recorded_policy
+                .as_ref()
+                .is_some_and(|policy| policy.requires_lock_evidence())
+    }
+
+    /// Planners construct a fresh enforcer per census. Share the bounded Unix
+    /// peer table across its candidates, rechecking both endpoints on each hit.
+    #[cfg(target_os = "linux")]
+    pub fn planning_fuse_target_precheck(
+        &self,
+        pid: u32,
+        comm: &str,
+        evidence: Option<bool>,
+        action: Action,
+    ) -> crate::action::prechecks::PreCheckResult {
+        crate::action::prechecks::fuse_target_precheck_with(
+            pid,
+            comm,
+            evidence,
+            action,
+            &self.planning_fuse_peers,
+        )
+    }
+
+    /// Retrieve the effective credential group for either applicable policy.
+    /// Execution always resolves the current directory mapping independently.
+    pub fn observe_policy_group(
+        &self,
+        target: &pt_common::ProcessIdentity,
+        action: Action,
+        planning: bool,
+    ) -> Result<Option<String>, String> {
+        if action == Action::Keep || !self.requires_group_evidence() {
+            return Ok(None);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use crate::collect::protected::{group_name, observe_effective_group};
+            observe_effective_group(target, |gid| {
+                if planning {
+                    self.planning_group_names.lookup(gid, group_name)
+                } else {
+                    group_name(gid)
+                }
+            })
+            .map(Some)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (target, planning);
+            Err("effective process group evidence is unsupported on this platform".into())
+        }
     }
 
     pub fn requires_builtin_placement(&self) -> bool {
@@ -533,6 +615,24 @@ impl PolicyEnforcer {
         action: Action,
         robot_mode: bool,
     ) -> PolicyCheckResult {
+        self.check_action_with_supervisor_restart(candidate, action, robot_mode, None)
+    }
+
+    /// Authorize only the service-placement aspect of a recorded user-service
+    /// restart. Explicit protected users/PIDs/patterns, data loss, robot gates,
+    /// age and rate limits remain independent. Apply revalidates the binding.
+    pub fn check_action_with_supervisor_restart(
+        &self,
+        candidate: &ProcessCandidate,
+        action: Action,
+        robot_mode: bool,
+        supervisor_restart: Option<&crate::action::SystemdUserServiceBinding>,
+    ) -> PolicyCheckResult {
+        let bound_restart = action == Action::Restart
+            && supervisor_restart.is_some_and(|binding| {
+                i32::try_from(binding.target.pid.0).ok() == Some(candidate.pid)
+                    && binding.matches_target(&binding.target)
+            });
         // Keep does nothing, so no gate can block it. Blocking it turned a plain "leave
         // it alone" into a "review" item (every candidate of a `--robot` plan under the
         // default policy, every macOS orphan through never_kill_ppid).
@@ -542,7 +642,12 @@ impl PolicyEnforcer {
 
         let mut warnings = Vec::new();
         if let Some(recorded) = &self.recorded_policy {
-            let check = recorded.check_action(candidate, action, robot_mode);
+            let check = recorded.check_action_with_supervisor_restart(
+                candidate,
+                action,
+                robot_mode,
+                supervisor_restart,
+            );
             if !check.allowed {
                 return check;
             }
@@ -592,6 +697,8 @@ impl PolicyEnforcer {
                 use crate::collect::protected::{builtin_placement, BuiltinPlacement};
                 let user = candidate.user.as_deref().unwrap_or("");
                 match builtin_placement(role, user, argv0, &candidate.cmdline) {
+                    BuiltinPlacement::SupervisedService
+                        if bound_restart && role == crate::collect::CgroupRole::UserService => {}
                     BuiltinPlacement::SupervisedService => {
                         return PolicyCheckResult::blocked(PolicyViolation {
                             kind: ViolationKind::ProtectedPattern,
@@ -679,8 +786,22 @@ impl PolicyEnforcer {
             }
         }
 
-        // Check protected group
-        if let Some(ref group) = candidate.group {
+        // A missing group is not evidence of non-membership. Live callers may
+        // lack this observation, but must still honor explicit group protection.
+        if !self.protected_groups.is_empty() {
+            let Some(group) = candidate
+                .group
+                .as_deref()
+                .filter(|group| !group.trim().is_empty())
+            else {
+                return PolicyCheckResult::blocked(PolicyViolation {
+                    kind: ViolationKind::ProtectedGroup,
+                    message: "process group evidence is unavailable; cannot evaluate configured protected groups"
+                        .to_string(),
+                    rule: "guardrails.protected_groups".to_string(),
+                    context: None,
+                });
+            };
             if self.protected_groups.contains(&group.to_lowercase()) {
                 return PolicyCheckResult::blocked(PolicyViolation {
                     kind: ViolationKind::ProtectedGroup,
@@ -754,8 +875,9 @@ impl PolicyEnforcer {
             }
         }
 
-        // Check rate limits (only for kills)
-        if action == Action::Kill {
+        // A real service restart also terminates the bound process. Reaping a
+        // zombie via its parent remains outside these destructive-action caps.
+        if action == Action::Kill || bound_restart {
             let limit = if robot_mode {
                 Some(self.robot_mode.max_kills)
             } else {
@@ -1082,6 +1204,16 @@ impl PolicyEnforcer {
                         context: Some(context),
                     });
                 }
+            } else {
+                return Some(PolicyViolation {
+                    kind: ViolationKind::DataLossGate,
+                    message: "open write file descriptor evidence is unavailable".to_string(),
+                    rule: "data_loss_gates.block_if_open_write_fds".to_string(),
+                    context: Some(
+                        "cannot establish the configured writable-file limit without complete evidence"
+                            .to_string(),
+                    ),
+                });
             }
         }
 
@@ -1345,17 +1477,178 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn user_restart_binding(
+        candidate: &ProcessCandidate,
+    ) -> crate::action::SystemdUserServiceBinding {
+        // SAFETY: geteuid only reads the test process's credentials.
+        let uid = unsafe { libc::geteuid() };
+        let pid = u32::try_from(candidate.pid).unwrap();
+        crate::action::SystemdUserServiceBinding {
+            target: pt_common::ProcessIdentity::full(
+                pid,
+                pt_common::StartId::from_linux("policy-restart", 100, pid),
+                uid,
+                Some(pid),
+                Some(pid),
+                pt_common::IdentityQuality::Full,
+            ),
+            unit: "worker-proof.service".to_string(),
+            control_group: format!(
+                "/user.slice/user-{uid}.slice/user@{uid}.service/worker-proof.service"
+            ),
+            invocation_id: "1234567890abcdef1234567890abcdef".to_string(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
-    fn recorded_policy_requests_removed_group_and_builtin_evidence() {
+    fn bound_user_restart_waives_only_service_placement() {
+        let policy = test_policy();
+        let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
+        let mut candidate = test_candidate();
+        candidate.cgroup_role = Some(crate::collect::CgroupRole::UserService);
+        let binding = user_restart_binding(&candidate);
+        assert!(
+            !enforcer
+                .check_action(&candidate, Action::Restart, false)
+                .allowed
+        );
+        assert!(
+            enforcer
+                .check_action_with_supervisor_restart(
+                    &candidate,
+                    Action::Restart,
+                    false,
+                    Some(&binding)
+                )
+                .allowed
+        );
+        for action in [Action::Kill, Action::Pause, Action::Throttle] {
+            assert!(
+                !enforcer
+                    .check_action_with_supervisor_restart(&candidate, action, false, Some(&binding))
+                    .allowed
+            );
+        }
+        let mut foreign = binding.clone();
+        foreign.target.pid.0 += 1;
+        assert!(
+            !enforcer
+                .check_action_with_supervisor_restart(
+                    &candidate,
+                    Action::Restart,
+                    false,
+                    Some(&foreign)
+                )
+                .allowed
+        );
+        for role in [
+            crate::collect::CgroupRole::SystemService,
+            crate::collect::CgroupRole::Container,
+        ] {
+            candidate.cgroup_role = Some(role);
+            assert!(
+                !enforcer
+                    .check_action_with_supervisor_restart(
+                        &candidate,
+                        Action::Restart,
+                        false,
+                        Some(&binding)
+                    )
+                    .allowed
+            );
+        }
+        candidate.cgroup_role = Some(crate::collect::CgroupRole::UserService);
+        for case in 0..6 {
+            let mut policy = policy.clone();
+            let mut protected = candidate.clone();
+            match case {
+                0 => policy.guardrails.never_kill_pid.push(candidate.pid as u32),
+                1 => policy
+                    .guardrails
+                    .never_kill_ppid
+                    .push(candidate.ppid as u32),
+                2 => policy
+                    .guardrails
+                    .protected_users
+                    .push("testuser".to_string()),
+                3 => policy
+                    .guardrails
+                    .protected_groups
+                    .push("testgroup".to_string()),
+                4 => protected.open_write_fds = Some(1),
+                _ => protected.cmdline = "/usr/bin/postgres".to_string(),
+            }
+            let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
+            assert!(
+                !enforcer
+                    .check_action_with_supervisor_restart(
+                        &protected,
+                        Action::Restart,
+                        false,
+                        Some(&binding)
+                    )
+                    .allowed,
+                "case {case}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bound_restart_preserves_recorded_policy_and_destructive_rate_limit() {
+        let current = test_policy();
+        let mut recorded = current.clone();
+        recorded
+            .guardrails
+            .protected_groups
+            .push("testgroup".into());
+        let mut candidate = test_candidate();
+        candidate.cgroup_role = Some(crate::collect::CgroupRole::UserService);
+        let binding = user_restart_binding(&candidate);
+        let enforcer =
+            PolicyEnforcer::new_with_recorded_policy(&current, Some(&recorded), None).unwrap();
+        let result = enforcer.check_action_with_supervisor_restart(
+            &candidate,
+            Action::Restart,
+            false,
+            Some(&binding),
+        );
+        assert_eq!(
+            result.violation.unwrap().kind,
+            ViolationKind::ProtectedGroup
+        );
+
+        let mut capped = current;
+        capped.guardrails.max_kills_per_run = 0;
+        let enforcer = PolicyEnforcer::new(&capped, None).unwrap();
+        let result = enforcer.check_action_with_supervisor_restart(
+            &candidate,
+            Action::Restart,
+            false,
+            Some(&binding),
+        );
+        assert_eq!(
+            result.violation.unwrap().kind,
+            ViolationKind::RateLimitExceeded
+        );
+    }
+
+    #[test]
+    fn recorded_policy_requests_removed_group_lock_and_builtin_evidence() {
         let mut current = test_policy();
         current.guardrails.builtin_protection = false;
         current.robot_mode.enabled = true;
+        current.data_loss_gates.block_if_locked_files = false;
         let mut recorded = current.clone();
+        recorded.data_loss_gates.block_if_locked_files = true;
         recorded.guardrails.builtin_protection = true;
         recorded.guardrails.protected_groups = vec!["testgroup".to_string()];
         let enforcer =
             PolicyEnforcer::new_with_recorded_policy(&current, Some(&recorded), None).unwrap();
         assert!(enforcer.requires_group_evidence());
+        assert!(enforcer.requires_lock_evidence());
         assert!(enforcer.requires_builtin_placement());
         let candidate = test_candidate();
         assert!(
@@ -1518,6 +1811,64 @@ mod tests {
                 .unwrap();
         assert_eq!(fresh.current_run_kill_count(), 0);
         assert!(!fresh.check_action(&candidate, Action::Kill, true).allowed);
+    }
+
+    #[test]
+    fn preview_preserves_recorded_predicates_and_shares_an_isolated_budget() {
+        let data_dir = tempfile::tempdir().unwrap().keep();
+        let state_path = data_dir.join("preview-budget.json");
+        let mut current = test_policy();
+        current.robot_mode.enabled = true;
+        current.robot_mode.max_kills = 10;
+        current.guardrails.max_kills_per_run = 10;
+        current.guardrails.max_kills_per_minute = Some(10);
+        current.guardrails.max_kills_per_hour = None;
+        current.guardrails.max_kills_per_day = None;
+        let mut recorded = current.clone();
+        recorded.guardrails.max_kills_per_minute = Some(2);
+        recorded.guardrails.protected_categories = vec!["protected-preview".to_string()];
+        let enforcer =
+            PolicyEnforcer::new_with_recorded_policy(&current, Some(&recorded), Some(&state_path))
+                .unwrap();
+        enforcer.record_kill().unwrap();
+        let saved = std::fs::read(&state_path).unwrap();
+
+        let preview = enforcer.into_preview().unwrap();
+        let mut candidate = test_candidate();
+        assert!(preview.check_action(&candidate, Action::Kill, true).allowed);
+        candidate.category = Some("protected-preview".to_string());
+        assert_eq!(
+            preview
+                .check_action(&candidate, Action::Kill, true)
+                .violation
+                .unwrap()
+                .kind,
+            ViolationKind::ProtectedCategory
+        );
+        candidate.category = Some("shell".to_string());
+        preview.record_kill().unwrap();
+        assert_eq!(preview.current_run_kill_count(), 2);
+        assert_eq!(
+            preview
+                .check_action(&candidate, Action::Kill, true)
+                .violation
+                .unwrap()
+                .kind,
+            ViolationKind::RateLimitExceeded
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), saved);
+        let repeated =
+            PolicyEnforcer::new_with_recorded_policy(&current, Some(&recorded), Some(&state_path))
+                .unwrap()
+                .into_preview()
+                .unwrap();
+        assert_eq!(repeated.current_run_kill_count(), 0);
+        assert!(
+            repeated
+                .check_action(&candidate, Action::Kill, true)
+                .allowed
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), saved);
     }
 
     #[test]
@@ -1908,6 +2259,73 @@ mod tests {
             result.violation.as_ref().unwrap().kind,
             ViolationKind::DataLossGate
         );
+    }
+
+    #[test]
+    fn data_loss_gate_unknown_write_descriptors_refuses_destructive_actions() {
+        let mut policy = test_policy();
+        policy.robot_mode.enabled = true;
+        policy.data_loss_gates.max_open_write_fds = Some(u32::MAX);
+        let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
+        let mut candidate = test_candidate();
+        candidate.open_write_fds = None;
+        for robot in [false, true] {
+            for action in [Action::Kill, Action::Restart] {
+                let result = enforcer.check_action(&candidate, action, robot);
+                assert!(!result.allowed, "{action:?}, robot={robot}");
+                let violation = result.violation.unwrap();
+                assert_eq!(violation.kind, ViolationKind::DataLossGate);
+                assert_eq!(violation.rule, "data_loss_gates.block_if_open_write_fds");
+                assert!(violation.message.contains("unavailable"));
+            }
+            for action in [
+                Action::Keep,
+                Action::Renice,
+                Action::Resume,
+                Action::Unfreeze,
+            ] {
+                assert!(
+                    enforcer.check_action(&candidate, action, robot).allowed,
+                    "{action:?}, robot={robot}"
+                );
+            }
+        }
+        // An explicit disabled gate is distinct from unknown evidence under an
+        // enabled gate, regardless of how generous the numeric limit is.
+        policy.data_loss_gates.block_if_open_write_fds = false;
+        let disabled = PolicyEnforcer::new(&policy, None).unwrap();
+        for action in [Action::Kill, Action::Restart] {
+            assert!(disabled.check_action(&candidate, action, false).allowed);
+        }
+        candidate.open_write_fds = Some(0);
+        assert!(
+            enforcer
+                .check_action(&candidate, Action::Kill, false)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn recorded_write_descriptor_gate_refuses_unknown_evidence() {
+        let mut current = test_policy();
+        current.robot_mode.enabled = true;
+        current.data_loss_gates.block_if_open_write_fds = false;
+        let mut recorded = current.clone();
+        recorded.data_loss_gates.block_if_open_write_fds = true;
+        recorded.data_loss_gates.max_open_write_fds = Some(5);
+        let mut candidate = test_candidate();
+        candidate.open_write_fds = None;
+        for (current, recorded) in [(&current, &recorded), (&recorded, &current)] {
+            let enforcer =
+                PolicyEnforcer::new_with_recorded_policy(current, Some(recorded), None).unwrap();
+            for robot in [false, true] {
+                let result = enforcer.check_action(&candidate, Action::Kill, robot);
+                assert!(!result.allowed);
+                let violation = result.violation.unwrap();
+                assert_eq!(violation.kind, ViolationKind::DataLossGate);
+                assert!(violation.message.contains("unavailable"));
+            }
+        }
     }
 
     #[test]
@@ -2748,6 +3166,82 @@ mod tests {
 
         let result = enforcer.check_action(&candidate, Action::Kill, false);
         assert!(!result.allowed);
+    }
+
+    #[test]
+    fn protected_groups_refuse_missing_evidence_for_interventions() {
+        let mut policy = test_policy();
+        policy.guardrails.protected_groups = vec!["wheel".to_string()];
+        let enforcer = PolicyEnforcer::new(&policy, None).unwrap();
+
+        for group in [None, Some(String::new()), Some("  ".to_string())] {
+            let mut candidate = test_candidate();
+            candidate.group = group;
+            for robot in [false, true] {
+                for action in [Action::Kill, Action::Restart, Action::Pause, Action::Renice] {
+                    let result = enforcer.check_action(&candidate, action, robot);
+                    assert!(!result.allowed, "{action:?}, robot={robot}");
+                    let violation = result.violation.unwrap();
+                    assert_eq!(violation.kind, ViolationKind::ProtectedGroup);
+                    assert_eq!(violation.rule, "guardrails.protected_groups");
+                    assert!(violation.message.contains("evidence is unavailable"));
+                }
+                assert!(
+                    enforcer
+                        .check_action(&candidate, Action::Keep, robot)
+                        .allowed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn group_evidence_is_required_only_when_group_rules_exist() {
+        let mut candidate = test_candidate();
+        candidate.group = None;
+        let mut policy = test_policy();
+        policy.guardrails.protected_groups.clear();
+        assert!(
+            PolicyEnforcer::new(&policy, None)
+                .unwrap()
+                .check_action(&candidate, Action::Kill, false)
+                .allowed
+        );
+
+        policy.guardrails.protected_groups = vec!["wheel".to_string()];
+        candidate.group = Some("developers".to_string());
+        assert!(
+            PolicyEnforcer::new(&policy, None)
+                .unwrap()
+                .check_action(&candidate, Action::Kill, false)
+                .allowed
+        );
+    }
+
+    #[test]
+    fn recorded_group_rules_cannot_be_bypassed_by_missing_current_evidence() {
+        let mut current = test_policy();
+        current.guardrails.protected_groups.clear();
+        let mut recorded = current.clone();
+        recorded.guardrails.protected_groups = vec!["wheel".to_string()];
+        let mut candidate = test_candidate();
+        candidate.group = None;
+
+        for (current, recorded) in [(&current, &recorded), (&recorded, &current)] {
+            let enforcer =
+                PolicyEnforcer::new_with_recorded_policy(current, Some(recorded), None).unwrap();
+            let result = enforcer.check_action(&candidate, Action::Kill, false);
+            assert!(!result.allowed);
+            assert_eq!(
+                result.violation.unwrap().rule,
+                "guardrails.protected_groups"
+            );
+            assert!(
+                enforcer
+                    .check_action(&candidate, Action::Keep, false)
+                    .allowed
+            );
+        }
     }
 
     // ── Force review in robot mode (enabled) ────────────────────────

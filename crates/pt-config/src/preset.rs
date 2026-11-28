@@ -9,7 +9,7 @@
 use crate::policy::{
     AlphaInvesting, ConfidenceLevel, DataLossGates, DecisionTimeBound, FdrControl, FdrMethod,
     Guardrails, LoadAwareDecision, LossMatrix, LossRow, PatternEntry, PatternKind, Policy,
-    RobotMode, SignatureFastPath,
+    RobotMode, SignalPolicy, SignatureFastPath, DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -139,6 +139,7 @@ pub fn get_preset(name: PresetName) -> Policy {
 /// - Relaxed data loss gates
 fn developer_preset() -> Policy {
     Policy {
+        signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:developer".to_string()),
         description: Some(
@@ -154,6 +155,7 @@ fn developer_preset() -> Policy {
         loss_matrix: LossMatrix {
             // Lower penalty for killing useful processes (accept more false positives)
             useful: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(0.3),
                 throttle: Some(0.5),
@@ -162,6 +164,7 @@ fn developer_preset() -> Policy {
                 renice: Some(0.1),
             },
             useful_bad: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(0.2),
                 throttle: Some(0.3),
@@ -170,6 +173,7 @@ fn developer_preset() -> Policy {
                 renice: Some(0.05),
             },
             abandoned: LossRow {
+                cap_memory: None,
                 keep: 10.0, // Higher penalty for keeping abandoned (want to catch them)
                 // Non-terminal actions leave the abandoned process's resources held
                 // (see LossMatrix::default docs), so they stay close to `keep`.
@@ -180,6 +184,7 @@ fn developer_preset() -> Policy {
                 renice: Some(9.0),
             },
             zombie: LossRow {
+                cap_memory: None,
                 keep: 5.0,
                 pause: Some(5.0),
                 throttle: Some(5.0),
@@ -218,6 +223,7 @@ fn developer_preset() -> Policy {
             min_process_age_seconds: 1800, // 30 minutes (shorter than default)
             require_confirmation: Some(true), // Still interactive by default
             builtin_protection: true,
+            agent_session_window_seconds: DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
         },
 
         robot_mode: RobotMode {
@@ -240,7 +246,7 @@ fn developer_preset() -> Policy {
 
         fdr_control: FdrControl {
             enabled: true,
-            method: FdrMethod::Bh,
+            method: FdrMethod::Bayesian,
             alpha: 0.10, // Higher FDR tolerance (10%)
             min_candidates: None,
             lfdr_null: Vec::new(),
@@ -271,6 +277,7 @@ fn developer_preset() -> Policy {
 /// - Strict data loss gates
 fn server_preset() -> Policy {
     Policy {
+        signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:server".to_string()),
         description: Some(
@@ -286,6 +293,7 @@ fn server_preset() -> Policy {
         loss_matrix: LossMatrix {
             // Very high penalty for killing useful processes
             useful: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(1.0),
                 throttle: Some(2.0),
@@ -294,6 +302,7 @@ fn server_preset() -> Policy {
                 renice: Some(0.5),
             },
             useful_bad: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(0.5),
                 throttle: Some(1.0),
@@ -302,6 +311,7 @@ fn server_preset() -> Policy {
                 renice: Some(0.3),
             },
             abandoned: LossRow {
+                cap_memory: None,
                 keep: 3.0, // Lower penalty for keeping abandoned (prefer false negatives)
                 // Non-terminal actions leave the abandoned process's resources held
                 // (see LossMatrix::default docs), so they stay close to `keep`.
@@ -312,6 +322,7 @@ fn server_preset() -> Policy {
                 renice: Some(2.7),
             },
             zombie: LossRow {
+                cap_memory: None,
                 keep: 2.0,
                 pause: Some(2.0),
                 throttle: Some(2.0),
@@ -417,6 +428,7 @@ fn server_preset() -> Policy {
             min_process_age_seconds: 14400, // 4 hours
             require_confirmation: Some(true),
             builtin_protection: true,
+            agent_session_window_seconds: DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
         },
 
         robot_mode: RobotMode {
@@ -439,9 +451,9 @@ fn server_preset() -> Policy {
 
         fdr_control: FdrControl {
             enabled: true,
-            method: FdrMethod::By,   // Benjamini-Yekutieli (stricter)
+            method: FdrMethod::Bayesian,
             alpha: 0.01,             // Very low FDR tolerance (1%)
-            min_candidates: Some(3), // Require multiple candidates
+            min_candidates: Some(3), // Advisory; small execution subsets are still gated
             lfdr_null: Vec::new(),
             alpha_investing: Some(AlphaInvesting {
                 w0: Some(0.01),
@@ -467,6 +479,7 @@ fn server_preset() -> Policy {
             psi_avg10_high: 30.0,
             weights: crate::policy::LoadWeights::default(),
             multipliers: crate::policy::LoadMultipliers::default(),
+            pressure: crate::policy::PressureLossConfig::default(),
         },
 
         decision_time_bound: DecisionTimeBound {
@@ -490,6 +503,7 @@ fn server_preset() -> Policy {
 /// - Conservative to avoid breaking builds
 fn ci_preset() -> Policy {
     Policy {
+        signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:ci".to_string()),
         description: Some("CI preset: headless operation for CI/CD pipelines".to_string()),
@@ -504,6 +518,7 @@ fn ci_preset() -> Policy {
         loss_matrix: LossMatrix {
             // Conservative - CI should not break builds
             useful: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(0.5),
                 throttle: Some(1.0),
@@ -512,6 +527,7 @@ fn ci_preset() -> Policy {
                 renice: Some(0.3),
             },
             useful_bad: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(0.3),
                 throttle: Some(0.5),
@@ -520,6 +536,7 @@ fn ci_preset() -> Policy {
                 renice: Some(0.2),
             },
             abandoned: LossRow {
+                cap_memory: None,
                 keep: 5.0,
                 // Non-terminal actions leave the abandoned process's resources held
                 // (see LossMatrix::default docs), so they stay close to `keep`.
@@ -530,6 +547,7 @@ fn ci_preset() -> Policy {
                 renice: Some(4.5),
             },
             zombie: LossRow {
+                cap_memory: None,
                 keep: 3.0,
                 pause: Some(3.0),
                 throttle: Some(3.0),
@@ -585,6 +603,7 @@ fn ci_preset() -> Policy {
             min_process_age_seconds: 3600, // 1 hour (long enough for most CI jobs)
             require_confirmation: Some(false), // NO interactive prompts
             builtin_protection: true,
+            agent_session_window_seconds: DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
         },
 
         robot_mode: RobotMode {
@@ -603,7 +622,7 @@ fn ci_preset() -> Policy {
 
         fdr_control: FdrControl {
             enabled: true,
-            method: FdrMethod::Bh,
+            method: FdrMethod::Bayesian,
             alpha: 0.05,
             min_candidates: None,
             lfdr_null: Vec::new(),
@@ -642,6 +661,7 @@ fn ci_preset() -> Policy {
 /// - Detailed audit logging
 fn paranoid_preset() -> Policy {
     Policy {
+        signal: SignalPolicy::default(),
         schema_version: "1.0.0".to_string(),
         policy_id: Some("preset:paranoid".to_string()),
         description: Some("Paranoid preset: maximum safety for critical systems".to_string()),
@@ -653,6 +673,7 @@ fn paranoid_preset() -> Policy {
         loss_matrix: LossMatrix {
             // Extremely high penalty for false positives
             useful: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(5.0),
                 throttle: Some(10.0),
@@ -661,6 +682,7 @@ fn paranoid_preset() -> Policy {
                 renice: Some(2.0),
             },
             useful_bad: LossRow {
+                cap_memory: None,
                 keep: 0.0,
                 pause: Some(2.0),
                 throttle: Some(5.0),
@@ -669,6 +691,7 @@ fn paranoid_preset() -> Policy {
                 renice: Some(1.0),
             },
             abandoned: LossRow {
+                cap_memory: None,
                 keep: 1.0, // Very low penalty for keeping abandoned
                 pause: Some(0.5),
                 throttle: Some(1.0),
@@ -677,6 +700,7 @@ fn paranoid_preset() -> Policy {
                 renice: Some(0.5),
             },
             zombie: LossRow {
+                cap_memory: None,
                 keep: 0.5,
                 pause: Some(0.3),
                 throttle: Some(0.3),
@@ -841,6 +865,7 @@ fn paranoid_preset() -> Policy {
             min_process_age_seconds: 86400, // 24 hours
             require_confirmation: Some(true),
             builtin_protection: true,
+            agent_session_window_seconds: DEFAULT_AGENT_SESSION_WINDOW_SECONDS,
         },
 
         robot_mode: RobotMode {
@@ -864,9 +889,9 @@ fn paranoid_preset() -> Policy {
 
         fdr_control: FdrControl {
             enabled: true,
-            method: FdrMethod::By,   // Strictest method
+            method: FdrMethod::Bayesian,
             alpha: 0.001,            // Extremely low FDR tolerance (0.1%)
-            min_candidates: Some(5), // Require many candidates before acting
+            min_candidates: Some(5), // Advisory; small execution subsets are still gated
             lfdr_null: Vec::new(),
             alpha_investing: Some(AlphaInvesting {
                 w0: Some(0.001),
@@ -896,6 +921,7 @@ fn paranoid_preset() -> Policy {
                 reversible_min: 0.3,
                 risky_max: 3.0,
             },
+            pressure: crate::policy::PressureLossConfig::default(),
         },
 
         decision_time_bound: DecisionTimeBound {
@@ -1205,7 +1231,7 @@ mod tests {
     #[test]
     fn developer_fdr_10pct() {
         let p = get_preset(PresetName::Developer);
-        assert_eq!(p.fdr_control.method, FdrMethod::Bh);
+        assert_eq!(p.fdr_control.method, FdrMethod::Bayesian);
         assert!((p.fdr_control.alpha - 0.10).abs() < 1e-9);
     }
 
@@ -1245,7 +1271,7 @@ mod tests {
     #[test]
     fn server_fdr_1pct() {
         let p = get_preset(PresetName::Server);
-        assert_eq!(p.fdr_control.method, FdrMethod::By);
+        assert_eq!(p.fdr_control.method, FdrMethod::Bayesian);
         assert!((p.fdr_control.alpha - 0.01).abs() < 1e-9);
         assert!(p.fdr_control.alpha_investing.is_some());
     }
@@ -1352,7 +1378,7 @@ mod tests {
     #[test]
     fn paranoid_fdr_0_1pct() {
         let p = get_preset(PresetName::Paranoid);
-        assert_eq!(p.fdr_control.method, FdrMethod::By);
+        assert_eq!(p.fdr_control.method, FdrMethod::Bayesian);
         assert!((p.fdr_control.alpha - 0.001).abs() < 1e-9);
         assert_eq!(p.fdr_control.min_candidates, Some(5));
     }

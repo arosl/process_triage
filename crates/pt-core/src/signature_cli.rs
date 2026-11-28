@@ -4,11 +4,16 @@
 //! for managing user-defined process signatures.
 
 use crate::exit_codes::ExitCode;
+use crate::fleet::transfer::TransferImport;
 use crate::output::encode_toon_value;
-use crate::supervision::pattern_persistence::{AllPatternStats, DisabledPatterns};
+use crate::supervision::pattern_persistence::{
+    AllPatternStats, DisabledPatterns, SignatureCatalog, SignatureOrigin,
+};
 use crate::supervision::signature::{ProcessMatchContext, SignaturePriors};
+#[cfg(test)]
+use crate::supervision::SignatureDatabase;
 use crate::supervision::{
-    SignatureDatabase, SignaturePatterns, SignatureSchema, SupervisorCategory, SupervisorSignature,
+    SignaturePatterns, SignatureSchema, SupervisorCategory, SupervisorSignature,
     SCHEMA_VERSION as SIG_SCHEMA_VERSION,
 };
 use clap::{Args, Subcommand};
@@ -36,9 +41,9 @@ pub struct SignatureArgs {
 /// Signature subcommands
 #[derive(Subcommand, Debug)]
 pub enum SignatureCommands {
-    /// List all signatures (built-in and user-defined)
+    /// List effective built-in, learned, custom, and user signatures
     List {
-        /// Only show user-defined signatures
+        /// Only show user-managed signatures (including learned and imported)
         #[arg(long)]
         user_only: bool,
         /// Only show built-in signatures
@@ -104,13 +109,13 @@ pub enum SignatureCommands {
         #[arg(long)]
         all: bool,
     },
-    /// Validate user signatures file
+    /// Validate all configured signature sources and disabled-pattern state
     Validate,
-    /// Export signatures to a file
+    /// Export active effective signatures to a file
     Export {
         /// Output file path
         output: String,
-        /// Only export user signatures
+        /// Only export user-managed signatures (including learned and imported)
         #[arg(long)]
         user_only: bool,
     },
@@ -233,40 +238,108 @@ fn legacy_read_dir_in(
         .map(Path::to_path_buf)
 }
 
-/// Load user signatures from a config directory
-pub fn load_user_signatures(config_dir: &Path) -> Option<SignatureSchema> {
-    let path = readable_config_file(config_dir, user_signatures_path);
-    if path.exists() {
-        match std::fs::read_to_string(&path) {
-            Ok(content) => match SignatureSchema::from_json(&content) {
-                Ok(schema) => Some(schema),
-                Err(e) => {
-                    eprintln!("Warning: Failed to load user signatures: {}", e);
-                    None
-                }
-            },
-            Err(e) => {
-                eprintln!("Warning: Failed to read user signatures: {}", e);
-                None
-            }
-        }
-    } else {
-        None
+/// Load user signatures, distinguishing an absent optional file from unreadable
+/// or invalid configuration. Only a genuinely absent default file permits the
+/// legacy-location fallback; a failed read must not silently select another model.
+pub fn try_load_user_signatures(
+    config_dir: &Path,
+) -> Result<Option<SignatureSchema>, std::io::Error> {
+    try_load_user_signatures_in(
+        config_dir,
+        &crate::config::default_config_dir(),
+        crate::config::legacy_signature_config_dir().as_deref(),
+    )
+}
+
+fn try_load_user_signatures_in(
+    config_dir: &Path,
+    default_dir: &Path,
+    legacy_dir: Option<&Path>,
+) -> Result<Option<SignatureSchema>, std::io::Error> {
+    if let Some(schema) = read_user_signatures(&user_signatures_path(config_dir))? {
+        return Ok(Some(schema));
+    }
+    match legacy_read_dir_in(config_dir, default_dir, legacy_dir) {
+        Some(legacy) => read_user_signatures(&user_signatures_path(&legacy)),
+        None => Ok(None),
     }
 }
 
-/// Save user signatures to a config directory
+fn read_user_signatures(path: &Path) -> Result<Option<SignatureSchema>, std::io::Error> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) => {
+            // A dangling configured symlink is a broken model input, not an
+            // absent optional file that may be replaced with defaults.
+            let error = if error.kind() == std::io::ErrorKind::NotFound {
+                match std::fs::symlink_metadata(path) {
+                    Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(None);
+                    }
+                    Err(metadata_error) => metadata_error,
+                    Ok(_) => error,
+                }
+            } else {
+                error
+            };
+            return Err(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "failed to read user signatures at {}: {error}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    SignatureSchema::from_json(&content)
+        .map(Some)
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "failed to parse user signatures at {}: {error}",
+                    path.display()
+                ),
+            )
+        })
+}
+
+/// Load optional signatures for best-effort read-only displays. Callers that
+/// evaluate a complete model or save changes must use [`try_load_user_signatures`].
+pub fn load_user_signatures(config_dir: &Path) -> Option<SignatureSchema> {
+    match try_load_user_signatures(config_dir) {
+        Ok(schema) => schema,
+        Err(error) => {
+            eprintln!("Warning: {error}");
+            None
+        }
+    }
+}
+
+fn begin_signature_update(config_dir: &Path) -> Result<TransferImport, std::io::Error> {
+    TransferImport::begin_writer(config_dir)
+        .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
+/// Replace user signatures while holding the same directory lock as fleet
+/// import. Read/modify/write callers must acquire the guard before their read.
 pub fn save_user_signatures(
     config_dir: &Path,
     schema: &SignatureSchema,
 ) -> Result<(), std::io::Error> {
-    let path = user_signatures_path(config_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let content = serde_json::to_string_pretty(schema)
+    let writer = begin_signature_update(config_dir)?;
+    save_user_signatures_with_writer(&writer, schema)
+}
+
+fn save_user_signatures_with_writer(
+    writer: &TransferImport,
+    schema: &SignatureSchema,
+) -> Result<(), std::io::Error> {
+    let content = serde_json::to_vec_pretty(schema)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&path, content)
+    writer
+        .write_json(Path::new("signatures.json"), &content)
+        .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 /// Get the path to disabled signatures file
@@ -279,19 +352,55 @@ fn pattern_stats_path(config_dir: &Path) -> PathBuf {
     config_dir.join("pattern_stats.json")
 }
 
-/// Save disabled patterns to a config directory
+/// Replace disabled patterns under the shared configuration writer lock.
 pub fn save_disabled_patterns(
     config_dir: &Path,
     disabled: &DisabledPatterns,
 ) -> Result<(), std::io::Error> {
-    let path = disabled_signatures_path(config_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let writer = begin_signature_update(config_dir)?;
+    save_disabled_patterns_with_writer(&writer, disabled)
+}
+
+fn save_disabled_patterns_with_writer(
+    writer: &TransferImport,
+    disabled: &DisabledPatterns,
+) -> Result<(), std::io::Error> {
+    let content = serde_json::to_vec_pretty(disabled)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    writer
+        .write_json(Path::new("patterns/disabled.json"), &content)
+        .map_err(|error| std::io::Error::other(error.to_string()))
+}
+
+/// An unreadable or malformed disabled set must never become an empty set on
+/// save. Only a genuinely absent primary file may use the legacy location.
+fn load_disabled_patterns_for_update(
+    config_dir: &Path,
+) -> Result<DisabledPatterns, std::io::Error> {
+    let primary = disabled_signatures_path(config_dir);
+    let path = match std::fs::symlink_metadata(&primary) {
+        Ok(_) => primary,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match legacy_read_dir(config_dir) {
+                Some(legacy) => disabled_signatures_path(&legacy),
+                None => return Ok(DisabledPatterns::default()),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    match std::fs::read(&path) {
+        Ok(content) => serde_json::from_slice(&content)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(DisabledPatterns::default())
+                }
+                _ => Err(error),
+            }
+        }
+        Err(error) => Err(error),
     }
-    // Convert PersistenceError to io::Error for compatibility
-    disabled
-        .save_to_file(&path)
-        .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Parse a category string into SupervisorCategory
@@ -376,45 +485,33 @@ fn run_signature_list(
 ) -> ExitCode {
     let session_id = SessionId::new();
     let mut all_sigs: Vec<serde_json::Value> = Vec::new();
-
-    // Load built-in signatures
-    if !user_only {
-        let mut db = SignatureDatabase::new();
-        db.add_default_signatures();
-        for sig in db.signatures() {
-            if let Some(cat) = category_filter {
-                if sig.category != cat {
-                    continue;
-                }
-            }
-            all_sigs.push(serde_json::json!({
-                "name": sig.name,
-                "category": format!("{:?}", sig.category),
-                "source": "builtin",
-                "priority": sig.priority,
-                "confidence": sig.confidence_weight,
-            }));
+    let catalog = match SignatureCatalog::load(config_dir) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!("Cannot load signature catalog: {error}");
+            return ExitCode::ArgsError;
         }
-    }
-
-    // Load user signatures
-    if !builtin_only {
-        if let Some(user_schema) = load_user_signatures(config_dir) {
-            for sig in &user_schema.signatures {
-                if let Some(cat) = category_filter {
-                    if sig.category != cat {
-                        continue;
-                    }
-                }
-                all_sigs.push(serde_json::json!({
-                    "name": sig.name,
-                    "category": format!("{:?}", sig.category),
-                    "source": "user",
-                    "priority": sig.priority,
-                    "confidence": sig.confidence_weight,
-                }));
-            }
+    };
+    for entry in &catalog.entries {
+        let builtin = entry.origin == SignatureOrigin::BuiltIn;
+        if (user_only && builtin) || (builtin_only && !builtin) {
+            continue;
         }
+        let sig = &entry.signature;
+        if category_filter.is_some_and(|category| sig.category != category) {
+            continue;
+        }
+        all_sigs.push(serde_json::json!({
+            "name": sig.name,
+            "category": format!("{:?}", sig.category),
+            "source": entry.origin.as_str(),
+            "provenance": entry.source,
+            "lifecycle": entry.lifecycle,
+            "active": entry.is_active(),
+            "disabled": entry.disabled,
+            "priority": sig.priority,
+            "confidence": sig.confidence_weight,
+        }));
     }
 
     // Sort by priority (higher first)
@@ -441,12 +538,14 @@ fn run_signature_list(
             println!();
             for sig in &all_sigs {
                 println!(
-                    "  {} ({}) [{}] priority={} confidence={}",
+                    "  {} ({}) [{}] priority={} confidence={} active={} disabled={}",
                     sig["name"].as_str().unwrap_or("?"),
                     sig["category"].as_str().unwrap_or("?"),
                     sig["source"].as_str().unwrap_or("?"),
                     sig["priority"],
-                    sig["confidence"]
+                    sig["confidence"],
+                    sig["active"],
+                    sig["disabled"]
                 );
             }
         }
@@ -457,90 +556,68 @@ fn run_signature_list(
 
 fn run_signature_show(format: &OutputFormat, config_dir: &Path, name: &str) -> ExitCode {
     let session_id = SessionId::new();
-
-    // Check built-in first
-    let mut db = SignatureDatabase::new();
-    db.add_default_signatures();
-
-    for sig in db.signatures() {
-        if sig.name == name {
-            let output = serde_json::json!({
-                "schema_version": SCHEMA_VERSION,
-                "session_id": session_id.0,
-                "generated_at": chrono::Utc::now().to_rfc3339(),
-                "command": "signature show",
-                "source": "builtin",
-                "signature": {
-                    "name": sig.name,
-                    "category": format!("{:?}", sig.category),
-                    "patterns": sig.patterns,
-                    "priority": sig.priority,
-                    "confidence": sig.confidence_weight,
-                    "notes": sig.notes,
-                }
-            });
-            match format {
-                OutputFormat::Json | OutputFormat::Toon => {
-                    println!("{}", format_signature_output(format, output));
-                }
-                _ => {
-                    println!("# Signature: {} (builtin)", name);
-                    println!();
-                    println!("  Category: {:?}", sig.category);
-                    println!("  Priority: {}", sig.priority);
-                    println!("  Confidence: {}", sig.confidence_weight);
-                    if let Some(ref notes) = sig.notes {
-                        println!("  Notes: {}", notes);
-                    }
-                    println!("  Patterns: {:?}", sig.patterns);
-                }
+    let catalog = match SignatureCatalog::load(config_dir) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!("Cannot load signature catalog: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
+    let Some(entry) = catalog
+        .entries
+        .iter()
+        .find(|entry| entry.signature.name == name)
+    else {
+        eprintln!("Signature '{}' not found", name);
+        return ExitCode::ArgsError;
+    };
+    let sig = &entry.signature;
+    let output = serde_json::json!({
+        "schema_version": SCHEMA_VERSION,
+        "session_id": session_id.0,
+        "generated_at": chrono::Utc::now().to_rfc3339(),
+        "command": "signature show",
+        "source": entry.origin.as_str(),
+        "provenance": entry.source,
+        "lifecycle": entry.lifecycle,
+        "active": entry.is_active(),
+        "disabled": entry.disabled,
+        "signature": {
+            "name": sig.name,
+            "category": format!("{:?}", sig.category),
+            "patterns": sig.patterns,
+            "priority": sig.priority,
+            "confidence": sig.confidence_weight,
+            "notes": sig.notes,
+            "priors": sig.priors,
+            "expectations": sig.expectations,
+            "builtin": sig.builtin,
+        }
+    });
+    match format {
+        OutputFormat::Json | OutputFormat::Toon => {
+            println!("{}", format_signature_output(format, output));
+        }
+        _ => {
+            println!("# Signature: {} ({})", name, entry.origin.as_str());
+            println!();
+            println!("  Category: {:?}", sig.category);
+            println!("  Priority: {}", sig.priority);
+            println!("  Confidence: {}", sig.confidence_weight);
+            println!("  Active: {}", entry.is_active());
+            println!("  Disabled: {}", entry.disabled);
+            if let Some(lifecycle) = entry.lifecycle {
+                println!("  Lifecycle: {:?}", lifecycle);
             }
-            return ExitCode::Clean;
+            if let Some(ref notes) = sig.notes {
+                println!("  Notes: {}", notes);
+            }
+            println!("  Patterns: {:?}", sig.patterns);
+            println!("  Priors: {:?}", sig.priors);
+            println!("  Expectations: {:?}", sig.expectations);
         }
     }
-
-    // Check user signatures
-    if let Some(user_schema) = load_user_signatures(config_dir) {
-        for sig in &user_schema.signatures {
-            if sig.name == name {
-                let output = serde_json::json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "session_id": session_id.0,
-                    "generated_at": chrono::Utc::now().to_rfc3339(),
-                    "command": "signature show",
-                    "source": "user",
-                    "signature": {
-                        "name": sig.name,
-                        "category": format!("{:?}", sig.category),
-                        "patterns": sig.patterns,
-                        "priority": sig.priority,
-                        "confidence": sig.confidence_weight,
-                        "notes": sig.notes,
-                    }
-                });
-                match format {
-                    OutputFormat::Json | OutputFormat::Toon => {
-                        println!("{}", format_signature_output(format, output));
-                    }
-                    _ => {
-                        println!("# Signature: {} (user)", name);
-                        println!();
-                        println!("  Category: {:?}", sig.category);
-                        println!("  Priority: {}", sig.priority);
-                        println!("  Confidence: {}", sig.confidence_weight);
-                        if let Some(ref notes) = sig.notes {
-                            println!("  Notes: {}", notes);
-                        }
-                        println!("  Patterns: {:?}", sig.patterns);
-                    }
-                }
-                return ExitCode::Clean;
-            }
-        }
-    }
-
-    eprintln!("Signature '{}' not found", name);
-    ExitCode::ArgsError
+    ExitCode::Clean
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -591,12 +668,29 @@ fn run_signature_add(
         expectations: Default::default(),
     };
 
+    // Serialize the entire read/modify/write against fleet publication and
+    // other signature commands, not just the final rename.
+    let writer = match begin_signature_update(config_dir) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("Cannot update user signatures: {error}");
+            return ExitCode::IoError;
+        }
+    };
+
     // Load or create user schema
-    let mut schema = load_user_signatures(config_dir).unwrap_or_else(|| SignatureSchema {
-        schema_version: SIG_SCHEMA_VERSION,
-        signatures: Vec::new(),
-        metadata: None,
-    });
+    let mut schema = match try_load_user_signatures(config_dir) {
+        Ok(Some(schema)) => schema,
+        Ok(None) => SignatureSchema {
+            schema_version: SIG_SCHEMA_VERSION,
+            signatures: Vec::new(),
+            metadata: None,
+        },
+        Err(error) => {
+            eprintln!("Cannot update user signatures: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
 
     // Check for duplicate
     if schema.signatures.iter().any(|s| s.name == name) {
@@ -607,7 +701,7 @@ fn run_signature_add(
     schema.signatures.push(new_sig);
 
     // Save
-    if let Err(e) = save_user_signatures(config_dir, &schema) {
+    if let Err(e) = save_user_signatures_with_writer(&writer, &schema) {
         eprintln!("Failed to save signature: {}", e);
         return ExitCode::ArgsError;
     }
@@ -653,11 +747,23 @@ fn run_signature_remove(
 ) -> ExitCode {
     let session_id = SessionId::new();
 
+    let writer = match begin_signature_update(config_dir) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("Cannot update user signatures: {error}");
+            return ExitCode::IoError;
+        }
+    };
+
     // Load user signatures
-    let mut schema = match load_user_signatures(config_dir) {
-        Some(s) => s,
-        None => {
+    let mut schema = match try_load_user_signatures(config_dir) {
+        Ok(Some(schema)) => schema,
+        Ok(None) => {
             eprintln!("No user signatures file found");
+            return ExitCode::ArgsError;
+        }
+        Err(error) => {
+            eprintln!("Cannot update user signatures: {error}");
             return ExitCode::ArgsError;
         }
     };
@@ -677,7 +783,7 @@ fn run_signature_remove(
     }
 
     // Save
-    if let Err(e) = save_user_signatures(config_dir, &schema) {
+    if let Err(e) = save_user_signatures_with_writer(&writer, &schema) {
         eprintln!("Failed to save: {}", e);
         return ExitCode::ArgsError;
     }
@@ -711,16 +817,14 @@ fn run_signature_test(
 ) -> ExitCode {
     let session_id = SessionId::new();
 
-    // Build a database with both built-in and user signatures
-    let mut db = SignatureDatabase::new();
-    db.add_default_signatures();
-
-    // Add user signatures
-    if let Some(user_schema) = load_user_signatures(config_dir) {
-        for sig in user_schema.signatures {
-            let _ = db.add(sig);
+    // Use exactly the active, precedence-resolved signatures used for scoring.
+    let db = match crate::scoring::try_load_signature_database(config_dir) {
+        Ok(database) => database,
+        Err(error) => {
+            eprintln!("Cannot load signature catalog: {error}");
+            return ExitCode::ArgsError;
         }
-    }
+    };
 
     // Build match context
     let ctx = ProcessMatchContext {
@@ -787,74 +891,61 @@ fn run_signature_test(
 
 fn run_signature_validate(format: &OutputFormat, config_dir: &Path) -> ExitCode {
     let session_id = SessionId::new();
-    let path = readable_config_file(config_dir, user_signatures_path);
-
-    if !path.exists() {
-        match format {
-            OutputFormat::Json | OutputFormat::Toon => {
-                let output = serde_json::json!({
-                    "schema_version": SCHEMA_VERSION,
-                    "session_id": session_id.0,
-                    "generated_at": chrono::Utc::now().to_rfc3339(),
-                    "command": "signature validate",
-                    "status": "no_file",
-                    "message": "No user signatures file found",
-                });
-                println!("{}", format_signature_output(format, output));
+    match SignatureCatalog::load(config_dir) {
+        Ok(catalog) => {
+            let active_count = catalog
+                .entries
+                .iter()
+                .filter(|entry| entry.is_active())
+                .count();
+            let disabled_count = catalog
+                .entries
+                .iter()
+                .filter(|entry| entry.disabled)
+                .count();
+            match format {
+                OutputFormat::Json | OutputFormat::Toon => {
+                    let output = serde_json::json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "session_id": session_id.0,
+                        "generated_at": chrono::Utc::now().to_rfc3339(),
+                        "command": "signature validate",
+                        "status": "valid",
+                        "path": config_dir.display().to_string(),
+                        "signature_count": catalog.entries.len(),
+                        "active_count": active_count,
+                        "disabled_count": disabled_count,
+                    });
+                    println!("{}", format_signature_output(format, output));
+                }
+                _ => {
+                    println!("Signature configuration is valid");
+                    println!("  Config: {}", config_dir.display());
+                    println!(
+                        "  Signatures: {} ({} active, {} disabled)",
+                        catalog.entries.len(),
+                        active_count,
+                        disabled_count
+                    );
+                }
             }
-            _ => {
-                println!("No user signatures file found at: {}", path.display());
-            }
+            ExitCode::Clean
         }
-        return ExitCode::Clean;
-    }
-
-    match std::fs::read_to_string(&path) {
-        Ok(content) => match serde_json::from_str::<SignatureSchema>(&content) {
-            Ok(schema) => {
-                match format {
-                    OutputFormat::Json | OutputFormat::Toon => {
-                        let output = serde_json::json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "session_id": session_id.0,
-                            "generated_at": chrono::Utc::now().to_rfc3339(),
-                            "command": "signature validate",
-                            "status": "valid",
-                            "path": path.display().to_string(),
-                            "signature_count": schema.signatures.len(),
-                        });
-                        println!("{}", format_signature_output(format, output));
-                    }
-                    _ => {
-                        println!("User signatures file is valid");
-                        println!("  Path: {}", path.display());
-                        println!("  Signatures: {}", schema.signatures.len());
-                    }
+        Err(error) => {
+            match format {
+                OutputFormat::Json | OutputFormat::Toon => {
+                    let output = serde_json::json!({
+                        "schema_version": SCHEMA_VERSION,
+                        "session_id": session_id.0,
+                        "generated_at": chrono::Utc::now().to_rfc3339(),
+                        "command": "signature validate",
+                        "status": "invalid",
+                        "error": error.to_string(),
+                    });
+                    println!("{}", format_signature_output(format, output));
                 }
-                ExitCode::Clean
+                _ => eprintln!("Invalid signature configuration: {error}"),
             }
-            Err(e) => {
-                match format {
-                    OutputFormat::Json | OutputFormat::Toon => {
-                        let output = serde_json::json!({
-                            "schema_version": SCHEMA_VERSION,
-                            "session_id": session_id.0,
-                            "generated_at": chrono::Utc::now().to_rfc3339(),
-                            "command": "signature validate",
-                            "status": "invalid",
-                            "error": e.to_string(),
-                        });
-                        println!("{}", format_signature_output(format, output));
-                    }
-                    _ => {
-                        eprintln!("Invalid user signatures file: {}", e);
-                    }
-                }
-                ExitCode::ArgsError
-            }
-        },
-        Err(e) => {
-            eprintln!("Failed to read signatures file: {}", e);
             ExitCode::ArgsError
         }
     }
@@ -868,23 +959,24 @@ fn run_signature_export(
 ) -> ExitCode {
     let session_id = SessionId::new();
 
-    let mut all_sigs = Vec::new();
-
-    // Load built-in signatures
-    if !user_only {
-        let mut db = SignatureDatabase::new();
-        db.add_default_signatures();
-        for sig in db.signatures() {
-            all_sigs.push(sig.clone());
+    let catalog = match SignatureCatalog::load(config_dir) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!("Cannot export signature catalog: {error}");
+            return ExitCode::ArgsError;
         }
-    }
-
-    // Load user signatures
-    if let Some(user_schema) = load_user_signatures(config_dir) {
-        for sig in user_schema.signatures {
-            all_sigs.push(sig);
-        }
-    }
+    };
+    // A plain SignatureSchema has no disabled/lifecycle state. Only active
+    // winners may be flattened into it; otherwise importing this export would
+    // resurrect signatures the user explicitly excluded from inference.
+    let all_sigs = catalog
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.is_active() && (!user_only || entry.origin != SignatureOrigin::BuiltIn)
+        })
+        .map(|entry| entry.signature.clone())
+        .collect();
 
     let export_schema = SignatureSchema {
         schema_version: SIG_SCHEMA_VERSION,
@@ -1018,12 +1110,33 @@ fn run_signature_import(
         return ExitCode::Clean;
     }
 
+    // Preview stays read-only. A real merge acquires the shared writer guard
+    // before reading the existing signatures and holds it through publication.
+    let writer = if dry_run {
+        None
+    } else {
+        match begin_signature_update(config_dir) {
+            Ok(writer) => Some(writer),
+            Err(error) => {
+                eprintln!("Cannot update user signatures: {error}");
+                return ExitCode::IoError;
+            }
+        }
+    };
+
     // Load existing user signatures for merge
-    let existing = load_user_signatures(config_dir).unwrap_or_else(|| SignatureSchema {
-        schema_version: SIG_SCHEMA_VERSION,
-        signatures: Vec::new(),
-        metadata: None,
-    });
+    let existing = match try_load_user_signatures(config_dir) {
+        Ok(Some(schema)) => schema,
+        Ok(None) => SignatureSchema {
+            schema_version: SIG_SCHEMA_VERSION,
+            signatures: Vec::new(),
+            metadata: None,
+        },
+        Err(error) => {
+            eprintln!("Cannot update user signatures: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
 
     let existing_names: std::collections::HashSet<String> =
         existing.signatures.iter().map(|s| s.name.clone()).collect();
@@ -1080,7 +1193,12 @@ fn run_signature_import(
         }
     }
 
-    if let Err(e) = save_user_signatures(config_dir, &merged) {
+    if let Err(e) = save_user_signatures_with_writer(
+        writer
+            .as_ref()
+            .expect("non-preview signature import holds the writer lock"),
+        &merged,
+    ) {
         eprintln!("Failed to save: {}", e);
         return ExitCode::IoError;
     }
@@ -1154,18 +1272,27 @@ fn run_signature_disable(
 ) -> ExitCode {
     let session_id = SessionId::new();
 
-    // First check if the signature exists (in either built-in or user signatures)
-    let mut db = SignatureDatabase::new();
-    db.add_default_signatures();
-
-    let mut found = db.signatures().iter().any(|s| s.name == name);
-
-    // Also check user signatures
-    if !found {
-        if let Some(user_schema) = load_user_signatures(config_dir) {
-            found = user_schema.signatures.iter().any(|s| s.name == name);
+    let writer = match begin_signature_update(config_dir) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("Cannot update disabled patterns: {error}");
+            return ExitCode::IoError;
         }
-    }
+    };
+
+    // Resolve every stored source, including already disabled entries, while
+    // holding the writer guard through publication of the disabled set.
+    let catalog = match SignatureCatalog::load(config_dir) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            eprintln!("Cannot inspect signature catalog: {error}");
+            return ExitCode::ArgsError;
+        }
+    };
+    let found = catalog
+        .entries
+        .iter()
+        .any(|entry| entry.signature.name == name);
 
     if !found {
         match format {
@@ -1186,17 +1313,12 @@ fn run_signature_disable(
     }
 
     // Load or create disabled patterns
-    let disabled_path = readable_config_file(config_dir, disabled_signatures_path);
-    let mut disabled = if disabled_path.exists() {
-        match DisabledPatterns::from_file(&disabled_path) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("Warning: Failed to load disabled patterns: {}", e);
-                DisabledPatterns::default()
-            }
+    let mut disabled = match load_disabled_patterns_for_update(config_dir) {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            eprintln!("Cannot update disabled patterns: {error}");
+            return ExitCode::ArgsError;
         }
-    } else {
-        DisabledPatterns::default()
     };
 
     // Check if already disabled
@@ -1222,7 +1344,7 @@ fn run_signature_disable(
     disabled.disable(name, reason);
 
     // Save
-    if let Err(e) = save_disabled_patterns(config_dir, &disabled) {
+    if let Err(e) = save_disabled_patterns_with_writer(&writer, &disabled) {
         eprintln!("Failed to save disabled patterns: {}", e);
         return ExitCode::ArgsError;
     }
@@ -1254,18 +1376,21 @@ fn run_signature_disable(
 fn run_signature_enable(format: &OutputFormat, config_dir: &Path, name: &str) -> ExitCode {
     let session_id = SessionId::new();
 
-    // Load disabled patterns
-    let disabled_path = readable_config_file(config_dir, disabled_signatures_path);
-    let mut disabled = if disabled_path.exists() {
-        match DisabledPatterns::from_file(&disabled_path) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("Warning: Failed to load disabled patterns: {}", e);
-                DisabledPatterns::default()
-            }
+    let writer = match begin_signature_update(config_dir) {
+        Ok(writer) => writer,
+        Err(error) => {
+            eprintln!("Cannot update disabled patterns: {error}");
+            return ExitCode::IoError;
         }
-    } else {
-        DisabledPatterns::default()
+    };
+
+    // Load disabled patterns
+    let mut disabled = match load_disabled_patterns_for_update(config_dir) {
+        Ok(disabled) => disabled,
+        Err(error) => {
+            eprintln!("Cannot update disabled patterns: {error}");
+            return ExitCode::ArgsError;
+        }
     };
 
     // Check if it's actually disabled
@@ -1292,7 +1417,7 @@ fn run_signature_enable(format: &OutputFormat, config_dir: &Path, name: &str) ->
     disabled.enable(name);
 
     // Save
-    if let Err(e) = save_disabled_patterns(config_dir, &disabled) {
+    if let Err(e) = save_disabled_patterns_with_writer(&writer, &disabled) {
         eprintln!("Failed to save disabled patterns: {}", e);
         return ExitCode::ArgsError;
     }
@@ -1579,6 +1704,262 @@ mod tests {
         let loaded = load_user_signatures(&config_dir).expect("load");
         assert_eq!(loaded.signatures, schema.signatures);
         assert!(!loaded.signatures[0].priors.is_empty());
+    }
+
+    fn signature_test_evidence_dir() -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("pt-signature-load-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).expect("signature evidence directory");
+        eprintln!("retained signature evidence: {}", directory.display());
+        directory
+    }
+
+    #[test]
+    fn strict_signature_loading_falls_back_only_for_a_missing_default_file() {
+        let root = signature_test_evidence_dir();
+        let default_dir = root.join("default");
+        let legacy_dir = root.join("legacy");
+        let override_dir = root.join("override");
+        let load = |directory: &Path| {
+            try_load_user_signatures_in(directory, &default_dir, Some(&legacy_dir))
+        };
+        assert!(load(&default_dir).unwrap().is_none());
+
+        let schema = test_schema(&["legacy-useful"]);
+        save_user_signatures(&legacy_dir, &schema).unwrap();
+        assert_eq!(
+            load(&default_dir).unwrap().unwrap().signatures,
+            schema.signatures
+        );
+        assert!(load(&override_dir).unwrap().is_none());
+
+        std::fs::create_dir(&default_dir).unwrap();
+        let invalid = b"{ interrupted signature save";
+        std::fs::write(user_signatures_path(&default_dir), invalid).unwrap();
+        let error = load(&default_dir).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("signatures.json"));
+        assert_eq!(
+            std::fs::read(user_signatures_path(&default_dir)).unwrap(),
+            invalid.as_slice()
+        );
+
+        // A directory is unreadable as signature JSON even under a root test
+        // runner, unlike a chmod-only permission fixture. Do not select legacy.
+        let unreadable_dir = root.join("unreadable");
+        std::fs::create_dir_all(user_signatures_path(&unreadable_dir)).unwrap();
+        assert!(
+            try_load_user_signatures_in(&unreadable_dir, &unreadable_dir, Some(&legacy_dir),)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_signature_link_cannot_silently_select_legacy_signatures() {
+        let root = signature_test_evidence_dir();
+        let default_dir = root.join("default");
+        let legacy_dir = root.join("legacy");
+        std::fs::create_dir(&default_dir).unwrap();
+        save_user_signatures(&legacy_dir, &test_schema(&["legacy-useful"])).unwrap();
+        let target = root.join("missing-signatures.json");
+        let path = user_signatures_path(&default_dir);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(
+            try_load_user_signatures_in(&default_dir, &default_dir, Some(&legacy_dir),).is_err()
+        );
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn signature_updates_preserve_an_invalid_existing_file() {
+        let root = signature_test_evidence_dir();
+        let original = b"{ interrupted signature save";
+        let destination = user_signatures_path(&root);
+        std::fs::write(&destination, original).unwrap();
+        assert_eq!(
+            run_signature_add(
+                &OutputFormat::Json,
+                &root,
+                "new-signature",
+                SupervisorCategory::Agent,
+                &["^new-signature$".to_string()],
+                &[],
+                &[],
+                0.8,
+                None,
+                100,
+                None,
+            ),
+            ExitCode::ArgsError
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), original.as_slice());
+
+        let source = root.join("import.json");
+        let mut schema = test_schema(&["imported-signature"]);
+        schema.signatures[0].patterns.process_names = vec!["^imported-signature$".to_string()];
+        std::fs::write(&source, serde_json::to_vec(&schema).unwrap()).unwrap();
+        assert_eq!(
+            run_signature_import(
+                &OutputFormat::Json,
+                &root,
+                source.to_str().unwrap(),
+                false,
+                None,
+            ),
+            ExitCode::ArgsError
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), original.as_slice());
+        assert_eq!(
+            run_signature_remove(&OutputFormat::Json, &root, "legacy-useful", true),
+            ExitCode::ArgsError
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), original.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signature_updates_share_the_fleet_writer_lock() {
+        let root = signature_test_evidence_dir();
+        save_user_signatures(&root, &test_schema(&["existing"])).unwrap();
+        let mut disabled = DisabledPatterns::default();
+        disabled.disable("existing", Some("recorded choice"));
+        save_disabled_patterns(&root, &disabled).unwrap();
+        let signatures_before = std::fs::read(user_signatures_path(&root)).unwrap();
+        let disabled_before = std::fs::read(disabled_signatures_path(&root)).unwrap();
+        let source = root.join("incoming.json");
+        let mut incoming = test_schema(&["imported"]);
+        incoming.signatures[0].patterns.process_names = vec!["^imported$".to_string()];
+        std::fs::write(&source, serde_json::to_vec(&incoming).unwrap()).unwrap();
+
+        // This is the real directory flock held by fleet publication. Other
+        // configuration writers must refuse before loading a stale merge base.
+        let fleet = TransferImport::begin(&root).unwrap();
+        for (operation, result) in [
+            (
+                "add",
+                run_signature_add(
+                    &OutputFormat::Json,
+                    &root,
+                    "new",
+                    SupervisorCategory::Agent,
+                    &["^new$".to_string()],
+                    &[],
+                    &[],
+                    0.8,
+                    None,
+                    100,
+                    None,
+                ),
+            ),
+            (
+                "remove",
+                run_signature_remove(&OutputFormat::Json, &root, "existing", true),
+            ),
+            (
+                "import",
+                run_signature_import(
+                    &OutputFormat::Json,
+                    &root,
+                    source.to_str().unwrap(),
+                    false,
+                    None,
+                ),
+            ),
+            (
+                "disable",
+                run_signature_disable(&OutputFormat::Json, &root, "existing", None),
+            ),
+            (
+                "enable",
+                run_signature_enable(&OutputFormat::Json, &root, "existing"),
+            ),
+        ] {
+            assert_eq!(
+                result,
+                ExitCode::IoError,
+                "{operation} bypassed fleet writer lock"
+            );
+        }
+        assert!(save_user_signatures(&root, &incoming).is_err());
+        assert!(save_disabled_patterns(&root, &DisabledPatterns::default()).is_err());
+        assert_eq!(
+            run_signature_import(
+                &OutputFormat::Json,
+                &root,
+                source.to_str().unwrap(),
+                true,
+                None
+            ),
+            ExitCode::Clean,
+            "read-only preview must not require the writer lock"
+        );
+        assert_eq!(
+            std::fs::read(user_signatures_path(&root)).unwrap(),
+            signatures_before
+        );
+        assert_eq!(
+            std::fs::read(disabled_signatures_path(&root)).unwrap(),
+            disabled_before
+        );
+        drop(fleet);
+
+        // Each successful command keeps one guard across its read and save;
+        // a nested self-locking save would fail these ordinary update paths.
+        assert_eq!(
+            run_signature_import(
+                &OutputFormat::Json,
+                &root,
+                source.to_str().unwrap(),
+                false,
+                None
+            ),
+            ExitCode::Clean
+        );
+        assert_eq!(
+            run_signature_disable(&OutputFormat::Json, &root, "imported", Some("new choice")),
+            ExitCode::Clean
+        );
+        assert_eq!(
+            run_signature_enable(&OutputFormat::Json, &root, "existing"),
+            ExitCode::Clean
+        );
+        let disabled = load_disabled_patterns_for_update(&root).unwrap();
+        assert!(!disabled.is_disabled("existing"));
+        assert!(disabled.is_disabled("imported"));
+        let schema = try_load_user_signatures(&root).unwrap().unwrap();
+        assert!(schema
+            .signatures
+            .iter()
+            .any(|signature| signature.name == "existing"));
+        assert!(schema
+            .signatures
+            .iter()
+            .any(|signature| signature.name == "imported"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signature_enable_and_disable_preserve_invalid_existing_choices() {
+        let root = signature_test_evidence_dir();
+        save_user_signatures(&root, &test_schema(&["existing"])).unwrap();
+        let destination = disabled_signatures_path(&root);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        let original = b"{ interrupted disabled-pattern save";
+        std::fs::write(&destination, original).unwrap();
+        assert_eq!(
+            run_signature_disable(&OutputFormat::Json, &root, "existing", Some("new choice")),
+            ExitCode::ArgsError
+        );
+        assert_eq!(
+            run_signature_enable(&OutputFormat::Json, &root, "existing"),
+            ExitCode::ArgsError
+        );
+        assert_eq!(std::fs::read(&destination).unwrap(), original);
     }
 
     /// Before GH #18, macOS kept user signatures in `~/Library/Application Support`;

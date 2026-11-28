@@ -154,6 +154,57 @@ pub fn parse_proc_status_content(content: &str) -> Option<ProcessStatus> {
     }
 }
 
+/// Parse the cheap memory counters in `/proc/PID/status` without inventing
+/// zeros for omitted fields (for example, a zombie's missing memory counters).
+/// Keep this separate from the identity parser: malformed optional memory
+/// evidence must not erase an otherwise valid UID/GID observation.
+pub fn parse_process_memory_status(content: &str) -> Result<super::ProcessMemoryUsage, String> {
+    let mut values = HashMap::new();
+    for line in content.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !matches!(
+            key,
+            "VmRSS" | "RssAnon" | "RssFile" | "RssShmem" | "VmSwap" | "Threads"
+        ) {
+            continue;
+        }
+        if values.insert(key, value.trim()).is_some() {
+            return Err(format!("duplicate {key} status field"));
+        }
+    }
+    let bytes = |key: &str| -> Result<u64, String> {
+        let value = values
+            .get(key)
+            .ok_or_else(|| format!("missing {key} status field"))?;
+        let mut fields = value.split_whitespace();
+        let count = fields
+            .next()
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or_else(|| format!("invalid {key} byte count"))?;
+        if fields.next() != Some("kB") || fields.next().is_some() {
+            return Err(format!("invalid {key} status unit (expected kB)"));
+        }
+        count
+            .checked_mul(1024)
+            .ok_or_else(|| format!("{key} byte count overflow"))
+    };
+    let threads = values
+        .get("Threads")
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|threads| *threads > 0)
+        .ok_or_else(|| "missing or invalid Threads status field".to_string())?;
+    Ok(super::ProcessMemoryUsage {
+        rss_bytes: bytes("VmRSS")?,
+        rss_anon_bytes: bytes("RssAnon")?,
+        rss_file_bytes: bytes("RssFile")?,
+        rss_shmem_bytes: bytes("RssShmem")?,
+        swap_bytes: bytes("VmSwap")?,
+        threads,
+    })
+}
+
 /// Read the target of /proc/[pid]/exe symlink.
 pub fn parse_proc_exe(pid: u32) -> Option<String> {
     let path = format!("/proc/{}/exe", pid);
@@ -181,10 +232,10 @@ pub struct FdInfo {
     /// Device count.
     pub devices: usize,
     /// Open files with details (paths, modes).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub open_files: Vec<OpenFile>,
     /// Critical open write handles (safety-relevant).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub critical_writes: Vec<CriticalFile>,
 }
 
@@ -412,7 +463,10 @@ pub fn read_required_proc_stat(pid: u32) -> Result<ProcessStat, StatReadError> {
     parse_required_proc_stat_content(pid, content)
 }
 
-fn parse_required_proc_stat_content(pid: u32, content: &str) -> Result<ProcessStat, StatReadError> {
+pub(crate) fn parse_required_proc_stat_content(
+    pid: u32,
+    content: &str,
+) -> Result<ProcessStat, StatReadError> {
     let invalid = |reason: &str| StatReadError::Parse {
         pid,
         reason: reason.to_string(),
@@ -723,8 +777,9 @@ pub fn parse_fd_dir(dir: &Path, fdinfo_dir: Option<&Path>) -> Option<FdInfo> {
                 .and_then(|d| parse_fdinfo_flags(d.join(fd_num.to_string()).as_path()))
                 .unwrap_or_default();
 
-            // Record open file details for regular files
-            if fd_type == FdType::File || fd_type == FdType::Directory {
+            // Retain device descriptors too: deep GPU ownership is derived from
+            // actual handles, never from possibly unrelated vendor-reported PIDs.
+            if matches!(fd_type, FdType::File | FdType::Directory | FdType::Device) {
                 info.open_files.push(OpenFile {
                     fd: fd_num,
                     path: target_str.clone(),
@@ -733,7 +788,7 @@ pub fn parse_fd_dir(dir: &Path, fdinfo_dir: Option<&Path>) -> Option<FdInfo> {
                 });
 
                 // Check for critical files if open for writing
-                if mode.write {
+                if mode.write && fd_type != FdType::Device {
                     if let Some(critical) = detect_critical_file(fd_num, &target_str) {
                         info.critical_writes.push(critical);
                     }
@@ -793,7 +848,7 @@ fn has_ascii_suffix(path: &str, suffix: &str) -> bool {
 }
 
 /// Detect if a file path is a critical file for safety gates.
-fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> {
+pub(crate) fn detect_critical_file(fd: u32, path: &str) -> Option<CriticalFile> {
     // SQLite WAL and journal files - HARD block (active transaction in progress)
     let is_sqlite_wal = has_ascii_suffix(path, "-wal")
         || has_ascii_suffix(path, "-shm")
@@ -1079,6 +1134,45 @@ pub fn parse_environ_content(content: &[u8]) -> Option<HashMap<String, String>> 
 mod tests {
     use super::*;
 
+    const MEMORY_STATUS: &str = "Name:\tworker\nUid:\t1000 1000 1000 1000\nVmRSS:\t12 kB\nRssAnon:\t8 kB\nRssFile:\t3 kB\nRssShmem:\t1 kB\nVmSwap:\t4 kB\nThreads:\t2\n";
+
+    #[test]
+    fn memory_status_preserves_units_components_swap_and_threads() {
+        let memory = parse_process_memory_status(MEMORY_STATUS).unwrap();
+        assert_eq!(memory.rss_bytes, 12 * 1024);
+        assert_eq!(memory.rss_anon_bytes, 8 * 1024);
+        assert_eq!(memory.rss_file_bytes, 3 * 1024);
+        assert_eq!(memory.rss_shmem_bytes, 1024);
+        assert_eq!(memory.swap_bytes, 4 * 1024);
+        assert_eq!(memory.threads, 2);
+        let zero_swap = MEMORY_STATUS.replace("VmSwap:\t4 kB", "VmSwap:\t0 kB");
+        assert_eq!(
+            parse_process_memory_status(&zero_swap).unwrap().swap_bytes,
+            0
+        );
+    }
+
+    #[test]
+    fn memory_status_rejects_missing_invalid_duplicate_or_overflowed_counters() {
+        for content in [
+            MEMORY_STATUS.replace("VmSwap:\t4 kB\n", ""),
+            MEMORY_STATUS.replace("VmSwap:\t4 kB", "VmSwap:\t4 MB"),
+            MEMORY_STATUS.replace("VmSwap:\t4 kB", "VmSwap:\t-1 kB"),
+            MEMORY_STATUS.replace("VmSwap:\t4 kB", "VmSwap:\t18446744073709551615 kB"),
+            MEMORY_STATUS.replace("Threads:\t2", "Threads:\t0"),
+            MEMORY_STATUS.replace("Threads:\t2", "Threads:\t2 extra"),
+            format!("{MEMORY_STATUS}RssAnon:\t0 kB\n"),
+            "Name:\tzombie\nUid:\t1000 1000 1000 1000\nThreads:\t1\n".to_string(),
+        ] {
+            assert!(parse_process_memory_status(&content).is_err(), "{content}");
+            assert_eq!(
+                parse_proc_status_content(&content).unwrap().ruid,
+                1000,
+                "optional memory failure must not erase identity"
+            );
+        }
+    }
+
     #[test]
     fn test_parse_proc_stat_content() {
         // Sample /proc/[pid]/stat content
@@ -1305,6 +1399,25 @@ nice                                         :                    0
         let content = b"";
         let env = parse_environ_content(content).unwrap();
         assert!(env.is_empty());
+    }
+
+    #[test]
+    fn gpu_device_descriptors_are_retained_without_critical_file_classification() {
+        use std::os::unix::fs::symlink;
+        let descriptors = tempfile::tempdir().unwrap();
+        let descriptor_info = tempfile::tempdir().unwrap();
+        symlink("/dev/nvidia0", descriptors.path().join("3")).unwrap();
+        symlink("/dev/gpu.lock", descriptors.path().join("4")).unwrap();
+        fs::write(descriptor_info.path().join("3"), "flags:\t02\n").unwrap();
+        fs::write(descriptor_info.path().join("4"), "flags:\t02\n").unwrap();
+        let info = parse_fd_dir(descriptors.path(), Some(descriptor_info.path())).unwrap();
+        assert_eq!(info.devices, 2);
+        assert_eq!(info.open_files.len(), 2);
+        assert!(info
+            .open_files
+            .iter()
+            .all(|file| file.fd_type == FdType::Device && file.mode.write));
+        assert!(info.critical_writes.is_empty());
     }
 
     // =========================================================================

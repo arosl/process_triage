@@ -172,6 +172,10 @@ pub struct ProcessExpectations {
     #[serde(default, skip_serializing_if = "is_false")]
     pub idle_cpu_normal: bool,
 
+    /// Whether healthy instances routinely wait without reading or writing storage.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub idle_disk_io_normal: bool,
+
     /// Expected memory footprint in bytes (rough order of magnitude).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_memory_bytes: Option<u64>,
@@ -215,6 +219,7 @@ impl ProcessExpectations {
             max_normal_lifetime_seconds: None, // Can run indefinitely
             cpu_during_run: Some(0.05),        // Low CPU when serving
             idle_cpu_normal: true,
+            idle_disk_io_normal: true, // Waiting for requests does not require disk traffic
             expects_network: true,
             ..Default::default()
         }
@@ -226,7 +231,8 @@ impl ProcessExpectations {
             typical_lifetime_seconds: Some(3600),     // ~1 hour session
             max_normal_lifetime_seconds: Some(28800), // 8 hours max
             cpu_during_run: Some(0.3),
-            idle_cpu_normal: true, // Idle between requests
+            idle_cpu_normal: true,     // Idle between requests
+            idle_disk_io_normal: true, // An idle file watcher need not touch storage
             expects_network: true,
             expects_disk_io: true, // File watching
             ..Default::default()
@@ -239,6 +245,7 @@ impl ProcessExpectations {
             && self.max_normal_lifetime_seconds.is_none()
             && self.cpu_during_run.is_none()
             && !self.idle_cpu_normal
+            && !self.idle_disk_io_normal
             && self.expected_memory_bytes.is_none()
             && !self.expects_network
             && !self.expects_disk_io
@@ -989,6 +996,23 @@ impl SignatureDatabase {
     /// Check if database is empty.
     pub fn is_empty(&self) -> bool {
         self.signatures.is_empty()
+    }
+
+    /// Retain selected signatures together with their already compiled matchers.
+    /// Configuration overlays can suppress shipped names without recompiling
+    /// every unaffected default or desynchronizing the parallel matcher tables.
+    pub fn retain(&mut self, mut keep: impl FnMut(&SupervisorSignature) -> bool) {
+        let retained: Vec<bool> = self.signatures.iter().map(&mut keep).collect();
+        fn retain_selected<T>(values: &mut Vec<T>, retained: &[bool]) {
+            let mut flags = retained.iter();
+            values.retain(|_| *flags.next().expect("signature matcher tables stay aligned"));
+        }
+        retain_selected(&mut self.signatures, &retained);
+        retain_selected(&mut self.process_regexes, &retained);
+        retain_selected(&mut self.arg_regexes, &retained);
+        retain_selected(&mut self.working_dir_regexes, &retained);
+        retain_selected(&mut self.parent_regexes, &retained);
+        retain_selected(&mut self.env_regexes, &retained);
     }
 
     /// Add a signature and compile its patterns.
@@ -1963,6 +1987,7 @@ impl SignatureDatabase {
                 .with_priors(SignaturePriors::likely_abandoned())
                 .with_expectations(ProcessExpectations {
                     idle_cpu_normal: true,
+                    idle_disk_io_normal: true, // Compilation I/O happens on the worker
                     ..ProcessExpectations::task_lasting(600, 4 * 3600)
                 })
                 .as_builtin(),
@@ -2770,6 +2795,7 @@ mod tests {
         assert!(exp.typical_lifetime_seconds.is_some());
         assert!(exp.max_normal_lifetime_seconds.is_some());
         assert!(!exp.idle_cpu_normal);
+        assert!(!exp.idle_disk_io_normal);
         assert!(exp.expects_disk_io);
         assert!(!exp.is_empty());
     }
@@ -2782,6 +2808,7 @@ mod tests {
         assert!(exp.typical_lifetime_seconds.is_none());
         assert!(exp.max_normal_lifetime_seconds.is_none());
         assert!(exp.idle_cpu_normal);
+        assert!(exp.idle_disk_io_normal);
         assert!(exp.expects_network);
         assert!(!exp.is_empty());
     }
@@ -2792,6 +2819,7 @@ mod tests {
 
         assert!(exp.typical_lifetime_seconds.is_some());
         assert!(exp.idle_cpu_normal);
+        assert!(exp.idle_disk_io_normal);
         assert!(exp.expects_network);
         assert!(exp.expects_disk_io);
         assert!(!exp.is_empty());
@@ -2829,6 +2857,13 @@ mod tests {
             ..Default::default()
         };
         assert!(!with_cpu.is_empty());
+
+        let legacy: ProcessExpectations =
+            serde_json::from_str(r#"{"idle_cpu_normal":true}"#).unwrap();
+        assert!(!legacy.idle_disk_io_normal);
+        let io_only: ProcessExpectations =
+            serde_json::from_str(r#"{"idle_disk_io_normal":true}"#).unwrap();
+        assert!(!io_only.is_empty());
     }
 
     #[test]
@@ -2974,6 +3009,50 @@ mod tests {
         let best = db.best_match(&ctx);
 
         assert!(best.is_none());
+    }
+
+    #[test]
+    fn retaining_signatures_preserves_all_compiled_matcher_associations() {
+        fn signature(name: &str) -> SupervisorSignature {
+            let mut signature = SupervisorSignature::new(name, SupervisorCategory::Other);
+            signature.patterns = SignaturePatterns {
+                process_names: vec![format!("^{name}$")],
+                arg_patterns: vec![format!("^--{name}$")],
+                working_dir_patterns: vec![format!("^/{name}$")],
+                parent_patterns: vec![format!("^{name}-parent$")],
+                environment_vars: HashMap::from([("PT_RETAIN_MODE".into(), format!("^{name}$"))]),
+                min_matches: 5,
+                ..SignaturePatterns::default()
+            };
+            signature
+        }
+
+        let mut database = SignatureDatabase::new();
+        for name in ["first", "kept", "last"] {
+            database.add(signature(name)).unwrap();
+        }
+        database.retain(|signature| signature.name == "kept");
+        database.add(signature("appended")).unwrap();
+        assert_eq!(database.len(), 2);
+        for name in ["first", "kept", "last", "appended"] {
+            let command = format!("--{name}");
+            let directory = format!("/{name}");
+            let parent = format!("{name}-parent");
+            let environment = HashMap::from([("PT_RETAIN_MODE".to_string(), name.to_string())]);
+            let context = ProcessMatchContext::with_comm(name)
+                .cmdline(&command)
+                .cwd(&directory)
+                .parent_comm(&parent)
+                .env_vars(&environment);
+            let matches = database.match_process(&context);
+            if name == "kept" || name == "appended" {
+                assert_eq!(matches.len(), 1, "{name}");
+                assert_eq!(matches[0].signature.name, name);
+                assert_eq!(matches[0].details.pattern_types_matched, 5);
+            } else {
+                assert!(matches.is_empty(), "removed signature {name} still matches");
+            }
+        }
     }
 
     #[test]

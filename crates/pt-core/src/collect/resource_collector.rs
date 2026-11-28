@@ -7,23 +7,63 @@
 //! surfaces without re-scanning the filesystem.
 
 use super::proc_parsers::{CriticalFile, CriticalFileCategory, FdInfo, OpenFile};
+use super::tool_runner::{ToolConfig, ToolRunner};
 use pt_common::{
     LockMechanism, RawResourceEvidence, ResourceCollectionMethod, ResourceDetails, ResourceKind,
     ResourceState,
 };
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
+use std::time::Duration;
+
+const MAX_PIDFILE_BYTES: usize = 4096;
+
+/// Share this budget across a complete scan. Optional filesystem observations
+/// must not add a separate timeout for every process on an unhealthy host.
+pub(crate) fn resource_probe_runner() -> ToolRunner {
+    ToolRunner::new(ToolConfig {
+        default_timeout: Duration::from_millis(100),
+        max_output_bytes: MAX_PIDFILE_BYTES + 1,
+        budget_ms: 250,
+        use_nice: false,
+        ..ToolConfig::default()
+    })
+}
 
 /// Collect file-backed shared-resource evidence from parsed file descriptors.
+///
+/// On Linux, FUSE servers and processes whose device descriptors cannot be
+/// inspected retain only partial descriptor-derived evidence. Reading a pidfile
+/// or stat'ing a lock path could otherwise wait forever on their own mount.
 pub fn collect_local_resource_evidence(
     owner_pid: u32,
     fd_info: Option<&FdInfo>,
+) -> Vec<RawResourceEvidence> {
+    collect_local_resource_evidence_with_runner(owner_pid, fd_info, &resource_probe_runner())
+}
+
+/// Bulk-collection variant that shares a finite filesystem-probe budget.
+pub(crate) fn collect_local_resource_evidence_with_runner(
+    owner_pid: u32,
+    fd_info: Option<&FdInfo>,
+    runner: &ToolRunner,
 ) -> Vec<RawResourceEvidence> {
     let Some(fd_info) = fd_info else {
         return Vec::new();
     };
 
+    #[cfg(target_os = "linux")]
+    let probe_paths = super::protected::holds_fuse_device(owner_pid) == Some(false);
+    #[cfg(not(target_os = "linux"))]
+    let probe_paths = true;
+    collect_resource_evidence_with_path_probes(owner_pid, fd_info, probe_paths, runner)
+}
+
+fn collect_resource_evidence_with_path_probes(
+    owner_pid: u32,
+    fd_info: &FdInfo,
+    probe_paths: bool,
+    runner: &ToolRunner,
+) -> Vec<RawResourceEvidence> {
     let observed_at = chrono::Utc::now().to_rfc3339();
     let critical_by_path: HashMap<&str, &CriticalFile> = fd_info
         .critical_writes
@@ -38,6 +78,8 @@ pub fn collect_local_resource_evidence(
             open_file,
             critical_by_path.get(open_file.path.as_str()).copied(),
             &observed_at,
+            probe_paths,
+            runner,
         ) else {
             continue;
         };
@@ -56,26 +98,36 @@ fn open_file_to_resource(
     open_file: &OpenFile,
     critical: Option<&CriticalFile>,
     observed_at: &str,
+    probe_paths: bool,
+    runner: &ToolRunner,
 ) -> Option<RawResourceEvidence> {
-    if !looks_like_regular_path(&open_file.path) {
+    if open_file.fd_type == super::proc_parsers::FdType::Device
+        || !looks_like_regular_path(&open_file.path)
+    {
         return None;
     }
 
-    if is_pidfile_path(&open_file.path) {
+    let classification_path = open_file
+        .path
+        .strip_suffix(" (deleted)")
+        .unwrap_or(&open_file.path);
+    if is_pidfile_path(classification_path) {
         return Some(build_pidfile_evidence(
             owner_pid,
             open_file,
             observed_at,
-            critical,
+            probe_paths,
+            runner,
         ));
     }
 
-    if is_coordination_marker(&open_file.path, critical) {
+    if is_coordination_marker(classification_path, critical) {
         return Some(build_lockfile_evidence(
             owner_pid,
             open_file,
             observed_at,
             critical,
+            probe_paths,
         ));
     }
 
@@ -86,16 +138,21 @@ fn build_pidfile_evidence(
     owner_pid: u32,
     open_file: &OpenFile,
     observed_at: &str,
-    critical: Option<&CriticalFile>,
+    probe_paths: bool,
+    runner: &ToolRunner,
 ) -> RawResourceEvidence {
-    let recorded_pid = read_pidfile_pid(&open_file.path);
-    let path_exists = Path::new(&open_file.path).exists();
-    let state = match recorded_pid {
-        Some(recorded) if recorded == owner_pid => ResourceState::Active,
-        Some(_) => ResourceState::Conflicted,
-        None if !path_exists => ResourceState::Stale,
-        None if open_file.mode.write || critical.is_some() => ResourceState::Partial,
-        None => ResourceState::Partial,
+    let (recorded_pid, state) = if probe_paths {
+        let recorded_pid = read_pidfile_pid(owner_pid, open_file, runner);
+        let state = match recorded_pid {
+            Some(recorded) if recorded == owner_pid => ResourceState::Active,
+            Some(_) => ResourceState::Conflicted,
+            // Timeout, denied access, invalid contents and disappearance are all
+            // unknown. Reopening the pathname cannot establish a stale holder.
+            None => ResourceState::Partial,
+        };
+        (recorded_pid, state)
+    } else {
+        (None, ResourceState::Partial)
     };
 
     RawResourceEvidence {
@@ -117,12 +174,12 @@ fn build_lockfile_evidence(
     open_file: &OpenFile,
     observed_at: &str,
     critical: Option<&CriticalFile>,
+    probe_paths: bool,
 ) -> RawResourceEvidence {
-    let path_exists = Path::new(&open_file.path).exists();
-    let state = if open_file.mode.write || critical.is_some() {
+    let state = if !probe_paths {
+        ResourceState::Partial
+    } else if open_file.mode.write || critical.is_some() {
         ResourceState::Active
-    } else if !path_exists {
-        ResourceState::Stale
     } else {
         ResourceState::Partial
     };
@@ -214,18 +271,55 @@ fn is_coordination_marker(path: &str, critical: Option<&CriticalFile>) -> bool {
         || path.contains(".package-cache-lock")
 }
 
-fn read_pidfile_pid(path: &str) -> Option<u32> {
-    let content = fs::read_to_string(path).ok()?;
+#[cfg(target_os = "linux")]
+fn read_pidfile_pid(owner_pid: u32, open_file: &OpenFile, runner: &ToolRunner) -> Option<u32> {
+    use std::{fs, path::Path};
+
+    // Follow the observed descriptor, not its displayed path in our namespace.
+    // A pathname may have been replaced or may name another mount's inode.
+    let descriptor = format!("/proc/{owner_pid}/fd/{}", open_file.fd);
+    let expected = Path::new(&open_file.path);
+    if fs::read_link(&descriptor).as_deref().ok() != Some(expected) {
+        return None;
+    }
+    // No shell interprets the path. The helper, not the scanning thread, opens
+    // and reads it: FIFOs, devices, FUSE and remote filesystems can block there.
+    // ToolRunner bounds output and caller latency even if killing/reaping the
+    // helper must wait for uninterruptible I/O. Missing `head` stays unknown.
+    let limit = (MAX_PIDFILE_BYTES + 1).to_string();
+    let output = runner
+        .run_tool("head", &["-c", &limit, "--", &descriptor], None)
+        .ok()?;
+    if !output.success() || !output.stderr.is_empty() || output.stdout.len() > MAX_PIDFILE_BYTES {
+        return None;
+    }
+    if fs::read_link(&descriptor).as_deref().ok() != Some(expected) {
+        return None;
+    }
+    let content = std::str::from_utf8(&output.stdout).ok()?;
     let first_line = content.lines().next()?.trim();
-    first_line.parse::<u32>().ok()
+    let pid = first_line.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_pidfile_pid(_owner_pid: u32, _open_file: &OpenFile, _runner: &ToolRunner) -> Option<u32> {
+    // Without a native descriptor-relative probe, a path is not proof that the
+    // bytes came from the process's open inode. Keep the observed marker Partial.
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::collect::proc_parsers::{FdType, OpenMode};
+    use std::fs;
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
     use tempfile::tempdir;
 
+    // Classification fixtures below exercise known-safe path probes directly;
+    // the public Linux gate is tested separately with real owned processes.
     fn open_file(path: String, write: bool) -> OpenFile {
         OpenFile {
             fd: 3,
@@ -254,64 +348,209 @@ mod tests {
             ..FdInfo::default()
         };
 
-        let evidence = collect_local_resource_evidence(4242, Some(&fd_info));
+        let evidence = collect_resource_evidence_with_path_probes(
+            4242,
+            &fd_info,
+            true,
+            &resource_probe_runner(),
+        );
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].kind, ResourceKind::Lockfile);
         assert_eq!(evidence[0].owner_pid, 4242);
         assert_eq!(evidence[0].state, ResourceState::Active);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn collects_pidfile_with_matching_pid_as_active() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("service.pid");
-        fs::write(&path, "4242\n").expect("write pid");
+        let pid = std::process::id();
+        fs::write(&path, format!("{pid}\n")).expect("write pid");
+        let file = fs::File::open(&path).expect("owned descriptor");
+        let mut descriptor = open_file(path.to_string_lossy().to_string(), false);
+        descriptor.fd = file.as_raw_fd() as u32;
 
         let fd_info = FdInfo {
-            open_files: vec![open_file(path.to_string_lossy().to_string(), true)],
+            open_files: vec![descriptor],
             ..FdInfo::default()
         };
 
-        let evidence = collect_local_resource_evidence(4242, Some(&fd_info));
+        let evidence = collect_resource_evidence_with_path_probes(
+            pid,
+            &fd_info,
+            true,
+            &resource_probe_runner(),
+        );
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].kind, ResourceKind::Pidfile);
         assert_eq!(evidence[0].state, ResourceState::Active);
         match &evidence[0].details {
             ResourceDetails::Pidfile { recorded_pid, .. } => {
-                assert_eq!(*recorded_pid, Some(4242));
+                assert_eq!(*recorded_pid, Some(pid));
             }
             other => panic!("unexpected details: {other:?}"),
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn collects_pidfile_with_mismatched_pid_as_conflicted() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("service.pid");
-        fs::write(&path, "9999\n").expect("write pid");
+        let pid = std::process::id();
+        fs::write(&path, format!("{}\n", pid + 1)).expect("write pid");
+        let file = fs::File::open(&path).expect("owned descriptor");
+        let mut descriptor = open_file(path.to_string_lossy().to_string(), false);
+        descriptor.fd = file.as_raw_fd() as u32;
 
         let fd_info = FdInfo {
-            open_files: vec![open_file(path.to_string_lossy().to_string(), true)],
+            open_files: vec![descriptor],
             ..FdInfo::default()
         };
 
-        let evidence = collect_local_resource_evidence(4242, Some(&fd_info));
+        let evidence = collect_resource_evidence_with_path_probes(
+            pid,
+            &fd_info,
+            true,
+            &resource_probe_runner(),
+        );
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].state, ResourceState::Conflicted);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn marks_missing_lockfile_as_stale() {
+    fn pidfile_probe_does_not_read_a_replacement_path() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("service.pid");
+        let moved = dir.path().join("original.pid");
+        let pid = std::process::id();
+        fs::write(&path, format!("{pid}\n")).unwrap();
+        let held = fs::File::open(&path).unwrap();
+        let mut descriptor = open_file(path.to_string_lossy().into_owned(), false);
+        descriptor.fd = held.as_raw_fd() as u32;
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, format!("{}\n", pid + 1)).unwrap();
+
+        let runner = resource_probe_runner();
+        assert_eq!(read_pidfile_pid(pid, &descriptor, &runner), None);
+        // Once the new link is observed, the held original still has a valid
+        // readable PID. The conflicting replacement's bytes are never used.
+        descriptor.path = moved.to_string_lossy().into_owned();
+        assert_eq!(read_pidfile_pid(pid, &descriptor, &runner), Some(pid));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfile_unavailable_and_oversized_content_remain_partial() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("service.pid");
+        let pid = std::process::id();
+        fs::write(&path, format!("{pid}\n")).unwrap();
+        let held = fs::File::open(&path).unwrap();
+        let mut descriptor = open_file(path.to_string_lossy().into_owned(), false);
+        descriptor.fd = held.as_raw_fd() as u32;
+        let exhausted = ToolRunner::new(ToolConfig {
+            budget_ms: 0,
+            ..ToolConfig::default()
+        });
+        assert_eq!(read_pidfile_pid(pid, &descriptor, &exhausted), None);
+
+        for invalid in [
+            vec![b'0', b'\n'],
+            vec![0xff],
+            vec![b'1'; MAX_PIDFILE_BYTES + 1],
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let record =
+                build_pidfile_evidence(pid, &descriptor, "now", true, &resource_probe_runner());
+            assert_eq!(record.state, ResourceState::Partial);
+            assert!(matches!(
+                record.details,
+                ResourceDetails::Pidfile {
+                    recorded_pid: None,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_fifo_named_pidfile_is_bounded_and_keeps_unknown_evidence() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+
+        struct OwnedChild(Option<std::process::Child>);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                if let Some(child) = self.0.take() {
+                    super::super::tool_runner::terminate_owned_child(child);
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("service.pid");
+        let path_c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: the fixture owns this new path and supplies a valid C string.
+        assert_eq!(unsafe { libc::mkfifo(path_c.as_ptr(), 0o600) }, 0);
+        let fifo = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let mut holder = OwnedChild(Some(
+            Command::new("sleep")
+                .arg("30")
+                .stdin(Stdio::from(fifo))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        ));
+        let pid = holder.0.as_ref().unwrap().id();
+        let descriptors = super::super::proc_parsers::parse_fd(pid).unwrap();
+        let started = Instant::now();
+        let evidence = collect_local_resource_evidence(pid, Some(&descriptors));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let pidfile = evidence
+            .iter()
+            .find(|item| item.kind == ResourceKind::Pidfile)
+            .unwrap();
+        assert_eq!(pidfile.state, ResourceState::Partial);
+        assert!(matches!(
+            pidfile.details,
+            ResourceDetails::Pidfile {
+                recorded_pid: None,
+                ..
+            }
+        ));
+        assert!(holder.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    }
+
+    #[test]
+    fn unreadable_lock_path_does_not_claim_stale_ownership() {
         let path = "/tmp/process-triage-missing.lock".to_string();
         let fd_info = FdInfo {
             open_files: vec![open_file(path, false)],
             ..FdInfo::default()
         };
 
-        let evidence = collect_local_resource_evidence(4242, Some(&fd_info));
+        let evidence = collect_resource_evidence_with_path_probes(
+            4242,
+            &fd_info,
+            true,
+            &resource_probe_runner(),
+        );
         assert_eq!(evidence.len(), 1);
         assert_eq!(evidence[0].kind, ResourceKind::Lockfile);
-        assert_eq!(evidence[0].state, ResourceState::Stale);
+        assert_eq!(evidence[0].state, ResourceState::Partial);
     }
 
     #[test]
@@ -325,7 +564,158 @@ mod tests {
             ..FdInfo::default()
         };
 
-        let evidence = collect_local_resource_evidence(4242, Some(&fd_info));
+        let evidence = collect_resource_evidence_with_path_probes(
+            4242,
+            &fd_info,
+            true,
+            &resource_probe_runner(),
+        );
         assert!(evidence.is_empty());
+    }
+
+    #[test]
+    fn gpu_device_names_are_not_file_coordination_evidence() {
+        let mut device = open_file("/dev/gpu.lock".into(), true);
+        device.fd_type = super::super::proc_parsers::FdType::Device;
+        let info = FdInfo {
+            open_files: vec![device],
+            ..Default::default()
+        };
+        assert!(collect_resource_evidence_with_path_probes(
+            42,
+            &info,
+            false,
+            &resource_probe_runner()
+        )
+        .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_device_evidence_preserves_partial_resources() {
+        let dir = tempdir().expect("tempdir");
+        let pidfile = dir.path().join("service.pid");
+        fs::write(&pidfile, format!("{}\n", u32::MAX)).expect("write pidfile");
+        let absent_lock = dir.path().join("absent.lock");
+        let fd_info = FdInfo {
+            open_files: vec![
+                open_file(pidfile.to_string_lossy().into_owned(), true),
+                open_file(absent_lock.to_string_lossy().into_owned(), false),
+            ],
+            ..FdInfo::default()
+        };
+        assert_eq!(super::super::protected::holds_fuse_device(u32::MAX), None);
+        let evidence = collect_local_resource_evidence(u32::MAX, Some(&fd_info));
+        assert_eq!(evidence.len(), 2);
+        assert!(evidence.iter().all(|record| {
+            record.owner_pid == u32::MAX
+                && record.state == ResourceState::Partial
+                && record.collection_method == ResourceCollectionMethod::ProcFd
+        }));
+        let pidfile_record = evidence
+            .iter()
+            .find(|record| record.kind == ResourceKind::Pidfile)
+            .expect("pidfile remains visible");
+        assert!(matches!(
+            pidfile_record.details,
+            ResourceDetails::Pidfile {
+                recorded_pid: None,
+                ..
+            }
+        ));
+        // A readable pidfile is not read and an absent lock is not claimed to
+        // be stale when the process's infrastructure evidence is unavailable.
+        assert!(collect_local_resource_evidence(u32::MAX, None).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn collect_owned_child_resources(
+        fuse_device: Option<fs::File>,
+    ) -> (u32, Vec<RawResourceEvidence>) {
+        use std::process::{Command, Stdio};
+
+        struct OwnedChild(std::process::Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempdir().expect("tempdir");
+        let pidfile_path = dir.path().join("service.pid");
+        let lockfile_path = dir.path().join("coordination.lock");
+        let pidfile = fs::File::create(&pidfile_path).expect("create owned pidfile");
+        let lockfile = fs::File::create(&lockfile_path).expect("create owned lockfile");
+        let holds_fuse = fuse_device.is_some();
+        let child = OwnedChild(
+            Command::new("sleep")
+                .arg("300")
+                .stdin(fuse_device.map(Stdio::from).unwrap_or_else(Stdio::null))
+                .stdout(Stdio::from(pidfile))
+                .stderr(Stdio::from(lockfile))
+                .spawn()
+                .expect("spawn owned resource holder"),
+        );
+        let pid = child.0.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Ok(stat) = crate::collect::proc_parsers::read_required_proc_stat(pid) {
+                if stat.comm == "sleep" && stat.state == 'S' {
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        fs::write(&pidfile_path, format!("{pid}\n")).expect("record owned child PID");
+        fs::write(&lockfile_path, "held\n").expect("record held lock");
+        assert_eq!(
+            super::super::protected::holds_fuse_device(pid),
+            Some(holds_fuse)
+        );
+        let fd_info = super::super::proc_parsers::parse_fd(pid).expect("read owned child FDs");
+        let evidence = collect_local_resource_evidence(pid, Some(&fd_info));
+        assert_eq!(evidence.len(), 2, "pidfile and lockfile remain visible");
+        (pid, evidence)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_non_fuse_process_keeps_active_resource_evidence() {
+        let (pid, evidence) = collect_owned_child_resources(None);
+        assert!(evidence
+            .iter()
+            .all(|record| { record.owner_pid == pid && record.state == ResourceState::Active }));
+        assert!(evidence.iter().any(|record| matches!(
+            record.details,
+            ResourceDetails::Pidfile { recorded_pid: Some(recorded), .. } if recorded == pid
+        )));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_fuse_holder_keeps_only_partial_resource_evidence() {
+        let device = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+        {
+            Ok(device) => device,
+            Err(error) => {
+                eprintln!("SKIP live FUSE resource test: /dev/fuse unavailable: {error}");
+                return;
+            }
+        };
+        let (_, evidence) = collect_owned_child_resources(Some(device));
+        assert!(evidence
+            .iter()
+            .all(|record| record.state == ResourceState::Partial));
+        assert!(evidence.iter().any(|record| matches!(
+            record.details,
+            ResourceDetails::Pidfile {
+                recorded_pid: None,
+                ..
+            }
+        )));
     }
 }

@@ -3,12 +3,13 @@
 //! This module provides safe execution of external tools (ps, lsof, perf, etc.)
 //! with robust safety controls:
 //!
-//! - Per-command timeout with SIGTERM → SIGKILL escalation
+//! - Per-command deadline covering all pipes and child termination
 //! - Output size caps to prevent memory exhaustion
 //! - Parallel execution with concurrency limits
 //! - Cumulative budget tracking for overhead management
 //! - nice/ionice to limit system impact
 //! - Command path validation to prevent injection
+//! - Linux owned helpers receive a death signal if their spawning thread exits
 //!
 //! # Example
 //!
@@ -22,7 +23,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -45,8 +46,65 @@ pub const DEFAULT_MAX_PARALLEL: usize = 4;
 /// Default budget in milliseconds (5 seconds).
 pub const DEFAULT_BUDGET_MS: u64 = 5000;
 
-/// Grace period between SIGTERM and SIGKILL in milliseconds.
-const SIGTERM_GRACE_MS: u64 = 500;
+/// Hook delivery must not suspend monitoring. All notifications in one scan or
+/// daemon tick share a budget, while each command also has its own deadline.
+pub const NOTIFICATION_TIMEOUT_SECS: u64 = 2;
+pub const NOTIFICATION_TICK_BUDGET_MS: u64 = 5_000;
+pub const NOTIFICATION_MAX_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Reuse this runner for every notification in a single monitoring iteration.
+pub fn notification_runner() -> ToolRunner {
+    ToolRunner::new(ToolConfig {
+        default_timeout: Duration::from_secs(NOTIFICATION_TIMEOUT_SECS),
+        max_output_bytes: NOTIFICATION_MAX_OUTPUT_BYTES,
+        budget_ms: NOTIFICATION_TICK_BUDGET_MS,
+        use_nice: false,
+        ..ToolConfig::default()
+    })
+}
+
+/// Run a literal notification command with bounded execution and pipe capture.
+/// Successful exit is a command receipt, not proof of delivery to a person.
+/// Never return child output: hooks may print credentials or terminal escapes.
+pub fn run_notification(runner: &ToolRunner, spec: &ToolSpec) -> Result<(), String> {
+    let mut bounded = spec.clone();
+    // Linux keeps the owned group leader unreaped until collection completes,
+    // so deadline cleanup can also cancel hook children without a PID-reuse race.
+    #[cfg(target_os = "linux")]
+    {
+        bounded.isolate_process_group = true;
+    }
+    bounded.timeout = Some(
+        bounded
+            .timeout
+            .unwrap_or(Duration::from_secs(NOTIFICATION_TIMEOUT_SECS))
+            .min(Duration::from_secs(NOTIFICATION_TIMEOUT_SECS)),
+    );
+    bounded.max_output = Some(
+        bounded
+            .max_output
+            .unwrap_or(NOTIFICATION_MAX_OUTPUT_BYTES)
+            .min(NOTIFICATION_MAX_OUTPUT_BYTES),
+    );
+    let output = runner
+        .run(&bounded)
+        .map_err(|error| format!("notification command could not complete: {error}"))?;
+    if output.timed_out {
+        return Err("notification command timed out; delivery is unconfirmed".into());
+    }
+    if output.truncated {
+        return Err(
+            "notification command exceeded its output limit; delivery is unconfirmed".into(),
+        );
+    }
+    if output.exit_code != Some(0) {
+        return Err(format!(
+            "notification command exited with {:?}; delivery is unconfirmed",
+            output.exit_code
+        ));
+    }
+    Ok(())
+}
 
 /// Errors that can occur during tool execution.
 #[derive(Debug, Error)]
@@ -127,7 +185,7 @@ impl ToolOutput {
 
     /// Check if the command succeeded (exit code 0).
     pub fn success(&self) -> bool {
-        self.exit_code == Some(0)
+        self.exit_code == Some(0) && !self.timed_out && !self.truncated
     }
 }
 
@@ -203,6 +261,14 @@ pub struct ToolSpec {
 
     /// Override max output (None = use default).
     pub max_output: Option<usize>,
+
+    /// Explicit environment additions after clearing inherited variables.
+    /// Callers must select only the variables their command requires.
+    pub env: BTreeMap<String, String>,
+
+    /// Own a separate process group and cancel its descendants on completion.
+    /// Supported on Linux and macOS, where WNOWAIT pins the leader's identity.
+    pub isolate_process_group: bool,
 }
 
 impl ToolSpec {
@@ -215,6 +281,8 @@ impl ToolSpec {
             working_dir: None,
             timeout: None,
             max_output: None,
+            env: BTreeMap::new(),
+            isolate_process_group: false,
         }
     }
 
@@ -241,6 +309,18 @@ impl ToolSpec {
         self.max_output = Some(max_output);
         self
     }
+
+    /// Add one literal environment value without inheriting the parent environment.
+    pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Isolate a trusted worker and its subprocesses for deadline cancellation.
+    pub fn with_process_group(mut self) -> Self {
+        self.isolate_process_group = true;
+        self
+    }
 }
 
 /// Tool runner with shared budget tracking.
@@ -249,6 +329,173 @@ pub struct ToolRunner {
     config: ToolConfig,
     /// Cumulative time used in milliseconds.
     used_ms: Arc<AtomicU64>,
+    budget_refusals: AtomicU64,
+}
+
+impl Drop for ToolRunner {
+    fn drop(&mut self) {
+        self.report_budget_refusals();
+    }
+}
+
+type StdoutHandler<'a> = &'a mut dyn FnMut(&[u8]) -> std::io::Result<()>;
+
+/// Retain ownership until collection finishes, including every error path.
+/// A timeout must not turn a D-state child into a blocking `wait()` in the caller.
+struct ToolChildGuard(Option<Child>, bool);
+
+impl Drop for ToolChildGuard {
+    fn drop(&mut self) {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = self.1;
+        if let Some(child) = self.0.take() {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if self.1 {
+                terminate_owned_group(&child);
+            }
+            terminate_owned_child(child);
+        }
+    }
+}
+
+/// Observe exit without reaping: the leader's PID must remain pinned until its
+/// process group has been cancelled, even if descendants retain output pipes.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn peek_child_exit(child: &Child) -> std::io::Result<Option<std::process::ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { info.si_pid() } == 0 {
+        return Ok(None);
+    }
+    let status = unsafe { info.si_status() };
+    let raw = match info.si_code {
+        libc::CLD_EXITED => status << 8,
+        libc::CLD_DUMPED => status | 0x80,
+        _ => status,
+    };
+    Ok(Some(std::process::ExitStatus::from_raw(raw)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminate_owned_group(child: &Child) {
+    let pid = child.id();
+    // WNOWAIT establishes parenthood without releasing the numeric identity.
+    // Never signal a group after an ECHILD result or a failed setpgid invariant.
+    if pid <= 1 || peek_child_exit(child).is_err() {
+        warn!(pid, "cannot establish worker group ownership for cleanup");
+        return;
+    }
+    let observed_group = unsafe { libc::getpgid(pid as libc::pid_t) };
+    if observed_group != pid as libc::pid_t {
+        // Darwin getpgid uses proc_find, which excludes exited processes, while
+        // waitid(WNOWAIT) retains the owned zombie until we reap it. Recheck
+        // that ownership after ESRCH: its reserved PID still prevents an
+        // unrelated process from creating a replacement group with this ID.
+        // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_exit.c
+        // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_prot.c
+        #[cfg(target_os = "macos")]
+        let owned_exited_leader = observed_group == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            && matches!(peek_child_exit(child), Ok(Some(_)));
+        #[cfg(not(target_os = "macos"))]
+        let owned_exited_leader = false;
+        if !owned_exited_leader {
+            warn!(pid, "worker is no longer its owned process group leader");
+            return;
+        }
+    }
+    if unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) } != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            warn!(pid, %error, "cannot terminate worker process group");
+        }
+    }
+}
+
+/// Cancel only an unreaped child whose ownership can still be established.
+/// Reaping can wait for uninterruptible kernel I/O, so it runs off the collection
+/// path. Successful commands do not create a reaper thread.
+pub fn terminate_owned_child(mut child: Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(error) => {
+            // ECHILD no longer proves that the numeric PID belongs to us.
+            warn!(pid = child.id(), %error, "cannot establish tool ownership for cleanup");
+            return;
+        }
+    }
+    let pid = child.id();
+    // The unreaped child pins its PID, even if it exits before this call.
+    if let Err(error) = child.kill() {
+        warn!(pid, %error, "cannot terminate failed tool");
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    if let Err(error) = thread::Builder::new()
+        .name("pt-tool-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        warn!(pid, %error, "cannot start tool reaper; cleanup remains unverified");
+    }
+}
+
+/// Supervise a trusted worker with its original arguments, environment and stdio.
+/// Unlike captured probe output, foreground planner output is streamed directly
+/// to the operator. The same ownership guard cancels the group before reaping.
+pub fn run_owned_worker(
+    command: &mut Command,
+    timeout: Duration,
+    should_cancel: impl Fn() -> bool,
+) -> std::io::Result<std::process::ExitStatus> {
+    let started = Instant::now();
+    let check_deadline = || {
+        if should_cancel() {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "worker cancelled",
+            ))
+        } else if started.elapsed() >= timeout {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("worker timed out after {timeout:?}"),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+    check_deadline()?;
+    configure_owned_worker(command, true)?;
+    let mut guard = ToolChildGuard(Some(command.spawn()?), true);
+    let child = guard.0.as_mut().expect("owned worker");
+    loop {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let result = peek_child_exit(child);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let result = child.try_wait();
+        match result {
+            Ok(Some(status)) => return Ok(status),
+            Err(error) if error.kind() != std::io::ErrorKind::Interrupted => return Err(error),
+            _ => {}
+        }
+        check_deadline()?;
+        thread::sleep(Duration::from_millis(20).min(timeout.saturating_sub(started.elapsed())));
+    }
 }
 
 impl ToolRunner {
@@ -257,6 +504,7 @@ impl ToolRunner {
         Self {
             config,
             used_ms: Arc::new(AtomicU64::new(0)),
+            budget_refusals: AtomicU64::new(0),
         }
     }
 
@@ -283,7 +531,20 @@ impl ToolRunner {
 
     /// Reset the budget counter.
     pub fn reset_budget(&self) {
+        self.report_budget_refusals();
         self.used_ms.store(0, Ordering::SeqCst);
+    }
+
+    fn report_budget_refusals(&self) {
+        let refused = self.budget_refusals.swap(0, Ordering::Relaxed);
+        if refused != 0 {
+            warn!(
+                refused_probes = refused,
+                used_ms = self.used_budget_ms(),
+                budget_ms = self.config.budget_ms,
+                "probe budget exhausted"
+            );
+        }
     }
 
     /// Run a single tool with the given command and arguments.
@@ -310,13 +571,26 @@ impl ToolRunner {
             max_output: None,
             stdin: None,
             working_dir: None,
+            env: BTreeMap::new(),
+            isolate_process_group: false,
         };
         self.run(&spec)
     }
 
     /// Run a tool from a specification.
-    #[instrument(skip(self), fields(cmd = %spec.command))]
+    #[instrument(skip(self, spec), fields(cmd = %spec.command))]
     pub fn run(&self, spec: &ToolSpec) -> Result<ToolOutput, ToolError> {
+        self.run_with_stdout_handler(spec, None)
+    }
+
+    /// Consume stdout while the original deadline and output cap are active.
+    /// A handler error cancels the owned tool just like a pipe error.
+    pub(super) fn run_with_stdout_handler(
+        &self,
+        spec: &ToolSpec,
+        stdout_handler: Option<StdoutHandler<'_>>,
+    ) -> Result<ToolOutput, ToolError> {
+        let start = Instant::now();
         // Validate command
         self.validate_command(&spec.command)?;
 
@@ -329,11 +603,7 @@ impl ToolRunner {
 
         loop {
             if current >= self.config.budget_ms {
-                warn!(
-                    used_ms = current,
-                    budget_ms = self.config.budget_ms,
-                    "budget exhausted"
-                );
+                self.budget_refusals.fetch_add(1, Ordering::Relaxed);
                 return Err(ToolError::BudgetExhausted {
                     used_ms: current,
                     budget_ms: self.config.budget_ms,
@@ -359,16 +629,16 @@ impl ToolRunner {
 
         debug!(
             command = %spec.command,
-            args = ?spec.args,
+            // Arguments may contain private command text or credentials. Human
+            // logging does not run the JSONL field redactor.
+            argument_count = spec.args.len(),
             timeout_ms = timeout.as_millis(),
             max_output,
             "running tool"
         );
 
-        let start = Instant::now();
-
         // Build command
-        let mut command = match self.build_command(&spec.command, &spec.args) {
+        let mut command = match self.build_command(spec) {
             Ok(mut cmd) => {
                 if let Some(ref dir) = spec.working_dir {
                     cmd.current_dir(dir);
@@ -387,8 +657,17 @@ impl ToolRunner {
             }
         };
 
+        if start.elapsed() >= timeout {
+            // Preparation consumed the reservation even though no tool started.
+            // Refunding here makes repeated pre-spawn timeouts free forever.
+            let charged_ms = charged_budget_ms(start.elapsed());
+            self.used_ms
+                .fetch_add(charged_ms.saturating_sub(allocated_ms), Ordering::SeqCst);
+            return Err(ToolError::Timeout(timeout));
+        }
+
         // Spawn process
-        let mut child = match command
+        let child = match command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -402,31 +681,21 @@ impl ToolRunner {
             }
         };
 
-        // Handle stdin if provided
-        if let Some(stdin_data) = spec.stdin.clone() {
-            if let Some(mut stdin) = child.stdin.take() {
-                // We must write to stdin in a separate thread to avoid deadlocks
-                // if the child starts writing to stdout before we finish writing to stdin.
-                std::thread::spawn(move || {
-                    let _ = stdin.write_all(&stdin_data);
-                });
-            }
-        }
-
-        // Set non-blocking mode on stdout/stderr once
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            if let Some(ref out) = child.stdout {
-                let _ = set_nonblocking(out.as_raw_fd());
-            }
-            if let Some(ref err) = child.stderr {
-                let _ = set_nonblocking(err.as_raw_fd());
-            }
-        }
-
-        // Execute with timeout and output capture
-        let result = self.execute_with_timeout(&mut child, timeout, max_output);
+        let mut child = ToolChildGuard(Some(child), spec.isolate_process_group);
+        // Stdin, both output pipes, and child exit share the original deadline.
+        // Never leave a detached writer blocked on a child that stopped reading.
+        let result = self.execute_with_timeout(
+            child.0.as_mut().expect("owned tool child"),
+            start,
+            timeout,
+            max_output,
+            spec.stdin.as_deref(),
+            spec.isolate_process_group,
+            stdout_handler,
+        );
+        // Cancel/reap before charging elapsed time, without waiting for a child
+        // stuck in kernel I/O. This also runs after setup or pipe-read failures.
+        drop(child);
 
         let duration = start.elapsed();
         // Charge whole milliseconds, rounded up, and at least 1 ms per run. Truncating
@@ -549,7 +818,8 @@ impl ToolRunner {
     }
 
     /// Build the command with nice/ionice wrappers if configured.
-    fn build_command(&self, cmd: &str, args: &[String]) -> Result<Command, ToolError> {
+    fn build_command(&self, spec: &ToolSpec) -> Result<Command, ToolError> {
+        let cmd = &spec.command;
         let mut command;
 
         #[cfg(unix)]
@@ -573,7 +843,7 @@ impl ToolRunner {
             command = Command::new(cmd);
         }
 
-        command.args(args);
+        command.args(&spec.args);
 
         // Clear environment variables that could affect behavior
         command.env_clear();
@@ -584,239 +854,198 @@ impl ToolRunner {
         }
         command.env("LC_ALL", "C");
         command.env("LANG", "C");
+        command.envs(&spec.env);
 
+        configure_owned_worker(&mut command, spec.isolate_process_group)?;
         Ok(command)
     }
+}
 
-    /// Execute a child process with timeout and output capture.
-    #[allow(clippy::type_complexity)]
+fn configure_owned_worker(
+    command: &mut Command,
+    isolate_process_group: bool,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+
+        // A scanner can itself run under a deadline in another process.
+        // Killing that scanner also removes its timeout/reaper threads, so
+        // its owned helpers need kernel-enforced cancellation as well.
+        // This covers this direct child across ordinary execs, including
+        // nice/ionice wrappers. Linux clears the setting in forked children
+        // and on credential-changing execs; it is not a process-tree kill.
+        // SAFETY: getpid only reads the current process identity.
+        let parent_pid = unsafe { libc::getpid() };
+        // SAFETY: after fork, use only allocation-free libc operations and
+        // raw OS errors. Checking getppid after prctl closes the race where
+        // the parent died before the death signal was installed.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                ) == -1
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+    }
+
+    if isolate_process_group {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "owned worker process groups require Linux or macOS WNOWAIT",
+        ));
+    }
+
+    Ok(())
+}
+
+impl ToolRunner {
+    /// Read/write each nonblocking pipe once per iteration. EOF and process exit
+    /// are separate conditions: descendants can retain output pipes after the
+    /// tool exits, and a tool can close its pipes before becoming stuck.
+    #[cfg(unix)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn execute_with_timeout(
         &self,
         child: &mut Child,
+        started: Instant,
         timeout: Duration,
         max_output: usize,
+        input: Option<&[u8]>,
+        isolate_process_group: bool,
+        mut stdout_handler: Option<StdoutHandler<'_>>,
     ) -> Result<(Vec<u8>, Vec<u8>, Option<i32>, bool, bool), ToolError> {
-        let deadline = Instant::now() + timeout;
+        use std::os::fd::AsRawFd;
+
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let mut stdin = child.stdin.take();
+        if let Some(pipe) = &stdout {
+            set_nonblocking(pipe.as_raw_fd())?;
+        }
+        if let Some(pipe) = &stderr {
+            set_nonblocking(pipe.as_raw_fd())?;
+        }
+        if let Some(pipe) = &stdin {
+            set_nonblocking(pipe.as_raw_fd())?;
+        }
+        let input = input.unwrap_or_default();
+        let mut written = 0;
         let mut stdout_buf = Vec::with_capacity(max_output.min(65536));
         let mut stderr_buf = Vec::with_capacity(max_output.min(65536));
         let mut truncated = false;
-        let mut timed_out = false;
-
-        // Take ownership of stdout/stderr
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
-
-        // Read output in chunks with timeout checks
-        let chunk_size = 8192;
-        let mut chunk = vec![0u8; chunk_size];
+        let mut status = None;
+        let mut chunk = [0_u8; 8192];
 
         loop {
-            if Instant::now() >= deadline {
-                timed_out = true;
-                warn!("command timed out, sending SIGTERM");
-                self.kill_with_grace(child);
-                break;
+            if started.elapsed() >= timeout {
+                return Ok((
+                    stdout_buf,
+                    stderr_buf,
+                    status.and_then(|status: std::process::ExitStatus| status.code()),
+                    truncated,
+                    true,
+                ));
             }
-
-            let mut did_read = false;
-
-            // Try to read stdout
-            let mut stdout_eof = false;
-            if let Some(ref mut out) = stdout {
-                match try_read_nonblocking(out, &mut chunk) {
-                    Ok(0) => stdout_eof = true,
-                    Ok(n) => {
-                        did_read = true;
-                        let space = max_output.saturating_sub(stdout_buf.len());
-                        if space > 0 {
-                            let to_copy = n.min(space);
-                            stdout_buf.extend_from_slice(&chunk[..to_copy]);
-                            if n > space {
-                                truncated = true;
-                            }
-                        } else {
-                            truncated = true;
-                        }
+            let mut progressed = false;
+            if written == input.len() {
+                stdin = None;
+            }
+            if let Some(pipe) = stdin.as_mut() {
+                let end = (written + chunk.len()).min(input.len());
+                match pipe.write(&input[written..end]) {
+                    Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+                    Ok(count) => {
+                        written += count;
+                        progressed = true;
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => stdout_eof = true, // Treat other errors as EOF
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => stdin = None,
+                    Err(error) if retry_pipe_io(&error) => {}
+                    Err(error) => return Err(error.into()),
                 }
             }
-            if stdout_eof {
-                stdout = None;
-            }
-
-            // Try to read stderr
-            let mut stderr_eof = false;
-            if let Some(ref mut err) = stderr {
-                match try_read_nonblocking(err, &mut chunk) {
-                    Ok(0) => stderr_eof = true,
-                    Ok(n) => {
-                        did_read = true;
-                        let space = max_output.saturating_sub(stderr_buf.len());
-                        if space > 0 {
-                            let to_copy = n.min(space);
-                            stderr_buf.extend_from_slice(&chunk[..to_copy]);
-                            if n > space {
-                                truncated = true;
-                            }
-                        } else {
-                            truncated = true;
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                    Err(_) => stderr_eof = true, // Treat other errors as EOF
+            let stdout_start = stdout_buf.len();
+            progressed |= read_tool_pipe(
+                &mut stdout,
+                &mut stdout_buf,
+                &mut chunk,
+                max_output,
+                &mut truncated,
+            )?;
+            if stdout_buf.len() > stdout_start {
+                if let Some(handler) = stdout_handler.as_mut() {
+                    handler(&stdout_buf[stdout_start..])?;
                 }
             }
-            if stderr_eof {
-                stderr = None;
-            }
-
-            // Check if process has exited
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    // Process exited, drain remaining output
-                    if let Some(ref mut out) = stdout {
-                        let _ =
-                            Self::drain_to_limit(out, &mut stdout_buf, max_output, &mut truncated);
-                    }
-                    if let Some(ref mut err) = stderr {
-                        let _ =
-                            Self::drain_to_limit(err, &mut stderr_buf, max_output, &mut truncated);
-                    }
-
-                    let exit_code = status.code();
-                    trace!(exit_code = ?exit_code, "process exited");
-                    return Ok((stdout_buf, stderr_buf, exit_code, truncated, timed_out));
-                }
-                Ok(None) => {
-                    // Still running
-                    if !did_read {
-                        // Avoid busy-waiting
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                }
-                Err(e) => {
-                    error!(error = %e, "failed to wait for child");
-                    return Err(ToolError::Io(e));
-                }
-            }
-        }
-
-        // Timed out - wait for kill to complete
-        let status = child.wait().ok();
-        let exit_code = status.and_then(|s| s.code());
-
-        Ok((stdout_buf, stderr_buf, exit_code, truncated, timed_out))
-    }
-
-    /// Drain remaining data from a stream up to the limit.
-    ///
-    /// Uses non-blocking reads to avoid hanging on grandchild processes
-    /// that may still hold the pipe open after the direct child exits.
-    #[cfg(unix)]
-    fn drain_to_limit<R: Read>(
-        stream: &mut R,
-        buf: &mut Vec<u8>,
-        max: usize,
-        truncated: &mut bool,
-    ) -> std::io::Result<()> {
-        let mut chunk = vec![0u8; 8192];
-        // Use non-blocking reads to drain what's immediately available.
-        // This prevents hanging when a grandchild process still holds the pipe open.
-        loop {
-            if *truncated {
-                break;
-            }
-            match try_read_nonblocking(stream, &mut chunk) {
-                Ok(0) => break, // No more data available
-                Ok(n) => {
-                    let space = max.saturating_sub(buf.len());
-                    if space > 0 {
-                        let to_copy = n.min(space);
-                        buf.extend_from_slice(&chunk[..to_copy]);
-                        if n > space {
-                            *truncated = true;
-                        }
+            progressed |= read_tool_pipe(
+                &mut stderr,
+                &mut stderr_buf,
+                &mut chunk,
+                max_output,
+                &mut truncated,
+            )?;
+            if status.is_none() {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    status = if isolate_process_group {
+                        peek_child_exit(child)?
                     } else {
-                        *truncated = true;
-                    }
+                        child.try_wait()?
+                    };
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-
-    /// Drain remaining data from a stream up to the limit.
-    #[cfg(not(unix))]
-    fn drain_to_limit(
-        stream: &mut impl Read,
-        buf: &mut Vec<u8>,
-        max: usize,
-        truncated: &mut bool,
-    ) -> std::io::Result<()> {
-        let mut chunk = vec![0u8; 8192];
-        loop {
-            if *truncated {
-                break;
-            }
-            let n = stream.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            let space = max.saturating_sub(buf.len());
-            if space > 0 {
-                let to_copy = n.min(space);
-                buf.extend_from_slice(&chunk[..to_copy]);
-                if n > space {
-                    *truncated = true;
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                {
+                    let _ = isolate_process_group;
+                    status = child.try_wait()?;
                 }
-            } else {
-                *truncated = true;
             }
-        }
-        Ok(())
-    }
-
-    /// Kill a process with SIGTERM, then SIGKILL after grace period.
-    #[cfg(unix)]
-    fn kill_with_grace(&self, child: &mut Child) {
-        let pid = child.id() as i32;
-
-        // Send SIGTERM
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        debug!(pid, "sent SIGTERM");
-
-        // Wait for grace period
-        thread::sleep(Duration::from_millis(SIGTERM_GRACE_MS));
-
-        // Check if still running
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                trace!(pid, "process exited after SIGTERM");
+            if truncated || (status.is_some() && stdout.is_none() && stderr.is_none()) {
+                let exit_code = status.and_then(|status| status.code());
+                trace!(?exit_code, truncated, "tool collection complete");
+                return Ok((stdout_buf, stderr_buf, exit_code, truncated, false));
             }
-            Ok(None) => {
-                // Still running, escalate to SIGKILL
-                warn!(pid, "process did not exit after SIGTERM, sending SIGKILL");
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-                let _ = child.wait();
-            }
-            Err(e) => {
-                error!(pid, error = %e, "failed to check process status");
+            if !progressed {
+                thread::sleep(
+                    Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())),
+                );
             }
         }
     }
 
     #[cfg(not(unix))]
-    fn kill_with_grace(&self, child: &mut Child) {
-        let _ = child.kill();
-        let _ = child.wait();
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn execute_with_timeout(
+        &self,
+        _child: &mut Child,
+        _started: Instant,
+        _timeout: Duration,
+        _max_output: usize,
+        _input: Option<&[u8]>,
+        _isolate_process_group: bool,
+        _stdout_handler: Option<StdoutHandler<'_>>,
+    ) -> Result<(Vec<u8>, Vec<u8>, Option<i32>, bool, bool), ToolError> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "bounded tool collection requires Unix pipes",
+        )
+        .into())
     }
 }
 
@@ -842,20 +1071,39 @@ fn set_nonblocking(fd: std::os::unix::io::RawFd) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Try to read from a stream without blocking.
-///
-/// On Unix, this assumes O_NONBLOCK is already set on the file descriptor.
-/// Returns Ok(0) if no data is available (EAGAIN/EWOULDBLOCK).
 #[cfg(unix)]
-fn try_read_nonblocking<R: Read>(stream: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    stream.read(buf)
+fn retry_pipe_io(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+    )
 }
 
-/// Non-blocking read fallback for non-Unix platforms.
-/// Falls back to blocking read.
-#[cfg(not(unix))]
-fn try_read_nonblocking<R: Read>(stream: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
-    stream.read(buf)
+#[cfg(unix)]
+fn read_tool_pipe<R: Read>(
+    pipe: &mut Option<R>,
+    output: &mut Vec<u8>,
+    chunk: &mut [u8],
+    max_output: usize,
+    truncated: &mut bool,
+) -> std::io::Result<bool> {
+    let Some(stream) = pipe.as_mut() else {
+        return Ok(false);
+    };
+    match stream.read(chunk) {
+        Ok(0) => {
+            *pipe = None;
+            Ok(true)
+        }
+        Ok(count) => {
+            let retained = count.min(max_output.saturating_sub(output.len()));
+            output.extend_from_slice(&chunk[..retained]);
+            *truncated |= retained != count;
+            Ok(true)
+        }
+        Err(error) if retry_pipe_io(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Builder for creating a tool runner with custom configuration.
@@ -947,6 +1195,42 @@ pub fn run_tool(
     runner.run_tool(cmd, args, None)
 }
 
+/// Run `ssh` with `ToolRunner` bounds while retaining only standard OpenSSH
+/// client environment variables (HOME, SSH_AUTH_SOCK, etc.) after `env_clear`.
+pub fn run_ssh_tool(
+    args: &[&str],
+    timeout: Option<Duration>,
+    max_output: Option<usize>,
+) -> Result<ToolOutput, ToolError> {
+    let mut config = ToolConfig::default();
+    if let Some(t) = timeout {
+        config.default_timeout = t;
+        config.budget_ms = config
+            .budget_ms
+            .max(u64::try_from(t.as_millis()).unwrap_or(u64::MAX));
+    }
+    if let Some(m) = max_output {
+        config.max_output_bytes = m;
+    }
+    let mut spec = ToolSpec::new("ssh", args.iter().map(|s| (*s).to_string()).collect());
+    for key in [
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "KRB5CCNAME",
+        "XDG_RUNTIME_DIR",
+        "TMPDIR",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            spec = spec.with_env(key, value);
+        }
+    }
+    let runner = ToolRunner::new(config);
+    runner.run(&spec)
+}
+
 /// Convenience function to run multiple tools in parallel.
 pub fn run_tools_parallel(
     specs: &[ToolSpec],
@@ -990,6 +1274,36 @@ mod tests {
             .use_nice(false)
             .budget_ms(60000) // 60s budget for tests
             .build()
+    }
+
+    #[test]
+    fn explicit_environment_preserves_literal_values_without_broad_inheritance() {
+        let runner = test_runner();
+        let default_spec = ToolSpec::new("systemctl", vec!["--user".into()]);
+        let default_command = runner.build_command(&default_spec).unwrap();
+        assert!(default_command
+            .get_envs()
+            .all(|(key, _)| { matches!(key.to_str(), Some("PATH" | "LC_ALL" | "LANG")) }));
+
+        let spec = default_spec
+            .with_env("XDG_RUNTIME_DIR", "/run/user/1000")
+            .with_env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/tmp/bus $literal%name",
+            )
+            .with_env("HOME", "/home/user with spaces");
+        let command = runner.build_command(&spec).unwrap();
+        for (key, value) in &spec.env {
+            let actual = command
+                .get_envs()
+                .find(|(name, _)| *name == std::ffi::OsStr::new(key))
+                .and_then(|(_, value)| value);
+            assert_eq!(actual, Some(std::ffi::OsStr::new(value)));
+        }
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("--user")]
+        );
     }
 
     #[test]
@@ -1068,6 +1382,442 @@ mod tests {
         );
         // Process should have been killed (allow extra slack for busy CI)
         assert!(output.duration < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_spawn_timeout_consumes_budget_without_starting_the_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("started");
+        let runner = ToolRunnerBuilder::new()
+            .use_nice(false)
+            .budget_ms(1)
+            .build();
+        let spec = ToolSpec::new(
+            "sh",
+            vec![
+                "-c".into(),
+                "printf started > \"$1\"".into(),
+                "deadline-fixture".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+        )
+        .with_timeout(Duration::ZERO);
+
+        assert!(matches!(runner.run(&spec), Err(ToolError::Timeout(_))));
+        assert!(!marker.exists(), "an expired deadline must prevent launch");
+        assert!(runner.used_budget_ms() >= 1);
+        assert_eq!(runner.remaining_budget_ms(), 0);
+        assert!(
+            matches!(runner.run(&spec), Err(ToolError::BudgetExhausted { .. })),
+            "repeated preparation timeouts must not bypass cumulative budgeting"
+        );
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deadline_covers_closed_pipes_and_blocked_stdin() {
+        let runner = test_runner();
+        for spec in [
+            ToolSpec::new(
+                "sh",
+                vec!["-c".into(), "exec 1>&- 2>&-; exec sleep 30".into()],
+            ),
+            ToolSpec::new("sleep", vec!["30".into()]).with_stdin(vec![b'x'; 1024 * 1024]),
+        ] {
+            let started = Instant::now();
+            let output = runner
+                .run(&spec.with_timeout(Duration::from_millis(100)))
+                .expect("bounded collection");
+            assert!(output.timed_out, "{output:?}");
+            assert!(!output.success(), "incomplete capture is not success");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    /// Subprocess fixture: keep a real nested ToolRunner alive until its owner
+    /// is terminated by the outer runner's deadline.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nested_runner_parent_death_worker() {
+        let Some(marker) = std::env::var_os("PT_TOOL_PARENT_DEATH_MARKER") else {
+            return;
+        };
+        let marker = marker.to_str().expect("fixture marker is UTF-8");
+        let output = test_runner()
+            .run_tool(
+                "sh",
+                &[
+                    "-c",
+                    "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 30",
+                    "pt-tool-parent-death",
+                    marker,
+                ],
+                Some(Duration::from_secs(30)),
+            )
+            .expect("nested owned helper starts");
+        panic!("outer deadline must terminate this worker first: {output:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminating_a_runner_also_terminates_its_owned_helper() {
+        let root = tempfile::tempdir()
+            .expect("parent-death fixture directory")
+            .keep();
+        let marker = root.join("helper.pid");
+        let executable = std::env::current_exe().expect("current test executable");
+        let worker_test = format!(
+            "{}::nested_runner_parent_death_worker",
+            module_path!().split_once("::").unwrap().1
+        );
+        let spec = ToolSpec::new(
+            executable.to_str().expect("test executable is UTF-8"),
+            vec!["--exact".into(), worker_test, "--nocapture".into()],
+        )
+        .with_env(
+            "PT_TOOL_PARENT_DEATH_MARKER",
+            marker.to_str().expect("fixture marker is UTF-8"),
+        );
+        let runner = test_runner();
+        let mut worker = ToolChildGuard(
+            Some(
+                runner
+                    .build_command(&spec)
+                    .expect("build owned worker")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("start owned worker"),
+            ),
+            false,
+        );
+
+        let started = Instant::now();
+        let helper_pid: u32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&marker) {
+                if let Ok(pid) = contents.trim().parse() {
+                    break pid;
+                }
+            }
+            assert!(
+                worker.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "nested worker must stay alive until the deadline"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
+        };
+        let helper_state = || {
+            std::fs::read_to_string(format!("/proc/{helper_pid}/stat"))
+                .ok()
+                .and_then(|contents| super::super::proc_parsers::parse_proc_stat_content(&contents))
+        };
+        let before = helper_state().expect("nested helper is alive");
+        assert_eq!(before.ppid, worker.0.as_ref().unwrap().id());
+        assert_ne!(before.state, 'Z');
+
+        // Start the short outer deadline after readiness; slow test-executable
+        // startup must not turn this into a spurious helper-startup failure.
+        let (_, _, _, _, timed_out) = runner
+            .execute_with_timeout(
+                worker.0.as_mut().unwrap(),
+                Instant::now(),
+                Duration::from_millis(100),
+                4096,
+                None,
+                false,
+                None,
+            )
+            .expect("bounded outer worker");
+        assert!(timed_out);
+        drop(worker);
+
+        let stopped = Instant::now();
+        loop {
+            match helper_state() {
+                None => break,
+                Some(after) if after.starttime != before.starttime || after.state == 'Z' => break,
+                Some(_) => {}
+            }
+            assert!(
+                stopped.elapsed() < Duration::from_secs(2),
+                "nested helper must stop when its timeout owner dies"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_stdin_and_stdout_share_deadline_without_deadlock() {
+        let data = vec![b'x'; 512 * 1024];
+        let output = test_runner()
+            .run(
+                &ToolSpec::new("cat", vec![])
+                    .with_stdin(data.clone())
+                    .with_timeout(Duration::from_secs(10)),
+            )
+            .expect("cat run");
+        assert!(output.success(), "{output:?}");
+        assert_eq!(output.stdout, data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exited_tool_with_inherited_pipes_is_incomplete_and_leaves_holder_alive() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        let (reader, writer) = UnixStream::pair().expect("output pair");
+        let holder_writer = writer.try_clone().expect("holder output");
+        let mut holder = ToolChildGuard(
+            Some(
+                Command::new("sleep")
+                    .arg("30")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(OwnedFd::from(holder_writer)))
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("owned output holder"),
+            ),
+            false,
+        );
+        let mut tool = ToolChildGuard(
+            Some(
+                Command::new("sh")
+                    .args(["-c", "exit 0"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(OwnedFd::from(writer)))
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("owned exiting tool"),
+            ),
+            false,
+        );
+        let child = tool.0.as_mut().unwrap();
+        child.stdout = Some(std::process::ChildStdout::from(OwnedFd::from(reader)));
+        let fixture_start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().expect("tool status") {
+                assert!(status.success());
+                break;
+            }
+            assert!(fixture_start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let started = Instant::now();
+        let (_, _, code, truncated, timed_out) = test_runner()
+            .execute_with_timeout(
+                child,
+                started,
+                Duration::from_millis(100),
+                1024,
+                None,
+                false,
+                None,
+            )
+            .expect("bounded inherited output");
+        assert_eq!(code, Some(0));
+        assert!(timed_out);
+        assert!(!truncated);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(tool);
+        assert!(holder.0.as_mut().unwrap().try_wait().unwrap().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn owned_worker_group_cancels_descendants_after_its_leader_exits() {
+        let mut unrelated = ToolChildGuard(
+            Some(Command::new("sleep").arg("30").spawn().unwrap()),
+            false,
+        );
+        // Both a descendant retaining the pipes and one closing them must die.
+        // A successful leader exit must not release its PID before group cleanup.
+        for (script, expect_timeout) in [
+            ("sleep 30 & printf '%s\\n' \"$!\"; exit 0", true),
+            (
+                "sleep 30 >/dev/null 2>&1 & printf '%s\\n' \"$!\"; exit 0",
+                false,
+            ),
+        ] {
+            let output = test_runner()
+                .run(
+                    &ToolSpec::new("sh", vec!["-c".into(), script.into()])
+                        .with_process_group()
+                        .with_timeout(Duration::from_millis(750)),
+                )
+                .unwrap();
+            assert_eq!(output.timed_out, expect_timeout, "{output:?}");
+            assert_eq!(
+                output.exit_code,
+                Some(0),
+                "leader exit was observed without reaping"
+            );
+            let descendant: u32 = output.stdout_str().trim().parse().unwrap();
+            let cleanup_start = Instant::now();
+            loop {
+                #[cfg(target_os = "linux")]
+                let state = std::fs::read_to_string(format!("/proc/{descendant}/stat"))
+                    .ok()
+                    .and_then(|stat| {
+                        stat.rsplit_once(") ")
+                            .and_then(|(_, rest)| rest.chars().next())
+                    });
+                #[cfg(target_os = "macos")]
+                let state =
+                    crate::collect::macos::read_session_stat(descendant).map(|stat| stat.state);
+                if matches!(state, None | Some('Z') | Some('X')) {
+                    break;
+                }
+                assert!(
+                    cleanup_start.elapsed() < Duration::from_secs(3),
+                    "worker descendant {descendant} survived cancellation in state {state:?}"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                unrelated.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+                "group cancellation must leave the caller's other children alive"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn foreground_worker_preserves_stdio_and_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let stdout = dir.path().join("stdout");
+        let stderr = dir.path().join("stderr");
+        for expected in [0, 1, 21] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "echo out; echo err >&2; exit \"$1\"", "worker"])
+                .arg(expected.to_string())
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap());
+            let status = run_owned_worker(&mut command, Duration::from_secs(5), || false).unwrap();
+            assert_eq!(status.code(), Some(expected));
+            assert_eq!(std::fs::read(&stdout).unwrap(), b"out\n");
+            assert_eq!(std::fs::read(&stderr).unwrap(), b"err\n");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn foreground_worker_deadline_and_cancellation_stop_owned_descendants() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("descendant");
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 60 & echo $! > \"$1\"; wait", "worker"])
+                .arg(&marker);
+            let timeout = Duration::from_secs(if cancel { 30 } else { 1 });
+            let started = Instant::now();
+            let error = run_owned_worker(&mut command, timeout, || cancel && marker.exists())
+                .expect_err("worker must be interrupted");
+            assert_eq!(
+                error.kind(),
+                if cancel {
+                    std::io::ErrorKind::Interrupted
+                } else {
+                    std::io::ErrorKind::TimedOut
+                }
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let pid = std::fs::read_to_string(marker)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            loop {
+                #[cfg(target_os = "linux")]
+                let stat = crate::collect::proc_parsers::read_required_proc_stat(pid).ok();
+                #[cfg(target_os = "macos")]
+                let stat = crate::collect::macos::read_session_stat(pid);
+                if stat.is_none_or(|stat| matches!(stat.state, 'Z' | 'X' | 'x')) {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "living worker descendant {pid}"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn streaming_stdout_handler_cancels_a_worker_on_protocol_failure() {
+        let mut observed = Vec::new();
+        let mut handler = |bytes: &[u8]| {
+            observed.extend_from_slice(bytes);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid worker protocol",
+            ))
+        };
+        let started = Instant::now();
+        let error = test_runner()
+            .run_with_stdout_handler(
+                &ToolSpec::new(
+                    "sh",
+                    vec!["-c".into(), "printf 'bad-message\\n'; exec sleep 30".into()],
+                )
+                .with_process_group()
+                .with_timeout(Duration::from_secs(10)),
+                Some(&mut handler),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ToolError::Io(ref error) if error.kind() == std::io::ErrorKind::InvalidData)
+        );
+        assert_eq!(observed, b"bad-message\n");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_output_is_an_error_not_eof() {
+        struct FailedReader;
+        impl Read for FailedReader {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            }
+        }
+        let error = read_tool_pipe(
+            &mut Some(FailedReader),
+            &mut Vec::new(),
+            &mut [0; 8],
+            8,
+            &mut false,
+        )
+        .expect_err("read failures cannot establish complete output");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn complete_exit_status_does_not_hide_capture_failure() {
+        let mut output = ToolOutput {
+            command: "fixture".into(),
+            args: vec![],
+            stdout: vec![],
+            stderr: vec![],
+            exit_code: Some(0),
+            truncated: false,
+            duration: Duration::ZERO,
+            timed_out: false,
+        };
+        assert!(output.success());
+        output.timed_out = true;
+        assert!(!output.success());
+        output.timed_out = false;
+        output.truncated = true;
+        assert!(!output.success());
     }
 
     /// Regression: the free `run_tool` capped every call at the default 5 s budget,

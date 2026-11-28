@@ -98,6 +98,36 @@ mod args_validation {
     use super::*;
 
     #[test]
+    fn report_passphrase_requires_bundle() {
+        for command in [&["report"][..], &["agent", "report"][..]] {
+            pt_core()
+                .args(command)
+                .args(["--passphrase", "report-test-secret"])
+                .assert()
+                .code(10)
+                .stderr(predicate::str::contains("--bundle"))
+                .stderr(predicate::str::contains("report-test-secret").not());
+        }
+    }
+
+    #[test]
+    fn report_session_conflicts_with_bundle() {
+        for command in [&["report"][..], &["agent", "report"][..]] {
+            pt_core()
+                .args(command)
+                .args([
+                    "--session",
+                    "pt-20260101-000000-abcd",
+                    "--bundle",
+                    "unused.ptb",
+                ])
+                .assert()
+                .code(10)
+                .stderr(predicate::str::contains("cannot be used with"));
+        }
+    }
+
+    #[test]
     fn report_requires_session_or_bundle() {
         pt_core()
             .args(["agent", "report"])
@@ -546,6 +576,122 @@ mod galaxy_brain {
     }
 }
 
+#[test]
+fn snapshot_without_plan_round_trips_through_bundle_and_report_commands() {
+    use pt_core::session::snapshot_persist::{
+        persist_inference, persist_inventory, InferenceArtifact, InventoryArtifact,
+    };
+    use pt_core::session::{SessionContext, SessionManifest, SessionMode, SessionStore};
+    use serde_json::json;
+    use std::fs;
+
+    let data = tempdir().unwrap();
+    let config = tempdir().unwrap();
+    let id = pt_common::SessionId::new();
+    let host = "private-archive-host";
+    let handle = SessionStore::at_data_dir(data.path())
+        .create(&SessionManifest::new(
+            &id,
+            None,
+            SessionMode::ScanOnly,
+            None,
+        ))
+        .unwrap();
+    handle
+        .write_context(&SessionContext::new(
+            &id,
+            host.into(),
+            "saved-run".into(),
+            None,
+        ))
+        .unwrap();
+    let inventory: InventoryArtifact = serde_json::from_value(json!({
+        "total_system_processes":97, "protected_filtered":13, "record_count":1,
+        "records":[{"pid":4242,"ppid":1,"uid":1000,"start_id":"boot:234:4242",
+                    "comm":"private-archive-worker","cmd":"private-archive-worker --debug",
+                    "state":"S","start_time_unix":1700000000,"elapsed_secs":3600,"identity_quality":"Full"}],
+    })).unwrap();
+    let inference: InferenceArtifact = serde_json::from_value(json!({
+        "candidate_count":1, "candidates":[{
+            "pid":4242,"start_id":"boot:234:4242","classification":"abandoned","confidence":"high",
+            "posterior_useful":0.010001,"posterior_useful_bad":0.019999,
+            "posterior_abandoned":0.93,"posterior_zombie":0.04,"score":97,"recommended_action":"review",
+            "evidence_ledger":{"log_bf":1e-6, "why_summary":"private-archive-ledger",
+                               "description":"AKIAIOSFODNN7EXAMPLE"},
+        }],
+    })).unwrap();
+    persist_inventory(&handle, &id.0, host, inventory).unwrap();
+    persist_inference(&handle, &id.0, host, inference).unwrap();
+    let cli = || {
+        let mut cmd = pt_core();
+        cmd.env("PROCESS_TRIAGE_DATA", data.path())
+            .env("PROCESS_TRIAGE_RETENTION", "off")
+            .arg("--config")
+            .arg(config.path());
+        cmd
+    };
+    for profile in ["minimal", "safe", "forensic"] {
+        let destination = data.path().join(format!("{profile}.ptb"));
+        cli()
+            .args([
+                "bundle",
+                "create",
+                "--profile",
+                profile,
+                "--session",
+                &id.0,
+                "--output",
+            ])
+            .arg(&destination)
+            .assert()
+            .success();
+        let mut archive = pt_bundle::BundleReader::open(&destination).unwrap();
+        assert!(archive.verify_all().is_empty());
+        for entry in archive.manifest().files.clone() {
+            let exported = String::from_utf8(archive.read_verified(&entry.path).unwrap()).unwrap();
+            assert!(!exported.contains("AKIAIOSFODNN7EXAMPLE"));
+            if profile != "forensic" {
+                assert!(!exported.contains("private-archive"));
+            }
+        }
+        let html = data.path().join(format!("{profile}.html"));
+        cli()
+            .args(["agent", "report", "--bundle"])
+            .arg(&destination)
+            .args(["--profile", profile, "--galaxy-brain", "--out"])
+            .arg(&html)
+            .assert()
+            .success();
+        let html = fs::read_to_string(html).unwrap();
+        let data: Value = serde_json::from_str(
+            html.split("id=\"recorded-session-data\">")
+                .nth(1)
+                .unwrap()
+                .split("</script>")
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["overview"]["processes_scanned"], 97);
+        assert_eq!(data["overview"]["candidates_found"], 1);
+        assert!(data["overview"]["kills_attempted"].is_null());
+        if profile != "forensic" {
+            assert!(!html.contains("private-archive"));
+        }
+        assert!(!html.contains("AKIAIOSFODNN7EXAMPLE"));
+        if profile == "minimal" {
+            assert!(data.get("plan").is_none());
+        } else {
+            let candidate = &data["plan"]["candidates"][0];
+            assert_eq!(candidate["pid"], 4242);
+            assert_eq!(candidate["posterior"]["useful"], 0.010001);
+            assert_eq!(candidate["evidence_ledger"]["log_bf"], 1e-6);
+            assert_eq!(candidate["recommended_action"], "review");
+        }
+    }
+    assert!(!handle.dir.join("decision/plan.json").exists());
+}
+
 /// Exercise the actual session -> CLI export -> ZIP reader -> CLI HTML paths.
 /// The planted candidate/outcome values are routing and privacy fixtures, not
 /// proof of a live kill or calibrated inference quality.
@@ -604,7 +750,7 @@ fn recorded_session_bundle_and_report_preserve_data_without_leaking_canaries() {
         serde_json::to_vec(&plan).unwrap(),
     )
     .unwrap();
-    for (path, payload) in [
+    for (path, mut payload) in [
         (
             "scan/inventory.json",
             serde_json::json!({"records": [
@@ -618,6 +764,9 @@ fn recorded_session_bundle_and_report_preserve_data_without_leaking_canaries() {
             serde_json::json!({"candidates": [{"pid": 1234, "posterior_useful_bad": 0.03}]}),
         ),
     ] {
+        // Match the producer's canonical payload digest, including builds
+        // where serde_json preserves map insertion order.
+        payload.sort_all_objects();
         let envelope = serde_json::json!({
             "schema_version": "1.0.0", "session_id": session_id.0,
             "payload": payload,
@@ -932,32 +1081,49 @@ fn recorded_session_bundle_and_report_preserve_data_without_leaking_canaries() {
             .any(|entry| entry["name"] == "private-original-worker"));
     }
 
-    for bundle_input in [false, true] {
+    for source in ["session", "bundle", "encrypted", "encrypted-env"] {
         let mut command = pt_core();
         command
             .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env_remove("PT_BUNDLE_PASSPHRASE")
             .arg("--config")
             .arg(&config_dir);
-        if bundle_input {
-            command
-                .args(["agent", "report", "--bundle"])
-                .arg(&plain_bundle)
-                .args(["--galaxy-brain", "--embed-assets"]);
-        } else {
-            command.args([
-                "report",
-                "--session",
-                &session_id.0,
-                "--include-ledger",
-                "--embed-assets",
-            ]);
+        match source {
+            "session" => {
+                command.args([
+                    "report",
+                    "--session",
+                    &session_id.0,
+                    "--include-ledger",
+                    "--embed-assets",
+                ]);
+            }
+            "encrypted-env" => {
+                // The short command must use the supplied archive even when
+                // there is no local session store to supply a latest session.
+                command
+                    .env("PROCESS_TRIAGE_DATA", data_dir.join("empty-report-store"))
+                    .env("PT_BUNDLE_PASSPHRASE", "test-passphrase")
+                    .args(["report", "--bundle"])
+                    .arg(data_dir.join("encrypted.ptb"))
+                    .args(["--include-ledger", "--embed-assets"]);
+            }
+            _ => {
+                command.args(["agent", "report", "--bundle"]);
+                if source == "encrypted" {
+                    // An explicit passphrase has precedence over the environment.
+                    command
+                        .env("PT_BUNDLE_PASSPHRASE", "incorrect-environment-passphrase")
+                        .arg(data_dir.join("encrypted.ptb"))
+                        .args(["--passphrase", "test-passphrase"]);
+                } else {
+                    command.arg(&plain_bundle);
+                }
+                command.args(["--galaxy-brain", "--embed-assets"]);
+            }
         }
         let assertion = command.assert();
-        let artifact = if bundle_input {
-            "bundle-report"
-        } else {
-            "session-report"
-        };
+        let artifact = format!("{source}-report");
         fs::write(
             data_dir.join(format!("{artifact}.stdout.html")),
             &assertion.get_output().stdout,
@@ -976,6 +1142,7 @@ fn recorded_session_bundle_and_report_preserve_data_without_leaking_canaries() {
         assert!(html.contains("blocked"));
         assert!(!html.contains("private-customer"));
         assert!(!html.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!html.contains("test-passphrase"));
         assert!(!html.contains("<script src="));
         assert!(!html.contains("<link rel=\"stylesheet\""));
         let recorded_json = html
@@ -1006,6 +1173,59 @@ fn recorded_session_bundle_and_report_preserve_data_without_leaking_canaries() {
         );
         assert!(html.contains("robot_plan"));
         assert!(html.contains("created"));
+    }
+
+    // Text reports use the same decrypted, verified, redacted source as HTML.
+    for format in ["slack", "prose"] {
+        let output = pt_core()
+            .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env("PT_BUNDLE_PASSPHRASE", "test-passphrase")
+            .arg("--config")
+            .arg(&config_dir)
+            .args(["--format", "json", "agent", "report", "--bundle"])
+            .arg(data_dir.join("encrypted.ptb"))
+            .args(["--report-format", format])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["format"], format);
+        let content = response["content"].as_str().unwrap();
+        assert!(content.contains("1234"));
+        assert!(!content.contains("private-customer"));
+        assert!(!content.contains("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!content.contains("test-passphrase"));
+    }
+
+    // Authentication failures must not publish a report or overwrite an
+    // existing output, and error diagnostics must not echo the supplied secret.
+    let refused_report = data_dir.join("refused-report.html");
+    fs::write(&refused_report, "preserve existing report").unwrap();
+    for passphrase in [None, Some("wrong-report-passphrase")] {
+        let mut command = pt_core();
+        command
+            .env("PROCESS_TRIAGE_DATA", &data_dir)
+            .env_remove("PT_BUNDLE_PASSPHRASE")
+            .arg("--config")
+            .arg(&config_dir)
+            .args(["agent", "report", "--bundle"])
+            .arg(data_dir.join("encrypted.ptb"))
+            .arg("--out")
+            .arg(&refused_report);
+        if let Some(passphrase) = passphrase {
+            command.args(["--passphrase", passphrase]);
+        }
+        command
+            .assert()
+            .failure()
+            .stdout(predicate::str::is_empty())
+            .stderr(predicate::str::contains("failed to read bundle"))
+            .stderr(predicate::str::contains("wrong-report-passphrase").not());
+        assert_eq!(
+            fs::read_to_string(&refused_report).unwrap(),
+            "preserve existing report"
+        );
     }
 
     let signature_path = pt_core::signature_cli::user_signatures_path(&config_dir);
@@ -1258,49 +1478,389 @@ mod security {
 
 mod output_formats {
     use super::*;
+    use pt_core::session::{
+        SessionContext, SessionHandle, SessionManifest, SessionMode, SessionStore,
+    };
+    use std::fs;
+    use std::path::Path;
 
-    #[test]
-    fn slack_format_produces_text() {
-        let tmp = tempdir().unwrap();
-        let (_, session_id) = create_session(tmp.path());
+    // Saved fixtures exercise the CLI adapters without rescanning the host or
+    // executing the recommendations. Outcome entries are historical input.
+    fn saved_session(data_dir: &Path, with_outcomes: bool) -> SessionHandle {
+        let session_id = pt_common::SessionId::new();
+        let mut manifest = SessionManifest::new(&session_id, None, SessionMode::RobotPlan, None);
+        // Creation runs retention; establish the fixture before backdating its
+        // saved metadata so that automatic cleanup cannot remove it mid-setup.
+        let handle = SessionStore::at_data_dir(data_dir)
+            .create(&manifest)
+            .unwrap();
+        manifest.timing.created_at = "2026-01-15T12:00:00Z".to_string();
+        manifest.state_history[0].ts = manifest.timing.created_at.clone();
+        handle.write_manifest(&manifest).unwrap();
+        handle
+            .write_context(&SessionContext::new(
+                &session_id,
+                "private-summary-host".to_string(),
+                "summary-test".to_string(),
+                None,
+            ))
+            .unwrap();
+        fs::create_dir_all(handle.dir.join("decision")).unwrap();
+        fs::create_dir_all(handle.dir.join("action")).unwrap();
+        let plan = serde_json::json!({
+            "scan": {"total_processes": 42},
+            "candidates": [
+                {"pid": 61001, "recommended_action": "kill", "score": 99,
+                 "command": "python /home/private-summary/work.py --token AKIAIOSFODNN7EXAMPLE"},
+                {"pid": 61002, "recommended_action": "review", "score": 81},
+                {"pid": 61003, "recommended_action": "renice", "score": 68}
+            ],
+            "actions": [{"action_id": "recorded-kill", "action": "kill"}]
+        });
+        fs::write(
+            handle.dir.join("decision/plan.json"),
+            serde_json::to_vec(&plan).unwrap(),
+        )
+        .unwrap();
+        if with_outcomes {
+            let outcomes = [
+                serde_json::json!({"pid": 61001, "action_id": "recorded-kill", "status": "success"}),
+                serde_json::json!({"pid": 61002, "action": "kill", "status": "blocked"}),
+                serde_json::json!({"pid": 61003, "action": "renice", "status": "success"}),
+            ];
+            fs::write(
+                handle.dir.join("action/outcomes.jsonl"),
+                outcomes
+                    .iter()
+                    .map(|outcome| format!("{outcome}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+        }
+        handle
+    }
 
-        pt_core()
-            .env("PROCESS_TRIAGE_DATA", tmp.path().display().to_string())
+    fn text_report(
+        data_dir: &Path,
+        source_flag: &str,
+        source: &str,
+        format: &str,
+        profile: &str,
+        style: &str,
+    ) -> String {
+        let output = pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", data_dir)
             .args([
                 "--format",
                 "json",
                 "agent",
                 "report",
+                source_flag,
+                source,
+                "--report-format",
+                format,
+                "--profile",
+                profile,
+                "--prose-style",
+                style,
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(response["format"], format);
+        assert_eq!(response["prose_style"], style);
+        response["content"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn text_summaries_follow_recorded_recommendations_and_outcomes() {
+        let tmp = tempdir().unwrap();
+        let handle = saved_session(tmp.path(), true);
+        let manifest_before = fs::read(handle.dir.join("manifest.json")).unwrap();
+        let outcomes_before = fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap();
+        for format in ["slack", "prose"] {
+            for style in ["terse", "conversational", "formal", "technical"] {
+                let text = text_report(
+                    tmp.path(),
+                    "--session",
+                    &handle.id.0,
+                    format,
+                    "forensic",
+                    style,
+                );
+                for fact in [
+                    handle.id.0.as_str(),
+                    "Recorded state: created",
+                    "processes scanned: 42; candidates: 3",
+                    "Recommendations: kill 1, renice 1, review 1",
+                    "Outcomes: 3 recorded entries (blocked 1, success 2)",
+                    "Kill outcome records: success/failure entries 1; successes 1",
+                ] {
+                    assert!(
+                        text.contains(fact),
+                        "{format}/{style}: missing {fact}: {text}"
+                    );
+                }
+                assert!(
+                    !text.contains("completed"),
+                    "an outcome does not complete the session"
+                );
+                assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"));
+            }
+        }
+        assert_eq!(
+            fs::read(handle.dir.join("manifest.json")).unwrap(),
+            manifest_before
+        );
+        assert_eq!(
+            fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap(),
+            outcomes_before
+        );
+
+        // Changing the saved source changes the report; a now-unresolvable
+        // action identifier must not turn missing kill evidence into zero.
+        fs::write(
+            handle.dir.join("decision/plan.json"),
+            br#"{"scan":{"total_processes":7},"candidates":[]}"#,
+        )
+        .unwrap();
+        let changed = text_report(
+            tmp.path(),
+            "--session",
+            &handle.id.0,
+            "prose",
+            "forensic",
+            "terse",
+        );
+        assert!(changed.contains("processes scanned: 7; candidates: 0"));
+        assert!(changed.contains("Recommendations: none recorded"));
+        assert!(changed
+            .contains("Kill outcome records: success/failure entries unknown; successes unknown"));
+
+        let missing = saved_session(tmp.path(), false);
+        let unknown = text_report(
+            tmp.path(),
+            "--session",
+            &missing.id.0,
+            "slack",
+            "safe",
+            "technical",
+        );
+        assert!(unknown.contains("Outcomes: not recorded; execution is unknown"));
+        assert!(unknown
+            .contains("Kill outcome records: success/failure entries unknown; successes unknown"));
+        assert!(unknown.contains("terminal transition: unknown"));
+        assert!(!unknown.contains("private-summary-host"));
+        assert!(!missing.dir.join("action/outcomes.jsonl").exists());
+    }
+
+    #[test]
+    fn bundle_and_session_summaries_agree_and_respect_export_profiles() {
+        let tmp = tempdir().unwrap();
+        let handle = saved_session(tmp.path(), true);
+        let mut writer = pt_bundle::BundleWriter::new(
+            &handle.id.0,
+            "private-summary-host",
+            pt_bundle::ExportProfile::Forensic,
+        );
+        writer
+            .add_json("session/manifest.json", &handle.read_manifest().unwrap())
+            .unwrap();
+        writer
+            .add_json("session/context.json", &handle.read_context().unwrap())
+            .unwrap();
+        writer.add_file(
+            "plan.json",
+            fs::read(handle.dir.join("decision/plan.json")).unwrap(),
+            None,
+        );
+        writer.add_file(
+            "logs/outcomes.jsonl",
+            fs::read(handle.dir.join("action/outcomes.jsonl")).unwrap(),
+            None,
+        );
+        let bundle = tmp.path().join("recorded.ptb");
+        writer.write(&bundle).unwrap();
+        for profile in ["minimal", "safe", "forensic"] {
+            let session_text = text_report(
+                tmp.path(),
                 "--session",
-                &session_id,
+                &handle.id.0,
+                "prose",
+                profile,
+                "formal",
+            );
+            let bundle_text = text_report(
+                tmp.path(),
+                "--bundle",
+                bundle.to_str().unwrap(),
+                "prose",
+                profile,
+                "formal",
+            );
+            assert_eq!(session_text, bundle_text, "{profile}");
+            assert!(session_text.contains("processes scanned: 42; candidates: 3"));
+            assert!(!session_text.contains("AKIAIOSFODNN7EXAMPLE"));
+            assert!(!session_text.contains("/home/private-summary"));
+            if profile == "minimal" {
+                assert!(session_text.contains("Recommendations: withheld by the minimal profile"));
+                assert!(session_text.contains("Outcomes: 3 recorded entries; details withheld"));
+                assert!(!session_text.contains("61001"));
+                assert!(!session_text.contains("blocked 1"));
+            } else {
+                assert!(session_text.contains("PID 61001: kill"));
+                assert!(
+                    session_text.contains("Outcomes: 3 recorded entries (blocked 1, success 2)")
+                );
+            }
+        }
+        let forensic = text_report(
+            tmp.path(),
+            "--session",
+            &handle.id.0,
+            "prose",
+            "forensic",
+            "technical",
+        );
+        assert!(forensic.contains("Recorded host: private-summary-host"));
+
+        // Even forensic Slack output must not activate mentions from metadata.
+        let mut context = handle.read_context().unwrap();
+        context.host_id = "<!channel> & host\nforged line".to_string();
+        handle.write_context(&context).unwrap();
+        let slack = text_report(
+            tmp.path(),
+            "--session",
+            &handle.id.0,
+            "slack",
+            "forensic",
+            "technical",
+        );
+        assert!(slack.contains("&lt;!channel&gt; &amp; host forged line"));
+        assert!(!slack.contains("<!channel>"));
+        assert!(!slack.contains("\nforged line"));
+    }
+
+    #[test]
+    fn every_report_format_honors_output_files_and_jsonl_receipts() {
+        let tmp = tempdir().unwrap();
+        let handle = saved_session(tmp.path(), false);
+        for format in ["html", "slack", "prose"] {
+            let destination = tmp.path().join(format!("report.{format}"));
+            let output = pt_core_fast()
+                .env("PROCESS_TRIAGE_DATA", tmp.path())
+                .args([
+                    "--format",
+                    "jsonl",
+                    "agent",
+                    "report",
+                    "--session",
+                    &handle.id.0,
+                    "--report-format",
+                    format,
+                    "--out",
+                ])
+                .arg(&destination)
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone();
+            assert_eq!(String::from_utf8_lossy(&output).lines().count(), 1);
+            let receipt: Value = serde_json::from_slice(&output).unwrap();
+            let content = fs::read_to_string(&destination).unwrap();
+            assert_eq!(receipt["status"], "success");
+            assert_eq!(receipt["format"], format);
+            assert_eq!(receipt["output_path"], destination.to_str().unwrap());
+            assert_eq!(receipt["size_bytes"], content.len());
+            assert!(receipt.get("content").is_none());
+            if format == "html" {
+                assert!(content.contains("<!DOCTYPE html>"));
+            } else {
+                assert!(content.contains("processes scanned: 42; candidates: 3"));
+                assert!(content.contains("execution is unknown"));
+            }
+        }
+        let output = pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", tmp.path())
+            .args([
+                "--format",
+                "jsonl",
+                "agent",
+                "report",
+                "--session",
+                &handle.id.0,
                 "--report-format",
                 "slack",
             ])
             .assert()
             .success()
-            .stdout(predicate::str::contains("slack"));
-    }
-
-    #[test]
-    fn prose_format_produces_text() {
-        let tmp = tempdir().unwrap();
-        let (_, session_id) = create_session(tmp.path());
-
-        pt_core()
-            .env("PROCESS_TRIAGE_DATA", tmp.path().display().to_string())
+            .get_output()
+            .stdout
+            .clone();
+        assert_eq!(String::from_utf8_lossy(&output).lines().count(), 1);
+        let response: Value = serde_json::from_slice(&output).unwrap();
+        assert!(response["content"]
+            .as_str()
+            .unwrap()
+            .contains("execution is unknown"));
+        pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", tmp.path())
             .args([
                 "--format",
                 "json",
                 "agent",
                 "report",
                 "--session",
-                &session_id,
+                &handle.id.0,
                 "--report-format",
                 "prose",
+                "--out",
+            ])
+            .arg(tmp.path().join("missing-parent/report.txt"))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("failed to write output"))
+            .stdout(predicate::str::is_empty());
+    }
+
+    #[test]
+    fn text_reports_reject_ambiguous_sources_and_invalid_styles() {
+        let tmp = tempdir().unwrap();
+        let handle = saved_session(tmp.path(), false);
+        pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", tmp.path())
+            .args([
+                "agent",
+                "report",
+                "--session",
+                &handle.id.0,
+                "--bundle",
+                "unused.ptb",
             ])
             .assert()
-            .success()
-            .stdout(predicate::str::contains("prose"));
+            .failure()
+            .stderr(predicate::str::contains("cannot be used with"))
+            .stderr(predicate::str::contains("--session"))
+            .stderr(predicate::str::contains("--bundle"));
+        pt_core_fast()
+            .env("PROCESS_TRIAGE_DATA", tmp.path())
+            .args([
+                "agent",
+                "report",
+                "--session",
+                &handle.id.0,
+                "--report-format",
+                "prose",
+                "--prose-style",
+                "unknown-style",
+            ])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("invalid prose style"));
     }
 }
 

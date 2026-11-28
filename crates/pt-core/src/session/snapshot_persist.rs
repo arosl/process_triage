@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use super::{SessionError, SessionHandle, SnapshotProvenanceRef, SNAPSHOT_SCHEMA_VERSION};
+use super::{
+    SessionContext, SessionError, SessionHandle, SessionManifest, SnapshotProvenanceRef,
+    SNAPSHOT_SCHEMA_VERSION,
+};
 use pt_common::ProvenanceGraphSnapshot;
 
 /// Subdirectory names for artifact types.
@@ -107,6 +110,11 @@ pub struct PersistedInference {
     pub confidence: String,
     pub recommended_action: String,
     pub score: u32,
+    /// Exact JSON emitted by the scorer at observation time. This retains the
+    /// historical likelihood terms and priors without rescoring a live PID.
+    /// Older snapshots omit the field; missing evidence is never reconstructed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ledger: Option<serde_json::Value>,
 
     // ── Provenance context (bd-c4d1) ─────────────────────────────
     /// Blast-radius risk level from provenance graph (low/medium/high/critical).
@@ -126,9 +134,21 @@ pub struct PersistedInference {
     pub provenance_log_odds_shift: Option<f64>,
 }
 
+/// An observed process for which scoring or action selection failed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedDecision {
+    pub pid: u32,
+    pub uid: u32,
+    pub start_id: String,
+    pub stage: String,
+    pub reason: String,
+}
+
 /// Inference artifact: inference results for all candidates.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceArtifact {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_skipped: Vec<SkippedDecision>,
     pub candidate_count: usize,
     pub candidates: Vec<PersistedInference>,
 }
@@ -373,11 +393,17 @@ fn load_artifact<T: serde::de::DeserializeOwned + Serialize>(
             path: path.clone(),
             source: e,
         })?;
+    validate_artifact(envelope, &path)
+}
 
+fn validate_artifact<T: Serialize>(
+    envelope: ArtifactEnvelope<T>,
+    path: &Path,
+) -> Result<ArtifactEnvelope<T>, SessionError> {
     // Validate schema version compatibility.
     if !pt_common::schema::is_compatible(&envelope.schema_version) {
         return Err(SessionError::Json {
-            path,
+            path: path.to_path_buf(),
             source: serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -389,11 +415,11 @@ fn load_artifact<T: serde::de::DeserializeOwned + Serialize>(
     }
 
     // Validate integrity hash.
-    let payload_json = canonical_payload_bytes(&envelope.payload, &path)?;
+    let payload_json = canonical_payload_bytes(&envelope.payload, path)?;
     let computed = sha256_hex(&payload_json);
     if computed != envelope.integrity_sha256 {
         return Err(SessionError::Json {
-            path,
+            path: path.to_path_buf(),
             source: serde_json::Error::io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "integrity check failed: payload SHA-256 mismatch",
@@ -520,6 +546,7 @@ pub fn persist_inference(
     host_id: &str,
     artifact: InferenceArtifact,
 ) -> Result<PathBuf, SessionError> {
+    validate_inference_ledgers(&artifact, &handle.dir.join(INFERENCE_FILE))?;
     let envelope = ArtifactEnvelope::new(session_id, host_id, artifact);
     persist_artifact(handle, INFERENCE_FILE, envelope)
 }
@@ -568,6 +595,192 @@ pub fn load_inventory(
     load_artifact(handle, INVENTORY_FILE)
 }
 
+/// The exact session evidence used to label a recorded process. These files
+/// are read from one pinned session directory, with bounded no-follow reads.
+pub struct RecordedLabelInventory {
+    pub manifest: SessionManifest,
+    pub context: SessionContext,
+    pub inventory: ArtifactEnvelope<InventoryArtifact>,
+}
+
+/// Load intact local evidence for retrospective human feedback. Unlike display
+/// readers, this refuses redirected or concurrently replaced evidence before
+/// any label or learned prior is written. Callers must also check session/host
+/// consistency and the target's command and birth identity.
+#[cfg(unix)]
+pub fn load_label_inventory(
+    handle: &SessionHandle,
+) -> Result<RecordedLabelInventory, SessionError> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    fn evidence_error(path: &Path, message: &str) -> SessionError {
+        SessionError::Io {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, message),
+        }
+    }
+
+    fn open_at(
+        parent: &std::fs::File,
+        name: &str,
+        directory: bool,
+        path: &Path,
+    ) -> Result<std::fs::File, SessionError> {
+        let name = std::ffi::CString::new(name)
+            .map_err(|_| evidence_error(path, "invalid recorded evidence filename"))?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        // SAFETY: parent is live, name is NUL-terminated, and the descriptor is
+        // transferred into File exactly once after a successful openat.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                flags | if directory { libc::O_DIRECTORY } else { 0 },
+            )
+        };
+        if fd < 0 {
+            return Err(SessionError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    fn metadata(file: &std::fs::File, path: &Path) -> Result<std::fs::Metadata, SessionError> {
+        file.metadata().map_err(|source| SessionError::Io {
+            path: path.to_path_buf(),
+            source,
+        })
+    }
+
+    fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+
+    fn read_file(
+        directory: &std::fs::File,
+        name: &str,
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, SessionError> {
+        let file = open_at(directory, name, false, path)?;
+        let before = metadata(&file, path)?;
+        if !before.is_file() || before.len() > max_bytes {
+            return Err(evidence_error(
+                path,
+                "label evidence must be a bounded regular file",
+            ));
+        }
+        let mut bytes = Vec::new();
+        (&file)
+            .take(max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|source| SessionError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let after = metadata(&file, path)?;
+        let current = metadata(&open_at(directory, name, false, path)?, path)?;
+        if !same_file(&before, &after)
+            || !same_file(&after, &current)
+            || bytes.len() as u64 != before.len()
+            || !current.is_file()
+        {
+            return Err(evidence_error(
+                path,
+                "recorded label evidence changed while reading",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    // Validate even handles assembled by callers rather than SessionStore.
+    if !handle.id.0.is_ascii()
+        || pt_common::SessionId::parse(&handle.id.0).is_none()
+        || handle.dir.file_name().and_then(|name| name.to_str()) != Some(handle.id.0.as_str())
+    {
+        return Err(evidence_error(
+            &handle.dir,
+            "invalid recorded session identity",
+        ));
+    }
+    let root_path = handle
+        .dir
+        .parent()
+        .ok_or_else(|| evidence_error(&handle.dir, "recorded session lacks a store directory"))?;
+    let root = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root_path)
+        .map_err(|source| SessionError::Io {
+            path: root_path.to_path_buf(),
+            source,
+        })?;
+    let session = open_at(&root, &handle.id.0, true, &handle.dir)?;
+    let scan_path = handle.dir.join("scan");
+    let scan = open_at(&session, "scan", true, &scan_path)?;
+    let manifest_path = handle.manifest_path();
+    let context_path = handle.context_path();
+    let inventory_path = handle.dir.join(INVENTORY_FILE);
+    let manifest_bytes = read_file(&session, "manifest.json", &manifest_path, 1024 * 1024)?;
+    let context_bytes = read_file(&session, "context.json", &context_path, 1024 * 1024)?;
+    let inventory_bytes = read_file(&scan, "inventory.json", &inventory_path, 64 * 1024 * 1024)?;
+    for (parent, name, pinned, path) in [
+        (&root, handle.id.0.as_str(), &session, &handle.dir),
+        (&session, "scan", &scan, &scan_path),
+    ] {
+        let before = metadata(pinned, path)?;
+        let current = metadata(&open_at(parent, name, true, path)?, path)?;
+        if before.dev() != current.dev() || before.ino() != current.ino() {
+            return Err(evidence_error(
+                path,
+                "recorded session directory changed while reading",
+            ));
+        }
+    }
+    let manifest =
+        serde_json::from_slice(&manifest_bytes).map_err(|source| SessionError::Json {
+            path: manifest_path,
+            source,
+        })?;
+    let context = serde_json::from_slice(&context_bytes).map_err(|source| SessionError::Json {
+        path: context_path,
+        source,
+    })?;
+    let inventory =
+        serde_json::from_slice(&inventory_bytes).map_err(|source| SessionError::Json {
+            path: inventory_path.clone(),
+            source,
+        })?;
+    Ok(RecordedLabelInventory {
+        manifest,
+        context,
+        inventory: validate_artifact(inventory, &inventory_path)?,
+    })
+}
+
+#[cfg(not(unix))]
+pub fn load_label_inventory(
+    handle: &SessionHandle,
+) -> Result<RecordedLabelInventory, SessionError> {
+    Err(SessionError::Io {
+        path: handle.dir.clone(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "recorded labels require no-follow session reads on a supported Unix platform",
+        ),
+    })
+}
+
 /// Load the inventory artifact but skip integrity validation.
 pub fn load_inventory_unchecked(
     handle: &SessionHandle,
@@ -579,7 +792,37 @@ pub fn load_inventory_unchecked(
 pub fn load_inference(
     handle: &SessionHandle,
 ) -> Result<ArtifactEnvelope<InferenceArtifact>, SessionError> {
-    load_artifact(handle, INFERENCE_FILE)
+    let envelope: ArtifactEnvelope<InferenceArtifact> = load_artifact(handle, INFERENCE_FILE)?;
+    validate_inference_ledgers(&envelope.payload, &handle.dir.join(INFERENCE_FILE))?;
+    Ok(envelope)
+}
+
+/// Preserve a recorded ledger as JSON instead of reconstructing floating-point
+/// log terms. A nested null can represent an unbounded term; a null or scalar
+/// ledger cannot represent recorded evidence or round-trip through Option.
+fn validate_inference_ledgers(
+    artifact: &InferenceArtifact,
+    path: &Path,
+) -> Result<(), SessionError> {
+    for candidate in &artifact.candidates {
+        if candidate
+            .evidence_ledger
+            .as_ref()
+            .is_some_and(|ledger| !ledger.is_object())
+        {
+            return Err(SessionError::Json {
+                path: path.to_path_buf(),
+                source: serde_json::Error::io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "recorded evidence ledger for PID {} must be an object",
+                        candidate.pid
+                    ),
+                )),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Load the inference artifact but skip integrity validation.
@@ -587,6 +830,422 @@ pub fn load_inference_unchecked(
     handle: &SessionHandle,
 ) -> Result<ArtifactEnvelope<InferenceArtifact>, SessionError> {
     load_artifact_unchecked(handle, INFERENCE_FILE)
+}
+
+/// Historical explanation inputs. These are recorded values, never a rescore of
+/// a live PID or a reconstruction using the reader's current configuration.
+#[derive(Debug)]
+pub struct RecordedExplanationSnapshot {
+    pub candidates: BTreeMap<u32, serde_json::Value>,
+    pub protected: BTreeMap<u32, RecordedProtection>,
+    pub decision_skipped: BTreeMap<u32, SkippedDecision>,
+    pub source: serde_json::Value,
+    pub activity_window_ms: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct RecordedProtection {
+    pub rule: String,
+    /// Older plans recorded exclusion rules by PID alone.
+    pub start_id: Option<pt_common::StartId>,
+}
+
+fn valid_recorded_start_id(pid: u32, start_id: &str) -> bool {
+    pt_common::StartId::is_observation_for(start_id, pid)
+}
+
+fn valid_recorded_posterior(values: &[f64]) -> bool {
+    values.iter().all(|value| (0.0..=1.0).contains(value))
+        && (values.iter().sum::<f64>() - 1.0).abs() <= 1e-6
+}
+
+pub(crate) fn validate_skipped_decisions(skipped: &[SkippedDecision]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for record in skipped {
+        if record.pid == 0
+            || !valid_recorded_start_id(record.pid, &record.start_id)
+            || record.stage.trim().is_empty()
+            || record.reason.trim().is_empty()
+            || !seen.insert(record.pid)
+        {
+            return Err(format!(
+                "invalid or duplicate skipped decision for PID {}",
+                record.pid
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Legacy plans omit all three coverage fields. A partial or contradictory
+/// coverage record cannot establish why an observation is missing.
+pub fn recorded_plan_decision_skips(
+    plan: &serde_json::Value,
+) -> Result<BTreeMap<u32, SkippedDecision>, String> {
+    let summary = &plan["summary"];
+    if [
+        "decision_skipped",
+        "decision_complete",
+        "decision_skipped_count",
+    ]
+    .iter()
+    .all(|key| summary.get(*key).is_none())
+    {
+        return Ok(BTreeMap::new());
+    }
+    let skipped: Vec<SkippedDecision> = serde_json::from_value(summary["decision_skipped"].clone())
+        .map_err(|error| format!("invalid recorded decision coverage: {error}"))?;
+    if summary["decision_complete"].as_bool() != Some(skipped.is_empty())
+        || summary["decision_skipped_count"].as_u64() != Some(skipped.len() as u64)
+    {
+        return Err(
+            "recorded decision coverage count or completeness disagrees with skipped decisions"
+                .into(),
+        );
+    }
+    validate_skipped_decisions(&skipped)?;
+    let skipped: BTreeMap<_, _> = skipped
+        .into_iter()
+        .map(|record| (record.pid, record))
+        .collect();
+    if !skipped.is_empty() {
+        for candidate in plan["candidates"].as_array().into_iter().flatten() {
+            if let Some(pid) = candidate["pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+            {
+                if skipped.contains_key(&pid) {
+                    return Err(format!("PID {pid} is both scored and skipped"));
+                }
+            }
+        }
+        for pid in skipped.keys() {
+            if summary["protected_by_pid"].get(pid.to_string()).is_some() {
+                return Err(format!("PID {pid} is both protected and skipped"));
+            }
+        }
+    }
+    Ok(skipped)
+}
+
+/// The inventory and scoring results from one historical observation.
+pub type RecordedSnapshotPair = (
+    ArtifactEnvelope<InventoryArtifact>,
+    ArtifactEnvelope<InferenceArtifact>,
+);
+
+/// Read the two checksummed artifacts as one observation. A process may have
+/// no inference, but every inference must identify exactly one inventory row.
+pub fn load_recorded_snapshot_pair(handle: &SessionHandle) -> Result<RecordedSnapshotPair, String> {
+    let inventory =
+        load_inventory(handle).map_err(|error| format!("recorded inventory: {error}"))?;
+    let inference =
+        load_inference(handle).map_err(|error| format!("recorded inference: {error}"))?;
+    if inventory.session_id != handle.id.0 || inference.session_id != handle.id.0 {
+        return Err("recorded snapshot session ID mismatch".into());
+    }
+    if inventory.host_id.trim().is_empty() || inventory.host_id != inference.host_id {
+        return Err(
+            "recorded snapshot host ID mismatch: inventory and inference host IDs differ".into(),
+        );
+    }
+    for (name, timestamp) in [
+        ("inventory", &inventory.generated_at),
+        ("inference", &inference.generated_at),
+    ] {
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .map_err(|_| format!("recorded {name} has an invalid timestamp"))?;
+    }
+    if inventory.payload.record_count != inventory.payload.records.len()
+        || inference.payload.candidate_count != inference.payload.candidates.len()
+    {
+        return Err("recorded snapshot count mismatch".into());
+    }
+    let mut identities = BTreeMap::new();
+    for process in &inventory.payload.records {
+        if !valid_recorded_start_id(process.pid, &process.start_id) {
+            return Err(format!(
+                "recorded PID {} has an invalid process birth identity",
+                process.pid
+            ));
+        }
+        if identities
+            .insert(process.pid, (process.start_id.as_str(), process.uid))
+            .is_some()
+        {
+            return Err("recorded inventory has duplicate process identities".into());
+        }
+    }
+    let mut scored = std::collections::BTreeSet::new();
+    for candidate in &inference.payload.candidates {
+        if identities.get(&candidate.pid).map(|(id, _)| *id) != Some(candidate.start_id.as_str()) {
+            return Err(format!(
+                "recorded PID {} inference does not match its inventory",
+                candidate.pid
+            ));
+        }
+        if !scored.insert(candidate.pid) {
+            return Err(format!(
+                "recorded inference has ambiguous duplicate PID {}",
+                candidate.pid
+            ));
+        }
+        if candidate.pid == 0
+            || !valid_recorded_posterior(&[
+                candidate.posterior_useful,
+                candidate.posterior_useful_bad,
+                candidate.posterior_abandoned,
+                candidate.posterior_zombie,
+            ])
+        {
+            return Err(format!(
+                "recorded PID {} has an invalid PID or posterior",
+                candidate.pid
+            ));
+        }
+    }
+    validate_skipped_decisions(&inference.payload.decision_skipped)?;
+    for record in &inference.payload.decision_skipped {
+        if scored.contains(&record.pid) {
+            return Err(format!("PID {} is both scored and skipped", record.pid));
+        }
+        // Compact plans can omit skipped PIDs from inventory. When the
+        // companion inventory has a row, its recorded birth and UID must agree.
+        if identities
+            .get(&record.pid)
+            .is_some_and(|identity| *identity != (record.start_id.as_str(), record.uid))
+        {
+            return Err(format!(
+                "recorded PID {} skipped decision does not match its inventory",
+                record.pid
+            ));
+        }
+    }
+    Ok((inventory, inference))
+}
+
+fn recorded_protection(
+    summary: &serde_json::Value,
+    candidates: &BTreeMap<u32, serde_json::Value>,
+) -> Result<BTreeMap<u32, RecordedProtection>, String> {
+    let rules: BTreeMap<u32, String> = summary
+        .get("protected_by_pid")
+        .map(|rules| serde_json::from_value(rules.clone()))
+        .transpose()
+        .map_err(|error| format!("invalid recorded protection rules: {error}"))?
+        .unwrap_or_default();
+    let start_ids: Option<BTreeMap<u32, pt_common::StartId>> = summary
+        .get("protected_start_ids")
+        .map(|ids| serde_json::from_value(ids.clone()))
+        .transpose()
+        .map_err(|error| format!("invalid recorded protection identities: {error}"))?;
+    if start_ids
+        .as_ref()
+        .is_some_and(|ids| !ids.keys().eq(rules.keys()))
+    {
+        return Err("recorded protection rules and identities disagree".into());
+    }
+    rules
+        .into_iter()
+        .map(|(pid, rule)| {
+            if rule.is_empty() || candidates.contains_key(&pid) {
+                return Err(format!(
+                    "invalid or conflicting recorded protection for PID {pid}"
+                ));
+            }
+            let start_id = start_ids.as_ref().and_then(|ids| ids.get(&pid)).cloned();
+            if start_id
+                .as_ref()
+                .is_some_and(|id| !valid_recorded_start_id(pid, &id.0))
+            {
+                return Err(format!(
+                    "invalid recorded protection identity for PID {pid}"
+                ));
+            }
+            Ok((pid, RecordedProtection { rule, start_id }))
+        })
+        .collect()
+}
+
+fn index_explanation_candidates(
+    candidates: Vec<serde_json::Value>,
+) -> Result<BTreeMap<u32, serde_json::Value>, String> {
+    let mut indexed = BTreeMap::new();
+    for candidate in candidates {
+        let pid = candidate["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .ok_or("recorded candidate has an invalid PID")?;
+        let start_id = candidate["start_id"]
+            .as_str()
+            .ok_or("recorded candidate has no process birth identity")?;
+        if !valid_recorded_start_id(pid, start_id) {
+            return Err(format!(
+                "recorded PID {pid} has an invalid process birth identity"
+            ));
+        }
+        if candidate["uid"]
+            .as_u64()
+            .is_none_or(|uid| uid > u64::from(u32::MAX))
+        {
+            return Err(format!("recorded PID {pid} has an invalid owner identity"));
+        }
+        let probabilities: Option<Vec<f64>> = ["useful", "useful_bad", "abandoned", "zombie"]
+            .iter()
+            .map(|class| candidate["posterior"][*class].as_f64())
+            .collect();
+        if probabilities
+            .as_ref()
+            .is_none_or(|values| !valid_recorded_posterior(values))
+        {
+            return Err(format!("recorded PID {pid} has an invalid posterior"));
+        }
+        if indexed.insert(pid, candidate).is_some() {
+            return Err(format!(
+                "recorded inference has ambiguous duplicate PID {pid}"
+            ));
+        }
+    }
+    Ok(indexed)
+}
+
+/// Prefer the rich canonical plan so final policy/tree/goal decisions and exact
+/// ledgers agree with the approved document. Snapshot-only sessions use the
+/// existing checksummed inventory/inference pair, including its saved ledger
+/// when available. Older snapshots explicitly lack that evidence.
+/// A corrupt available artifact is an error, never permission to inspect a new
+/// process that happens to have the same PID.
+pub fn load_recorded_explanation_snapshot(
+    handle: &SessionHandle,
+) -> Result<RecordedExplanationSnapshot, String> {
+    let mut plan_source = None;
+    match std::fs::read(handle.dir.join(PLAN_FILE)) {
+        Ok(bytes) => {
+            let plan: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("invalid recorded plan: {error}"))?;
+            if plan["session_id"].as_str() != Some(handle.id.0.as_str()) {
+                return Err("recorded plan session ID mismatch".into());
+            }
+            let source = serde_json::json!({
+                "artifact": PLAN_FILE,
+                "session_id": plan["session_id"],
+                "sha256": sha256_hex(&bytes),
+                "observed_at": plan["generated_at"],
+                "host_id": plan["host_id"],
+            });
+            if let Some(candidates) = plan.get("candidates") {
+                let candidates = candidates
+                    .as_array()
+                    .ok_or("recorded plan candidates must be an array")?;
+                let candidates = index_explanation_candidates(candidates.clone())?;
+                return Ok(RecordedExplanationSnapshot {
+                    decision_skipped: recorded_plan_decision_skips(&plan)?,
+                    protected: recorded_protection(&plan["summary"], &candidates)?,
+                    candidates,
+                    source,
+                    activity_window_ms: plan["args"]["window_ms"].as_u64(),
+                });
+            }
+            plan_source = Some(source);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("cannot read recorded plan: {error}")),
+    }
+
+    // An older action-only plan can still be inspected, but contains no recorded
+    // inference. Do not substitute its action rationale for a full posterior.
+    let inference_path = handle.dir.join(INFERENCE_FILE);
+    match std::fs::metadata(&inference_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return plan_source
+                .map(|source| RecordedExplanationSnapshot {
+                    candidates: BTreeMap::new(),
+                    protected: BTreeMap::new(),
+                    decision_skipped: BTreeMap::new(),
+                    source,
+                    activity_window_ms: None,
+                })
+                .ok_or_else(|| {
+                    "no recorded session inference found; use --live for a new observation".into()
+                });
+        }
+        Err(error) => return Err(format!("cannot inspect recorded inference: {error}")),
+        Ok(_) => {}
+    }
+    let (inventory, inference) = load_recorded_snapshot_pair(handle)?;
+    let records: BTreeMap<_, _> = inventory
+        .payload
+        .records
+        .iter()
+        .map(|p| (p.pid, p))
+        .collect();
+    let candidates = inference
+        .payload
+        .candidates
+        .iter()
+        .map(|candidate| {
+            let process = records[&candidate.pid];
+            let mut recorded = serde_json::json!({
+                "pid": candidate.pid,
+                "start_id": candidate.start_id,
+                "uid": process.uid,
+                "ppid": process.ppid,
+                "command_short": process.comm,
+                "command": process.cmd,
+                "state": process.state,
+                "start_time_unix": process.start_time_unix,
+                "identity_quality": process.identity_quality,
+                "age_seconds": process.elapsed_secs,
+                "classification": candidate.classification,
+                "confidence": candidate.confidence,
+                "posterior": {
+                    "useful": candidate.posterior_useful,
+                    "useful_bad": candidate.posterior_useful_bad,
+                    "abandoned": candidate.posterior_abandoned,
+                    "zombie": candidate.posterior_zombie,
+                },
+                "score": candidate.score,
+                "recommended_action": candidate.recommended_action,
+            });
+            if let Some(ledger) = &candidate.evidence_ledger {
+                recorded["evidence_ledger"] = ledger.clone();
+            }
+            if let Some(level) = &candidate.blast_radius_risk_level {
+                recorded["blast_radius_risk_level"] = serde_json::json!(level);
+            }
+            if let Some(affected) = candidate.blast_radius_total_affected {
+                recorded["blast_radius_total_affected"] = serde_json::json!(affected);
+            }
+            if let Some(completeness) = candidate.provenance_evidence_completeness {
+                recorded["provenance_evidence_completeness"] = serde_json::json!(completeness);
+            }
+            if !candidate.provenance_score_terms.is_empty() {
+                recorded["provenance_score_terms"] =
+                    serde_json::json!(candidate.provenance_score_terms);
+            }
+            if let Some(shift) = candidate.provenance_log_odds_shift {
+                recorded["provenance_log_odds_shift"] = serde_json::json!(shift);
+            }
+            (candidate.pid, recorded)
+        })
+        .collect();
+    Ok(RecordedExplanationSnapshot {
+        candidates,
+        protected: BTreeMap::new(),
+        decision_skipped: inference.payload.decision_skipped.into_iter().map(|record| (record.pid, record)).collect(),
+        source: serde_json::json!({
+            "artifact": INFERENCE_FILE,
+            "session_id": inference.session_id,
+            "integrity_sha256": inference.integrity_sha256,
+            "inventory_integrity_sha256": inventory.integrity_sha256,
+            "observed_at": inference.generated_at,
+            "host_id": inference.host_id,
+            "total_system_processes": inventory.payload.total_system_processes,
+            "protected_filtered": inventory.payload.protected_filtered,
+        }),
+        activity_window_ms: None,
+    })
 }
 
 /// Load the plan artifact with validation.
@@ -810,6 +1469,7 @@ mod tests {
 
     fn sample_inference() -> InferenceArtifact {
         InferenceArtifact {
+            decision_skipped: Vec::new(),
             candidate_count: 1,
             candidates: vec![PersistedInference {
                 pid: 1234,
@@ -822,6 +1482,7 @@ mod tests {
                 confidence: "high".to_string(),
                 recommended_action: "kill".to_string(),
                 score: 92,
+                evidence_ledger: None,
                 blast_radius_risk_level: None,
                 blast_radius_total_affected: None,
                 provenance_evidence_completeness: None,
@@ -845,6 +1506,433 @@ mod tests {
                 rationale: "P(abandoned)=0.90, low blast radius".to_string(),
             }],
         }
+    }
+
+    #[test]
+    fn snapshot_ledger_preserves_recorded_wire_evidence_and_detects_tampering() {
+        use crate::inference::{compute_posterior, CpuEvidence, Evidence, EvidenceLedger};
+
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        let evidence = Evidence {
+            cpu: Some(CpuEvidence::Fraction { occupancy: 0.001 }),
+            runtime_seconds: Some(86400.0),
+            orphan: Some(true),
+            tty: Some(false),
+            ..Evidence::default()
+        };
+        let posterior =
+            compute_posterior(&crate::config::priors::Priors::default(), &evidence).unwrap();
+        let mut ledger = serde_json::to_value(EvidenceLedger::from_posterior_result(
+            &posterior,
+            Some(1234),
+            None,
+        ))
+        .unwrap();
+        // Wire-format evidence can contain null for a non-finite log term, and
+        // future scorer fields must survive without deserializing into today's
+        // typed ledger or recomputing its numbers.
+        ledger["future_evidence"] = serde_json::json!({
+            "log_likelihood": null,
+            "precise_term": 1.2345678901234567,
+            "small_term": 1.0e-200,
+            "negative_zero": -0.0,
+        });
+        let mut inference = sample_inference();
+        let candidate = &mut inference.candidates[0];
+        candidate.posterior_useful = posterior.posterior.useful;
+        candidate.posterior_useful_bad = posterior.posterior.useful_bad;
+        candidate.posterior_abandoned = posterior.posterior.abandoned;
+        candidate.posterior_zombie = posterior.posterior.zombie;
+        candidate.score = posterior.posterior.suspicion_score();
+        candidate.evidence_ledger = Some(ledger.clone());
+        persist_inventory(&handle, &handle.id.0, "host1", sample_inventory()).unwrap();
+        let path = persist_inference(&handle, &handle.id.0, "host1", inference).unwrap();
+
+        let loaded = load_inference(&handle).unwrap();
+        assert_eq!(
+            loaded.payload.candidates[0].evidence_ledger,
+            Some(ledger.clone())
+        );
+        let saved = load_recorded_explanation_snapshot(&handle).unwrap();
+        assert_eq!(saved.candidates[&1234]["evidence_ledger"], ledger);
+        assert_eq!(
+            saved.candidates[&1234]["posterior"],
+            serde_json::json!(posterior.posterior)
+        );
+        assert_eq!(saved.source["session_id"], handle.id.0);
+        assert_eq!(saved.source["total_system_processes"], 300);
+        assert_eq!(saved.source["protected_filtered"], 50);
+        assert!(!handle.dir.join(PLAN_FILE).exists());
+
+        let mut corrupted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        corrupted["payload"]["candidates"][0]["evidence_ledger"]["why_summary"] =
+            serde_json::json!("a rewritten explanation");
+        std::fs::write(path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("integrity check failed"));
+    }
+
+    #[test]
+    fn snapshot_ledger_requires_an_object_without_replacing_valid_evidence() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        let mut inference = sample_inference();
+        inference.candidates[0].evidence_ledger =
+            Some(serde_json::json!({"why_summary": "original observation"}));
+        let path = persist_inference(&handle, &handle.id.0, "host1", inference.clone()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!("discarded evidence"),
+            serde_json::json!(42),
+        ] {
+            inference.candidates[0].evidence_ledger = Some(invalid);
+            assert!(
+                persist_inference(&handle, &handle.id.0, "host1", inference.clone())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("must be an object")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+
+        // Even an integrity-valid envelope from another writer must meet the
+        // same shape contract when it is loaded.
+        let envelope = ArtifactEnvelope::new(&handle.id.0, "host1", inference);
+        persist_artifact(&handle, INFERENCE_FILE, envelope).unwrap();
+        assert!(load_inference(&handle)
+            .unwrap_err()
+            .to_string()
+            .contains("must be an object"));
+    }
+
+    #[test]
+    fn snapshot_ledger_is_optional_for_legacy_integrity_and_explanations() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        persist_inventory(&handle, &handle.id.0, "host1", sample_inventory()).unwrap();
+        let path = persist_inference(&handle, &handle.id.0, "host1", sample_inference()).unwrap();
+        let old_bytes = std::fs::read(&path).unwrap();
+        let old_envelope: serde_json::Value = serde_json::from_slice(&old_bytes).unwrap();
+        assert!(old_envelope["payload"]["candidates"][0]
+            .get("evidence_ledger")
+            .is_none());
+        let loaded = load_inference(&handle).unwrap();
+        assert!(loaded.payload.candidates[0].evidence_ledger.is_none());
+        assert_eq!(serde_json::to_value(loaded).unwrap(), old_envelope);
+        let saved = load_recorded_explanation_snapshot(&handle).unwrap();
+        assert!(saved.candidates[&1234].get("evidence_ledger").is_none());
+        assert_eq!(std::fs::read(path).unwrap(), old_bytes);
+    }
+
+    #[test]
+    fn recorded_explanations_prefer_final_plan_without_rescoring() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        persist_inventory(&handle, &handle.id.0, "host1", sample_inventory()).unwrap();
+        persist_inference(&handle, &handle.id.0, "host1", sample_inference()).unwrap();
+        let candidate = serde_json::json!({
+            "pid": 1234, "start_id": "boot1:12345:1234", "uid": 1000,
+            "posterior": {"useful": 0.01, "useful_bad": 0.01, "abandoned": 0.97, "zombie": 0.01},
+            "score": 98, "recommended_action": "review",
+            "evidence_ledger": {"why_summary": "recorded explanation", "precise_term": 1.23456789012345},
+        });
+        let plan = serde_json::json!({
+            "session_id": handle.id.0, "host_id": "host1",
+            "generated_at": "2026-01-01T00:00:00Z", "args": {"window_ms": 750},
+            "candidates": [candidate.clone()],
+        });
+        let bytes = serde_json::to_vec(&plan).unwrap();
+        std::fs::write(handle.dir.join(PLAN_FILE), &bytes).unwrap();
+        let saved = load_recorded_explanation_snapshot(&handle).unwrap();
+        assert_eq!(saved.candidates[&1234], candidate);
+        assert_eq!(saved.source["sha256"], sha256_hex(&bytes));
+        assert_eq!(saved.source["observed_at"], "2026-01-01T00:00:00Z");
+        assert_eq!(saved.activity_window_ms, Some(750));
+
+        // Valid compact data must never hide a corrupt canonical plan.
+        std::fs::write(handle.dir.join(PLAN_FILE), b"{interrupted").unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("invalid recorded plan"));
+    }
+
+    #[test]
+    fn unavailable_birth_can_join_artifacts_only_within_its_recorded_observation() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        let mut inventory = sample_inventory();
+        let mut inference = sample_inference();
+        let pid = inventory.records[0].pid;
+        let tag = pt_common::StartId::unverified(pid);
+        inventory.records[0].start_id = tag.0.clone();
+        inference.candidates[0].start_id = tag.0;
+        persist_inventory(&handle, &handle.id.0, "host1", inventory).unwrap();
+        persist_inference(&handle, &handle.id.0, "host1", inference.clone()).unwrap();
+        assert!(load_recorded_snapshot_pair(&handle).is_ok());
+
+        inference.candidates[0].start_id = pt_common::StartId::unverified(pid).0;
+        persist_inference(&handle, &handle.id.0, "host1", inference).unwrap();
+        assert!(load_recorded_snapshot_pair(&handle).is_err());
+    }
+
+    #[test]
+    fn recorded_protection_validates_birth_id_and_handles_pid_only_plans() {
+        let candidates = BTreeMap::new();
+        let mut summary = serde_json::json!({"protected_by_pid": {"12": "builtin.invoker_chain"}});
+        let legacy = recorded_protection(&summary, &candidates).unwrap();
+        assert_eq!(legacy[&12].rule, "builtin.invoker_chain");
+        assert!(legacy[&12].start_id.is_none());
+        for invalid in [
+            serde_json::json!({}),
+            serde_json::json!({"12":"boot:100:11"}),
+            serde_json::json!({"12":"invalid"}),
+            serde_json::json!({"12":"boot:100:12", "13":"boot:101:13"}),
+        ] {
+            summary["protected_start_ids"] = invalid;
+            assert!(recorded_protection(&summary, &candidates).is_err());
+        }
+        summary["protected_start_ids"] = serde_json::json!({"12":"boot:100:12"});
+        let saved = recorded_protection(&summary, &candidates).unwrap();
+        assert_eq!(saved[&12].start_id.as_ref().unwrap().0, "boot:100:12");
+        assert!(
+            recorded_protection(&summary, &BTreeMap::from([(12, serde_json::Value::Null)]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn recorded_snapshot_projection_retains_observed_identity_and_provenance() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        let mut inventory = sample_inventory();
+        inventory.records[0].start_time_unix = 1700000123;
+        inventory.records[0].identity_quality = "QuickScan".to_string();
+        let mut inference = sample_inference();
+        let candidate = &mut inference.candidates[0];
+        candidate.blast_radius_risk_level = Some("low".to_string());
+        candidate.blast_radius_total_affected = Some(0);
+        candidate.provenance_evidence_completeness = Some(0.625);
+        candidate.provenance_score_terms = vec!["shared_resource".to_string()];
+        candidate.provenance_log_odds_shift = Some(0.0);
+        let inventory_path = persist_inventory(&handle, &handle.id.0, "host1", inventory).unwrap();
+        let inference_path = persist_inference(&handle, &handle.id.0, "host1", inference).unwrap();
+        let inventory_bytes = std::fs::read(&inventory_path).unwrap();
+        let inference_bytes = std::fs::read(&inference_path).unwrap();
+        let inventory: serde_json::Value = serde_json::from_slice(&inventory_bytes).unwrap();
+        let inference: serde_json::Value = serde_json::from_slice(&inference_bytes).unwrap();
+
+        let saved = load_recorded_explanation_snapshot(&handle).unwrap();
+        let candidate = &saved.candidates[&1234];
+        for field in ["start_time_unix", "identity_quality"] {
+            assert_eq!(
+                candidate.get(field),
+                inventory["payload"]["records"][0].get(field),
+                "{field}"
+            );
+            assert!(candidate.get(field).is_some(), "{field}");
+        }
+        for field in [
+            "blast_radius_risk_level",
+            "blast_radius_total_affected",
+            "provenance_evidence_completeness",
+            "provenance_score_terms",
+            "provenance_log_odds_shift",
+        ] {
+            assert_eq!(
+                candidate.get(field),
+                inference["payload"]["candidates"][0].get(field),
+                "{field}"
+            );
+            assert!(candidate.get(field).is_some(), "{field}");
+        }
+        // Explicit zero observations are retained, not mistaken for unknowns.
+        assert_eq!(candidate["blast_radius_total_affected"], 0);
+        assert_eq!(candidate["provenance_log_odds_shift"], 0.0);
+        assert_eq!(std::fs::read(inventory_path).unwrap(), inventory_bytes);
+        assert_eq!(std::fs::read(inference_path).unwrap(), inference_bytes);
+        assert!(!handle.dir.join(PLAN_FILE).exists());
+    }
+
+    #[test]
+    fn compact_skips_preserve_historical_reason_and_check_companion_identity() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        persist_inventory(&handle, &handle.id.0, "host1", sample_inventory()).unwrap();
+        let mut inference = sample_inference();
+        let skip = SkippedDecision {
+            pid: 5678,
+            uid: 1000,
+            start_id: "boot1:12346:5678".into(),
+            stage: "scoring".into(),
+            reason: "missing posterior".into(),
+        };
+        inference.decision_skipped.push(skip.clone());
+        persist_inference(&handle, &handle.id.0, "host1", inference.clone()).unwrap();
+        let saved = load_recorded_explanation_snapshot(&handle).unwrap();
+        assert_eq!(saved.decision_skipped[&5678].reason, "missing posterior");
+        assert!(saved.candidates.contains_key(&1234));
+        for (pid, uid, start_id) in [
+            (5678, 42, "boot1:12346:5678"),
+            (5678, 1000, "boot1:99:5678"),
+            (1234, 1000, "boot1:12345:1234"),
+        ] {
+            let mut invalid = inference.clone();
+            invalid.decision_skipped[0] = SkippedDecision {
+                pid,
+                uid,
+                start_id: start_id.into(),
+                ..skip.clone()
+            };
+            persist_inference(&handle, &handle.id.0, "host1", invalid).unwrap();
+            assert!(load_recorded_explanation_snapshot(&handle).is_err());
+        }
+        // Compact plans can persist only returned candidates in inventory.
+        inference.decision_skipped[0].pid = 999;
+        inference.decision_skipped[0].start_id = "boot1:77:999".into();
+        persist_inference(&handle, &handle.id.0, "host1", inference).unwrap();
+        assert_eq!(
+            load_recorded_explanation_snapshot(&handle)
+                .unwrap()
+                .decision_skipped[&999]
+                .uid,
+            1000
+        );
+    }
+
+    #[test]
+    fn plan_decision_coverage_accepts_legacy_and_rejects_conflicts() {
+        let mut plan = serde_json::json!({"candidates": []});
+        assert!(recorded_plan_decision_skips(&plan).unwrap().is_empty());
+        let row = serde_json::json!({"pid": 5, "uid": 42, "start_id": "boot:10:5",
+                                     "stage": "scoring", "reason": "no score"});
+        plan["summary"] = serde_json::json!({"decision_complete": false, "decision_skipped_count": 1,
+                                             "decision_skipped": [row.clone()]});
+        assert_eq!(recorded_plan_decision_skips(&plan).unwrap()[&5].uid, 42);
+        for (field, value) in [
+            ("decision_complete", serde_json::json!(true)),
+            ("decision_skipped_count", serde_json::json!(0)),
+            ("decision_skipped", serde_json::json!([{"pid": 5}])),
+            ("protected_by_pid", serde_json::json!({"5":"protected"})),
+        ] {
+            let mut invalid = plan.clone();
+            invalid["summary"][field] = value;
+            assert!(recorded_plan_decision_skips(&invalid).is_err());
+        }
+        let mut duplicate = plan.clone();
+        duplicate["summary"]["decision_skipped"] = serde_json::json!([row.clone(), row]);
+        duplicate["summary"]["decision_skipped_count"] = serde_json::json!(2);
+        assert!(recorded_plan_decision_skips(&duplicate).is_err());
+        plan["candidates"] = serde_json::json!([{"pid": 5}]);
+        assert!(recorded_plan_decision_skips(&plan).is_err());
+    }
+
+    #[test]
+    fn recorded_explanations_validate_snapshot_identity_and_integrity() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        persist_inventory(&handle, &handle.id.0, "host1", sample_inventory()).unwrap();
+        persist_inference(&handle, &handle.id.0, "host1", sample_inference()).unwrap();
+        let saved = load_recorded_explanation_snapshot(&handle).unwrap();
+        assert_eq!(saved.candidates[&1234]["command"], "node server.js");
+        assert_eq!(saved.candidates[&1234]["posterior"]["abandoned"], 0.90);
+        for field in [
+            "evidence_ledger",
+            "blast_radius_risk_level",
+            "blast_radius_total_affected",
+            "provenance_evidence_completeness",
+            "provenance_score_terms",
+            "provenance_log_odds_shift",
+        ] {
+            assert!(saved.candidates[&1234].get(field).is_none(), "{field}");
+        }
+        assert!(saved.activity_window_ms.is_none());
+
+        let mut duplicate_inventory = sample_inventory();
+        duplicate_inventory.records[1].pid = 1234;
+        duplicate_inventory.records[1].start_id = "boot1:99999:1234".into();
+        persist_inventory(&handle, &handle.id.0, "host1", duplicate_inventory).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("duplicate process identities"));
+        persist_inventory(&handle, &handle.id.0, "host1", sample_inventory()).unwrap();
+
+        let mut wrong_identity = sample_inference();
+        wrong_identity.candidates[0].start_id = "boot1:99999:1234".into();
+        persist_inference(&handle, &handle.id.0, "host1", wrong_identity).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("does not match its inventory"));
+
+        persist_inference(&handle, &handle.id.0, "other-host", sample_inference()).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("host IDs differ"));
+        persist_inference(&handle, "other-session", "host1", sample_inference()).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("session ID mismatch"));
+
+        let mut duplicate = sample_inference();
+        duplicate.candidates.push(duplicate.candidates[0].clone());
+        duplicate.candidate_count = 2;
+        persist_inference(&handle, &handle.id.0, "host1", duplicate).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("duplicate PID"));
+
+        persist_inference(&handle, &handle.id.0, "host1", sample_inference()).unwrap();
+        let path = handle.dir.join(INFERENCE_FILE);
+        let mut corrupted: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        corrupted["payload"]["candidates"][0]["score"] = serde_json::json!(0);
+        std::fs::write(path, serde_json::to_vec(&corrupted).unwrap()).unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle).is_err());
+    }
+
+    #[test]
+    fn recorded_explanations_refuse_invalid_rich_candidates() {
+        let tmp = TempDir::new().unwrap();
+        let handle = make_handle(&tmp);
+        let candidate = serde_json::json!({
+            "pid": 1234, "start_id": "boot1:12345:1234", "uid": 1000,
+            "posterior": {"useful": 0.05, "useful_bad": 0.02, "abandoned": 0.9, "zombie": 0.03},
+        });
+        let valid = serde_json::json!({"session_id": handle.id.0, "candidates": [candidate]});
+        for (field, value) in [
+            ("start_id", serde_json::json!("boot1:12345:5678")),
+            ("uid", serde_json::json!(-1)),
+            (
+                "posterior",
+                serde_json::json!({"useful": 1.0, "useful_bad": 1.0, "abandoned": 1.0, "zombie": 1.0}),
+            ),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["candidates"][0][field] = value;
+            std::fs::write(
+                handle.dir.join(PLAN_FILE),
+                serde_json::to_vec(&invalid).unwrap(),
+            )
+            .unwrap();
+            assert!(
+                load_recorded_explanation_snapshot(&handle).is_err(),
+                "{field}"
+            );
+        }
+        let mut foreign = valid;
+        foreign["session_id"] = serde_json::json!("different-session");
+        std::fs::write(
+            handle.dir.join(PLAN_FILE),
+            serde_json::to_vec(&foreign).unwrap(),
+        )
+        .unwrap();
+        assert!(load_recorded_explanation_snapshot(&handle)
+            .unwrap_err()
+            .contains("session ID mismatch"));
     }
 
     fn sample_metadata() -> RunMetadata {
@@ -1039,11 +2127,9 @@ mod tests {
         assert_eq!(audit.warning_count, 0);
         assert_eq!(audit.integrity_sha256, loaded.integrity_sha256);
         assert!(audit.omitted_sections.is_empty());
-        assert!(audit
-            .persisted_sections
-            .contains(&"graph.nodes".to_string()));
-        assert!(audit.redacted_sections.contains(&"graph.nodes".to_string()));
-        assert!(audit.redacted_sections.contains(&"graph.edges".to_string()));
+        assert!(audit.persisted_sections.iter().any(|i| i == "graph.nodes"));
+        assert!(audit.redacted_sections.iter().any(|i| i == "graph.nodes"));
+        assert!(audit.redacted_sections.iter().any(|i| i == "graph.edges"));
     }
 
     #[test]
@@ -1139,13 +2225,13 @@ mod tests {
 
         persist_plan(&handle, "s1", "h1", sample_plan()).unwrap();
         let present = list_artifacts(&handle);
-        assert!(present.contains(&"inventory".to_string()));
-        assert!(present.contains(&"plan".to_string()));
+        assert!(present.iter().any(|i| i == "inventory"));
+        assert!(present.iter().any(|i| i == "plan"));
 
         persist_provenance(&handle, "s1", "h1", sample_provenance()).unwrap();
         let present = list_artifacts(&handle);
-        assert!(present.contains(&"provenance".to_string()));
-        assert!(present.contains(&"provenance_audit".to_string()));
+        assert!(present.iter().any(|i| i == "provenance"));
+        assert!(present.iter().any(|i| i == "provenance_audit"));
     }
 
     #[test]

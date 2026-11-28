@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 /// Errors during plan execution.
@@ -33,6 +33,35 @@ pub enum ActionError {
     Timeout,
     #[error("action failed: {0}")]
     Failed(String),
+}
+
+/// A phase budget from the approved plan, measured with a monotonic clock.
+/// Keep a duration instead of adding to `Instant`, so even the largest saved
+/// budget cannot overflow the platform's clock representation. Callers check
+/// again immediately before mutation; an expired budget never undoes an effect.
+pub(crate) struct ActionDeadline {
+    started: Instant,
+    budget: Duration,
+}
+
+impl ActionDeadline {
+    pub(crate) fn new(timeout_ms: u64) -> Self {
+        Self {
+            started: Instant::now(),
+            budget: Duration::from_millis(timeout_ms),
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> Result<Duration, ActionError> {
+        self.budget
+            .checked_sub(self.started.elapsed())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or(ActionError::Timeout)
+    }
+
+    pub(crate) fn check(&self) -> Result<(), ActionError> {
+        self.remaining().map(|_| ())
+    }
 }
 
 /// Status of a single action.
@@ -142,6 +171,39 @@ pub struct ActionExecutor<'a> {
     lock_path: PathBuf,
 }
 
+/// An execution lock held across both serial checks and pending signal waits.
+/// Parallel direct kills use `preflight` before starting a private runner; all
+/// other actions use the ordinary complete `execute_action` path.
+pub struct LockedActionExecution<'execution, 'providers> {
+    executor: &'execution ActionExecutor<'providers>,
+    _lock: ActionLock,
+}
+
+impl LockedActionExecution<'_, '_> {
+    pub fn preflight(&self, action: &PlanAction) -> Result<(), ActionResult> {
+        let start = Instant::now();
+        self.executor
+            .check_action(action)
+            .map_err(|(status, details)| ActionResult {
+                action_id: action.action_id.clone(),
+                status,
+                time_ms: start.elapsed().as_millis(),
+                details,
+            })
+    }
+
+    pub fn execute_action(&self, action: &PlanAction) -> ActionResult {
+        let start = Instant::now();
+        let (status, details) = self.executor.execute_action(action);
+        ActionResult {
+            action_id: action.action_id.clone(),
+            status,
+            time_ms: start.elapsed().as_millis(),
+            details,
+        }
+    }
+}
+
 impl<'a> ActionExecutor<'a> {
     pub fn new(
         runner: &'a dyn ActionRunner,
@@ -162,29 +224,28 @@ impl<'a> ActionExecutor<'a> {
         self
     }
 
-    pub fn execute_plan(&self, plan: &Plan) -> Result<ExecutionResult, ExecutionError> {
-        let _lock = ActionLock::acquire(&self.lock_path)?;
+    pub fn begin_execution(&self) -> Result<LockedActionExecution<'_, 'a>, ExecutionError> {
+        Ok(LockedActionExecution {
+            executor: self,
+            _lock: ActionLock::acquire(&self.lock_path)?,
+        })
+    }
 
+    pub fn execute_plan(&self, plan: &Plan) -> Result<ExecutionResult, ExecutionError> {
+        let execution = self.begin_execution()?;
         let mut outcomes = Vec::new();
         let mut succeeded = 0;
         let mut failed = 0;
 
         for action in &plan.actions {
-            let start = Instant::now();
-            let result = self.execute_action(action);
-            let time_ms = start.elapsed().as_millis();
-            match &result {
+            let outcome = execution.execute_action(action);
+            match &outcome.status {
                 ActionStatus::Success => succeeded += 1,
                 ActionStatus::Skipped => {}
                 _ => failed += 1,
             }
 
-            outcomes.push(ActionResult {
-                action_id: action.action_id.clone(),
-                status: result,
-                time_ms,
-                details: None,
-            });
+            outcomes.push(outcome);
         }
 
         Ok(ExecutionResult {
@@ -197,9 +258,38 @@ impl<'a> ActionExecutor<'a> {
         })
     }
 
-    fn execute_action(&self, action: &PlanAction) -> ActionStatus {
+    fn execute_action(&self, action: &PlanAction) -> (ActionStatus, Option<String>) {
+        if let Err(refusal) = self.check_action(action) {
+            return refusal;
+        }
+
+        if let Err(err) = self.runner.execute(action) {
+            return outcome_from_error(err);
+        }
+
+        if let Err(err) = self.runner.verify(action) {
+            return outcome_from_error(err);
+        }
+
+        (ActionStatus::Success, None)
+    }
+
+    fn check_action(&self, action: &PlanAction) -> Result<(), (ActionStatus, Option<String>)> {
         if action.blocked {
-            return ActionStatus::Skipped;
+            return Err((ActionStatus::Skipped, None));
+        }
+
+        if action.routing == crate::plan::ActionRouting::Supervisor
+            || action.supervisor_restart.is_some()
+        {
+            if let Err(error) = super::supervisor::restart_binding_for_action(action) {
+                return Err(outcome_from_error(error));
+            }
+            if self.pre_check_provider.is_none() {
+                return Err(outcome_from_error(ActionError::Failed(
+                    "supervisor restart requires the live plan-aware safety prechecks".to_string(),
+                )));
+            }
         }
 
         // The plan's pre-checks plus the ones pt requires for this action type.
@@ -209,43 +299,42 @@ impl<'a> ActionExecutor<'a> {
         if pre_checks.contains(&PreCheck::VerifyIdentity) {
             match self.identity_provider.revalidate(&action.target) {
                 Ok(true) => {}
-                Ok(false) => return ActionStatus::IdentityMismatch,
-                Err(_) => return ActionStatus::IdentityMismatch,
+                Ok(false) => return Err(outcome_from_error(ActionError::IdentityMismatch)),
+                Err(error) => {
+                    return Err((ActionStatus::IdentityMismatch, Some(error.to_string())));
+                }
             }
         }
 
         // Just-in-time revalidation by the runner itself
         match self.runner.revalidate(action, self.identity_provider) {
             Ok(true) => {}
-            Ok(false) => return ActionStatus::IdentityMismatch,
-            Err(e) => return status_from_error(e),
+            Ok(false) => return Err(outcome_from_error(ActionError::IdentityMismatch)),
+            Err(error) => return Err(outcome_from_error(error)),
         }
 
         // Run other pre-checks (protected, data-loss, supervisor, session safety)
         if let Some(provider) = self.pre_check_provider {
-            let pid = action.target.pid.0;
-            let sid = action.target.sid;
-            let results = provider.run_checks(&pre_checks, pid, sid);
+            let results = provider.run_checks_for_plan(action);
 
             // If any pre-check fails, block the action
             for result in results {
                 if let crate::action::prechecks::PreCheckResult::Blocked { check, reason } = result
                 {
-                    return ActionStatus::PreCheckBlocked { check, reason };
+                    return Err((ActionStatus::PreCheckBlocked { check, reason }, None));
                 }
             }
         }
 
-        if let Err(err) = self.runner.execute(action) {
-            return status_from_error(err);
-        }
-
-        if let Err(err) = self.runner.verify(action) {
-            return status_from_error(err);
-        }
-
-        ActionStatus::Success
+        Ok(())
     }
+}
+
+fn outcome_from_error(error: ActionError) -> (ActionStatus, Option<String>) {
+    // A failed action can already have changed part of its target. Preserve the
+    // runner's explanation in persisted/JSON outcomes instead of discarding it.
+    let details = error.to_string();
+    (status_from_error(error), Some(details))
 }
 
 fn status_from_error(err: ActionError) -> ActionStatus {
@@ -370,10 +459,28 @@ mod tests {
                 process_state: None,
                 parent_identity: None,
                 d_state_diagnostics: None,
+                supervisor_restart: None,
+                memory_cap: None,
             }],
             generated_at: Some("2026-01-15T12:00:00Z".to_string()),
         };
         crate::plan::generate_plan(&bundle)
+    }
+
+    #[test]
+    fn action_deadline_refuses_zero_and_elapsed_budgets_without_clock_overflow() {
+        assert!(matches!(
+            ActionDeadline::new(0).check(),
+            Err(ActionError::Timeout)
+        ));
+        let expired = ActionDeadline {
+            started: Instant::now() - Duration::from_secs(1),
+            budget: Duration::from_millis(1),
+        };
+        assert!(matches!(expired.remaining(), Err(ActionError::Timeout)));
+        let large = ActionDeadline::new(u64::MAX);
+        assert!(large.check().is_ok());
+        assert!(large.remaining().unwrap() <= Duration::from_millis(u64::MAX));
     }
 
     #[test]
@@ -385,6 +492,183 @@ mod tests {
         let executor = ActionExecutor::new(&runner, &identity_provider, dir.path().join("lock"));
         let result = executor.execute_plan(&plan).expect("execute");
         assert_eq!(result.outcomes[0].status, ActionStatus::IdentityMismatch);
+    }
+
+    #[test]
+    fn locked_preflight_does_not_execute_and_retains_the_action_lock() {
+        struct CountingRunner(std::cell::Cell<usize>);
+        impl ActionRunner for CountingRunner {
+            fn execute(&self, _: &PlanAction) -> Result<(), ActionError> {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+            fn verify(&self, _: &PlanAction) -> Result<(), ActionError> {
+                Ok(())
+            }
+        }
+        let plan = make_plan();
+        let dir = tempdir().unwrap();
+        let identities =
+            StaticIdentityProvider::default().with_identity(plan.actions[0].target.clone());
+        let runner = CountingRunner(std::cell::Cell::new(0));
+        let executor = ActionExecutor::new(&runner, &identities, dir.path().join("lock"));
+        let execution = executor.begin_execution().unwrap();
+        execution.preflight(&plan.actions[0]).unwrap();
+        assert_eq!(runner.0.get(), 0, "preflight cannot send signals");
+        #[cfg(unix)]
+        assert!(matches!(
+            executor.begin_execution(),
+            Err(ExecutionError::LockUnavailable)
+        ));
+        let mut stale = plan.actions[0].clone();
+        stale.target.uid += 1;
+        assert_eq!(
+            execution.preflight(&stale).unwrap_err().status,
+            ActionStatus::IdentityMismatch
+        );
+        assert_eq!(runner.0.get(), 0);
+        assert_eq!(
+            execution.execute_action(&plan.actions[0]).status,
+            ActionStatus::Success
+        );
+        assert_eq!(runner.0.get(), 1);
+        drop(execution);
+        assert!(executor.begin_execution().is_ok());
+    }
+
+    #[test]
+    fn locked_preflight_preserves_the_required_live_protection_gate() {
+        use crate::action::prechecks::PreCheckResult;
+
+        struct Protected;
+        impl PreCheckProvider for Protected {
+            fn check_not_protected(&self, _: u32) -> PreCheckResult {
+                PreCheckResult::Blocked {
+                    check: PreCheck::CheckNotProtected,
+                    reason: "protected test target".into(),
+                }
+            }
+            fn check_data_loss(&self, _: u32) -> PreCheckResult {
+                panic!("protection must run before data-loss probes")
+            }
+            fn check_supervisor(&self, _: u32) -> PreCheckResult {
+                panic!("protection already refused this target")
+            }
+            fn check_session_safety(&self, _: u32, _: Option<u32>) -> PreCheckResult {
+                panic!("protection already refused this target")
+            }
+        }
+        let mut plan = make_plan();
+        plan.actions[0].pre_checks.clear();
+        let identities =
+            StaticIdentityProvider::default().with_identity(plan.actions[0].target.clone());
+        let runner = NoopActionRunner;
+        let prechecks = Protected;
+        let dir = tempdir().unwrap();
+        let executor = ActionExecutor::new(&runner, &identities, dir.path().join("lock"))
+            .with_pre_check_provider(&prechecks);
+        let execution = executor.begin_execution().unwrap();
+        assert!(matches!(
+            execution.preflight(&plan.actions[0]).unwrap_err().status,
+            ActionStatus::PreCheckBlocked {
+                check: PreCheck::CheckNotProtected,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn supervisor_restart_cannot_bypass_plan_aware_prechecks() {
+        struct CountingRunner(std::cell::Cell<bool>);
+        impl ActionRunner for CountingRunner {
+            fn execute(&self, _: &PlanAction) -> Result<(), ActionError> {
+                self.0.set(true);
+                Ok(())
+            }
+            fn verify(&self, _: &PlanAction) -> Result<(), ActionError> {
+                Ok(())
+            }
+        }
+        let mut plan = make_plan();
+        let action = &mut plan.actions[0];
+        action.action = crate::decision::Action::Restart;
+        action.routing = crate::plan::ActionRouting::Supervisor;
+        // SAFETY: geteuid only reads the test process's credentials.
+        let uid = unsafe { libc::geteuid() };
+        action.target.uid = uid;
+        action.supervisor_restart = Some(crate::action::SystemdUserServiceBinding {
+            target: action.target.clone(),
+            unit: "worker-proof.service".into(),
+            control_group: format!(
+                "/user.slice/user-{uid}.slice/user@{uid}.service/worker-proof.service"
+            ),
+            invocation_id: "1234567890abcdef1234567890abcdef".into(),
+        });
+        let identities = StaticIdentityProvider::default().with_identity(action.target.clone());
+        let runner = CountingRunner(std::cell::Cell::new(false));
+        let dir = tempdir().unwrap();
+        let executor = ActionExecutor::new(&runner, &identities, dir.path().join("restart.lock"));
+        let result = executor.execute_plan(&plan).unwrap();
+        assert_eq!(result.outcomes[0].status, ActionStatus::Failed);
+        assert!(!runner.0.get());
+
+        let provider = crate::action::NoopPreCheckProvider;
+        let executor = executor.with_pre_check_provider(&provider);
+        let result = executor.execute_plan(&plan).unwrap();
+        assert!(matches!(
+            result.outcomes[0].status,
+            ActionStatus::PreCheckBlocked {
+                check: PreCheck::CheckSupervisor,
+                ..
+            }
+        ));
+        assert!(!runner.0.get());
+    }
+
+    #[test]
+    fn execution_and_verification_failures_preserve_partial_action_details() {
+        struct PartialRunner {
+            fail_during_verify: bool,
+        }
+        const DETAIL: &str = "renice incomplete: permission denied; 1 thread priority write(s) already succeeded; changes were not rolled back";
+        impl ActionRunner for PartialRunner {
+            fn execute(&self, _: &PlanAction) -> Result<(), ActionError> {
+                if self.fail_during_verify {
+                    Ok(())
+                } else {
+                    Err(ActionError::Failed(DETAIL.into()))
+                }
+            }
+            fn verify(&self, _: &PlanAction) -> Result<(), ActionError> {
+                assert!(
+                    self.fail_during_verify,
+                    "verification must not run after execution failure"
+                );
+                Err(ActionError::Failed(DETAIL.into()))
+            }
+        }
+        for fail_during_verify in [false, true] {
+            let plan = make_plan();
+            let dir = tempdir().expect("tempdir");
+            let runner = PartialRunner { fail_during_verify };
+            let provider =
+                StaticIdentityProvider::default().with_identity(plan.actions[0].target.clone());
+            let executor = ActionExecutor::new(&runner, &provider, dir.path().join("lock"));
+            let result = executor.execute_plan(&plan).expect("execute");
+            assert_eq!(result.summary.actions_failed, 1);
+            assert_eq!(result.outcomes[0].status, ActionStatus::Failed);
+            let expected = format!("action failed: {DETAIL}");
+            assert_eq!(
+                result.outcomes[0].details.as_deref(),
+                Some(expected.as_str())
+            );
+            let json = serde_json::to_value(&result).expect("serialize outcome");
+            assert!(json["outcomes"][0]["details"]
+                .as_str()
+                .unwrap()
+                .contains("changes were not rolled back"));
+        }
     }
 
     #[test]
@@ -670,6 +954,120 @@ mod tests {
         assert_eq!(result.outcomes[0].status, ActionStatus::Success);
         assert_eq!(result.summary.actions_succeeded, 1);
         assert_eq!(result.summary.actions_failed, 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn executor_passes_action_context_to_live_protection_without_bypassing_other_protections() {
+        use crate::action::prechecks::{LivePreCheckConfig, LivePreCheckProvider, PreCheckResult};
+        use crate::config::policy::Guardrails;
+
+        // Exercise real live protection through executor dispatch. Isolate
+        // unrelated probes, and use a no-op runner: no process is signalled.
+        struct ProtectionOnly(LivePreCheckProvider);
+        impl PreCheckProvider for ProtectionOnly {
+            fn check_not_protected(&self, pid: u32) -> PreCheckResult {
+                self.0.check_not_protected(pid)
+            }
+
+            fn check_not_protected_for_action(&self, pid: u32, action: Action) -> PreCheckResult {
+                self.0.check_not_protected_for_action(pid, action)
+            }
+
+            fn check_data_loss(&self, _pid: u32) -> PreCheckResult {
+                PreCheckResult::Passed
+            }
+
+            fn check_supervisor(&self, _pid: u32) -> PreCheckResult {
+                PreCheckResult::Passed
+            }
+
+            fn check_session_safety(&self, _pid: u32, _sid: Option<u32>) -> PreCheckResult {
+                PreCheckResult::Passed
+            }
+        }
+
+        let mut guardrails = Guardrails {
+            protected_patterns: Vec::new(),
+            protected_users: Vec::new(),
+            never_kill_pid: Vec::new(),
+            never_kill_ppid: Vec::new(),
+            ..Guardrails::default()
+        };
+        let provider = ProtectionOnly(
+            LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default()).unwrap(),
+        );
+        let mut plan = make_plan();
+        plan.actions[0].target.pid = ProcessId(u32::MAX);
+        // An edited saved plan must not opt out of mandatory apply-time safety.
+        plan.actions[0].pre_checks.clear();
+        let identity_provider =
+            StaticIdentityProvider::default().with_identity(plan.actions[0].target.clone());
+        let runner = NoopActionRunner;
+        let dir = tempdir().unwrap().keep();
+
+        for action in [
+            Action::Kill,
+            Action::Restart,
+            Action::Pause,
+            Action::Freeze,
+            Action::Throttle,
+            Action::CapMemory,
+            Action::Renice,
+            Action::Quarantine,
+        ] {
+            plan.actions[0].action = action;
+            let executor = ActionExecutor::new(&runner, &identity_provider, dir.join("lock"))
+                .with_pre_check_provider(&provider);
+            let result = executor.execute_plan(&plan).unwrap();
+            assert!(
+                matches!(&result.outcomes[0].status, ActionStatus::PreCheckBlocked {
+                    check: PreCheck::CheckNotProtected, reason
+                } if reason.contains("complete infrastructure evidence")
+                    || reason.contains("protection evidence unavailable")),
+                "{action:?}: {:?}",
+                result.outcomes[0].status
+            );
+        }
+        plan.actions[0].action = Action::Keep;
+        let executor = ActionExecutor::new(&runner, &identity_provider, dir.join("lock"))
+            .with_pre_check_provider(&provider);
+        let result = executor.execute_plan(&plan).unwrap();
+        assert_eq!(result.outcomes[0].status, ActionStatus::Success, "Keep");
+
+        // Unreadable metadata must also refuse recovery actions until identity
+        // metadata is observable; explicit protected PIDs still take precedence.
+        for action in [Action::Resume, Action::Unfreeze, Action::Unquarantine] {
+            plan.actions[0].action = action;
+            let executor = ActionExecutor::new(&runner, &identity_provider, dir.join("lock"))
+                .with_pre_check_provider(&provider);
+            let result = executor.execute_plan(&plan).unwrap();
+            assert!(
+                matches!(&result.outcomes[0].status, ActionStatus::PreCheckBlocked {
+                    check: PreCheck::CheckNotProtected, reason
+                } if reason.contains("protection evidence unavailable")),
+                "{action:?}: {:?}",
+                result.outcomes[0].status
+            );
+        }
+
+        guardrails.never_kill_pid.push(u32::MAX);
+        let provider = ProtectionOnly(
+            LivePreCheckProvider::new(Some(&guardrails), LivePreCheckConfig::default()).unwrap(),
+        );
+        for action in [Action::Resume, Action::Unfreeze, Action::Unquarantine] {
+            plan.actions[0].action = action;
+            let executor = ActionExecutor::new(&runner, &identity_provider, dir.join("lock"))
+                .with_pre_check_provider(&provider);
+            let result = executor.execute_plan(&plan).unwrap();
+            assert!(
+                matches!(&result.outcomes[0].status, ActionStatus::PreCheckBlocked {
+                    check: PreCheck::CheckNotProtected, reason
+                } if reason.contains("protected PID")),
+                "{action:?}: {:?}",
+                result.outcomes[0].status
+            );
+        }
     }
 
     #[test]

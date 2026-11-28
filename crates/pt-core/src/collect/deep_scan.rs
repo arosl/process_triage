@@ -15,6 +15,10 @@
 //! - Target: <5s for 1000 processes
 //! - Graceful degradation for permission-denied paths
 
+use super::gpu::{
+    collect_gpu_handles, collect_gpu_snapshot, gpu_resource_evidence, process_gpu_evidence,
+    GpuSnapshot, ProcessGpuEvidence,
+};
 use super::network::{NetworkInfo, NetworkSnapshot};
 use super::prober::{ProbeResult, Prober, ProberConfig};
 use super::proc_parsers::{
@@ -25,18 +29,23 @@ use super::proc_parsers::{
     CgroupInfo, FdInfo, IoStats, MemStats, SchedInfo, SchedStats,
 };
 use super::resource_collector::collect_local_resource_evidence;
+use super::tool_runner::{ToolConfig, ToolError, ToolRunner, ToolSpec};
+use super::user_intent::{collect_user_intent, UserIntentConfig, UserIntentFeatures};
+use super::workspace_resolver::resolve_workspace_for_pid;
 use crate::events::{event_names, Phase, ProgressEmitter, ProgressEvent};
-use pt_common::RawResourceEvidence;
 use pt_common::{IdentityQuality, ProcessId, ProcessIdentity, StartId};
+use pt_common::{RawResourceEvidence, RawWorkspaceEvidence};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::warn;
 
@@ -97,6 +106,9 @@ pub enum DeepScanError {
 
     #[error("Process {0} vanished during scan")]
     ProcessVanished(u32),
+
+    #[error("Deep scan worker failed: {0}")]
+    Worker(String),
 }
 
 /// Extended process record from deep scan.
@@ -169,6 +181,21 @@ pub struct DeepScanRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_resource_evidence: Vec<RawResourceEvidence>,
 
+    /// Local GPU descriptor ownership, with explicit unknown allocation/activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<ProcessGpuEvidence>,
+
+    /// Identity-bound recent repository activity from the bounded worker.
+    /// Other intent probes are disabled here. Direct synchronous deep_scan
+    /// leaves this absent; absence never establishes inactivity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_intent: Option<UserIntentFeatures>,
+
+    /// Repository/worktree provenance for the same observed process and CWD,
+    /// collected only in the bounded worker path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<RawWorkspaceEvidence>,
+
     /// Cgroup information.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<CgroupInfo>,
@@ -180,6 +207,11 @@ pub struct DeepScanRecord {
     /// Network connection info.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkInfo>,
+
+    /// Gaps in socket attribution. When nonempty, the counts and queues in
+    /// `network` describe only the sockets we could resolve.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_unavailable: Vec<String>,
 
     /// Environment variables (if requested and accessible).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -198,6 +230,52 @@ pub struct DeepScanRecord {
 }
 
 impl DeepScanRecord {
+    fn collect_network(&mut self, snapshot: &NetworkSnapshot) {
+        match snapshot.observe_identity(&self.to_identity()) {
+            Ok(observation) => {
+                self.network = Some(observation.info);
+                self.network_unavailable = observation.unavailable;
+            }
+            Err(error) => {
+                self.network = None;
+                self.network_unavailable = vec![error.to_string()];
+            }
+        }
+    }
+
+    /// Complete, partially attributed, or unavailable socket inventory.
+    /// Legacy records only retained complete network-table observations.
+    pub fn network_coverage(&self) -> &'static str {
+        match &self.network {
+            None => "unavailable",
+            Some(_) if self.network_unavailable.is_empty() => "complete",
+            Some(_) => "partial",
+        }
+    }
+
+    /// Positive socket ownership evidence. An empty observation cannot prove
+    /// inactivity, even when every descriptor was attributed.
+    pub fn observed_socket_presence(&self) -> Option<bool> {
+        let observed = self.network.as_ref().is_some_and(|network| {
+            let counts = &network.socket_counts;
+            [
+                counts.tcp,
+                counts.tcp6,
+                counts.udp,
+                counts.udp6,
+                counts.unix,
+                counts.raw,
+            ]
+            .iter()
+            .any(|count| *count > 0)
+                || !network.listen_ports.is_empty()
+                || !network.tcp_connections.is_empty()
+                || !network.udp_sockets.is_empty()
+                || !network.unix_sockets.is_empty()
+        }) || self.fd.as_ref().is_some_and(|fd| fd.sockets > 0);
+        observed.then_some(true)
+    }
+
     /// Extract a ProcessIdentity for revalidation during action execution.
     ///
     /// The ProcessIdentity captures the essential fields needed to verify
@@ -229,6 +307,11 @@ pub struct DeepScanResult {
 
     /// Scan metadata.
     pub metadata: DeepScanMetadata,
+
+    /// One vendor snapshot for the scan. Driver PIDs remain unverified and are
+    /// not joined to process records merely because numeric PIDs are equal.
+    #[serde(default)]
+    pub gpu: GpuSnapshot,
 }
 
 /// Metadata about a deep scan operation.
@@ -246,9 +329,578 @@ pub struct DeepScanMetadata {
     /// Number of processes skipped (permission denied, etc.).
     pub skipped_count: usize,
 
+    /// Collection coverage, distinct from inaccessible/vanished process counts.
+    #[serde(default)]
+    pub collection: DeepScanCollection,
+
     /// Any warnings encountered during scan.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Last collection phase reached, including unfinished optional enrichment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeepScanStage {
+    #[default]
+    Initializing,
+    Processes,
+    Gpu,
+    GpuEnrichment,
+    Complete,
+}
+
+/// Explicit coverage for completed and deadline-limited scans.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeepScanCollection {
+    pub complete: bool,
+    pub timed_out: bool,
+    pub output_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
+    /// None means the worker did not finish enumerating the process inventory.
+    pub requested_count: Option<usize>,
+    /// Number of PIDs with a reported success, skip, or failure.
+    pub processed_count: usize,
+    /// PIDs with no reported outcome; unknown until the inventory is known.
+    pub incomplete_count: Option<usize>,
+    /// Failed outcomes that were reported as warnings rather than skips.
+    pub failed_count: usize,
+    /// Collected records whose optional workflow/GPU enrichment finished.
+    pub enriched_count: usize,
+    pub stage: DeepScanStage,
+}
+
+const WORKER_REQUEST_LIMIT: usize = 1024 * 1024;
+const WORKER_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+const WORKER_MESSAGE_LIMIT: usize = 4 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeepScanWorkerRequest {
+    pids: Vec<u32>,
+    skip_inaccessible: bool,
+    include_environ: bool,
+    use_wait_free: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum DeepScanWorkerEvent {
+    Inventory {
+        pids: Vec<u32>,
+    },
+    Stage {
+        stage: DeepScanStage,
+    },
+    Record {
+        record: Box<DeepScanRecord>,
+        enriched: bool,
+    },
+    Skipped {
+        pid: u32,
+        failed: bool,
+        warning: Option<String>,
+    },
+    Gpu {
+        snapshot: Box<GpuSnapshot>,
+    },
+    Complete {
+        metadata: DeepScanMetadata,
+    },
+}
+
+type ScanObserver<'a> = dyn Fn(DeepScanWorkerEvent) -> Result<(), DeepScanError> + Sync + 'a;
+
+/// Run only in the dedicated `__deep-scan-worker` subprocess, before application
+/// locks, configuration, logging, or sessions are initialized. The request is a
+/// bounded JSON document on stdin and stdout is exclusively a JSONL event stream.
+pub fn run_deep_scan_worker() -> Result<(), DeepScanError> {
+    let mut request = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take((WORKER_REQUEST_LIMIT + 1) as u64)
+        .read_to_end(&mut request)?;
+    if request.len() > WORKER_REQUEST_LIMIT {
+        return Err(DeepScanError::Worker("request exceeds 1 MiB".into()));
+    }
+    let request: DeepScanWorkerRequest = serde_json::from_slice(&request)
+        .map_err(|error| DeepScanError::Worker(format!("invalid request: {error}")))?;
+    let output = Mutex::new(std::io::BufWriter::new(std::io::stdout()));
+    let observer = |event| {
+        let mut writer = output
+            .lock()
+            .map_err(|_| DeepScanError::Worker("output lock poisoned".into()))?;
+        serde_json::to_writer(&mut *writer, &event)
+            .map_err(|error| DeepScanError::Worker(format!("cannot stream result: {error}")))?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+        Ok(())
+    };
+    deep_scan_observed(
+        &DeepScanOptions {
+            pids: request.pids,
+            skip_inaccessible: request.skip_inaccessible,
+            include_environ: request.include_environ,
+            use_wait_free: request.use_wait_free,
+            progress: None,
+        },
+        Some(&observer),
+    )?;
+    Ok(())
+}
+
+/// Isolate `/proc`, filesystem, and GPU reads in an owned subprocess. The parent
+/// stops collecting at its deadline and retains records streamed before
+/// cancellation, including evidence collected before optional GPU enrichment.
+///
+/// The wall budget includes worker startup, stdin, output, and collection. Small
+/// local serialization/cleanup overhead is unavoidable; SIGKILL cannot force a
+/// task out of uninterruptible kernel I/O. A cleanup-only reaper may remain until
+/// the kernel releases that task, but no detached scanning thread runs here.
+///
+/// Progress callbacks are coalesced and invoked only after the worker has exited
+/// or cancellation has been requested. Callback/output delivery is outside the
+/// collection budget; a blocked caller-owned sink cannot delay cancellation.
+pub fn deep_scan_with_budget(
+    options: &DeepScanOptions,
+    budget: Duration,
+    worker_executable: &Path,
+) -> Result<DeepScanResult, DeepScanError> {
+    let started = Instant::now();
+    let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+    let mut stream = DeepScanStream::new(options, budget_ms);
+    if budget.as_millis() == 0 {
+        stream.result.metadata.collection.timed_out = true;
+        stream
+            .result
+            .metadata
+            .warnings
+            .push("Deep scan budget expired before collection started; no probes were run".into());
+        return Ok(stream.finish(started, false));
+    }
+    let request = serde_json::to_vec(&DeepScanWorkerRequest {
+        pids: options.pids.clone(),
+        skip_inaccessible: options.skip_inaccessible,
+        include_environ: options.include_environ,
+        use_wait_free: options.use_wait_free,
+    })
+    .map_err(|error| DeepScanError::Worker(format!("cannot encode request: {error}")))?;
+    if request.len() > WORKER_REQUEST_LIMIT {
+        return Err(DeepScanError::Worker("request exceeds 1 MiB".into()));
+    }
+    // Keep the same minimal GPU runtime context as the complete-response CLI
+    // worker. Never inherit output overrides, arbitrary variables, or credentials.
+    let mut worker_env = std::collections::BTreeMap::new();
+    for key in ["HOME", "XDG_RUNTIME_DIR", "TMPDIR"] {
+        match std::env::var(key) {
+            Ok(value) => {
+                worker_env.insert(key.to_string(), value);
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(DeepScanError::Worker(format!(
+                    "deep-scan environment {key} is not UTF-8"
+                )));
+            }
+        }
+    }
+    let remaining = budget.saturating_sub(started.elapsed());
+    // Millisecond budget accounting must never round a tiny budget up and probe.
+    if remaining.as_millis() == 0 {
+        stream.result.metadata.collection.timed_out = true;
+        stream
+            .result
+            .metadata
+            .warnings
+            .push("Deep scan budget expired before collection started; no probes were run".into());
+        return Ok(stream.finish(started, false));
+    }
+    let executable = worker_executable
+        .to_str()
+        .ok_or_else(|| DeepScanError::Worker("worker path is not UTF-8".into()))?;
+    let runner = ToolRunner::new(ToolConfig {
+        default_timeout: remaining,
+        budget_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+        max_output_bytes: WORKER_OUTPUT_LIMIT,
+        use_nice: false,
+        use_ionice: false,
+        ..ToolConfig::default()
+    });
+    let mut spec = ToolSpec::new(executable, vec!["__deep-scan-worker".into()])
+        .with_stdin(request)
+        .with_timeout(remaining)
+        .with_process_group();
+    spec.env = worker_env;
+    let output = runner.run_with_stdout_handler(&spec, Some(&mut |bytes| stream.consume(bytes)));
+    let successful = match output {
+        Ok(output) => {
+            stream.result.metadata.collection.timed_out = output.timed_out;
+            stream.result.metadata.collection.output_truncated = output.truncated;
+            if output.timed_out {
+                stream.result.metadata.warnings.push(format!(
+                    "Deep scan exceeded its {budget_ms} ms collection budget; completed evidence was retained"
+                ));
+            }
+            if output.truncated {
+                stream.result.metadata.warnings.push(
+                    "Deep scan worker output exceeded its byte limit; collection is incomplete"
+                        .into(),
+                );
+            }
+            if !output.success() && !output.timed_out && !output.truncated {
+                stream.result.metadata.warnings.push(format!(
+                    "Deep scan worker exited without success (status {:?})",
+                    output.exit_code
+                ));
+            }
+            output.success()
+        }
+        Err(error) => {
+            stream.result.metadata.collection.timed_out = matches!(
+                error,
+                ToolError::Timeout(_) | ToolError::BudgetExhausted { .. }
+            );
+            stream
+                .result
+                .metadata
+                .warnings
+                .push(format!("Deep scan worker: {error}"));
+            false
+        }
+    };
+    Ok(stream.finish(started, successful))
+}
+
+/// Incremental, bounded protocol decoder; no large post-deadline JSON parse.
+struct DeepScanStream<'a> {
+    result: DeepScanResult,
+    pending: Vec<u8>,
+    outcomes: HashSet<u32>,
+    expected_pids: Option<HashSet<u32>>,
+    records: HashMap<u32, usize>,
+    enriched: HashSet<u32>,
+    inventory_received: bool,
+    gpu_received: bool,
+    terminal_received: bool,
+    options: &'a DeepScanOptions,
+    progress_started: Option<ProgressEvent>,
+}
+
+impl<'a> DeepScanStream<'a> {
+    fn new(options: &'a DeepScanOptions, budget_ms: u64) -> Self {
+        let expected_pids = (!options.pids.is_empty())
+            .then(|| options.pids.iter().copied().collect::<HashSet<_>>());
+        let requested_count = expected_pids.as_ref().map(HashSet::len);
+        Self {
+            result: DeepScanResult {
+                processes: Vec::new(),
+                gpu: GpuSnapshot::default(),
+                metadata: DeepScanMetadata {
+                    started_at: chrono::Utc::now().to_rfc3339(),
+                    duration_ms: 0,
+                    process_count: 0,
+                    skipped_count: 0,
+                    warnings: Vec::new(),
+                    collection: DeepScanCollection {
+                        budget_ms: Some(budget_ms),
+                        requested_count,
+                        incomplete_count: requested_count,
+                        ..DeepScanCollection::default()
+                    },
+                },
+            },
+            pending: Vec::new(),
+            outcomes: HashSet::new(),
+            expected_pids,
+            records: HashMap::new(),
+            enriched: HashSet::new(),
+            inventory_received: false,
+            gpu_received: false,
+            terminal_received: false,
+            options,
+            progress_started: None,
+        }
+    }
+
+    fn consume(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+            if self.pending.len().saturating_add(part.len()) > WORKER_MESSAGE_LIMIT {
+                self.result.metadata.collection.output_truncated = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "deep scan worker message exceeds 4 MiB",
+                ));
+            }
+            self.pending.extend_from_slice(part);
+            if part.last() == Some(&b'\n') {
+                let event = serde_json::from_slice(&self.pending)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                self.pending.clear();
+                self.accept(event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, event: DeepScanWorkerEvent) -> std::io::Result<()> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        if self.terminal_received {
+            return Err(invalid("deep scan event after completion"));
+        }
+        match event {
+            DeepScanWorkerEvent::Inventory { pids } => {
+                let count = pids.len();
+                let pids: HashSet<_> = pids.into_iter().collect();
+                if self.inventory_received
+                    || pids.len() != count
+                    || self
+                        .expected_pids
+                        .as_ref()
+                        .is_some_and(|expected| expected != &pids)
+                {
+                    return Err(invalid("inconsistent deep scan inventory"));
+                }
+                self.inventory_received = true;
+                self.expected_pids = Some(pids);
+                self.result.metadata.collection.requested_count = Some(count);
+                if self.options.progress.is_some() {
+                    self.progress_started = Some(
+                        ProgressEvent::new(event_names::DEEP_SCAN_STARTED, Phase::DeepScan)
+                            .with_progress(0, Some(count as u64))
+                            .with_detail("include_environ", self.options.include_environ)
+                            .with_detail("skip_inaccessible", self.options.skip_inaccessible)
+                            .with_detail("wait_free", self.options.use_wait_free)
+                            .with_detail("budget_ms", self.result.metadata.collection.budget_ms),
+                    );
+                }
+            }
+            DeepScanWorkerEvent::Stage { stage } => {
+                let previous = self.result.metadata.collection.stage;
+                let valid = self.inventory_received
+                    && matches!(
+                        (previous, stage),
+                        (DeepScanStage::Initializing, DeepScanStage::Processes)
+                            | (DeepScanStage::Processes, DeepScanStage::Gpu)
+                            | (DeepScanStage::Gpu, DeepScanStage::GpuEnrichment)
+                    );
+                if !valid || (stage == DeepScanStage::GpuEnrichment && !self.gpu_received) {
+                    return Err(invalid("invalid deep scan phase transition"));
+                }
+                self.result.metadata.collection.stage = stage;
+            }
+            DeepScanWorkerEvent::Record { record, enriched } => {
+                let pid = record.pid.0;
+                if !self
+                    .expected_pids
+                    .as_ref()
+                    .is_some_and(|pids| pids.contains(&pid))
+                {
+                    return Err(invalid(
+                        "deep scan record is outside the requested inventory",
+                    ));
+                }
+                if enriched {
+                    if self.result.metadata.collection.stage != DeepScanStage::GpuEnrichment {
+                        return Err(invalid("deep scan enrichment outside its collection phase"));
+                    }
+                    let index = *self
+                        .records
+                        .get(&pid)
+                        .ok_or_else(|| invalid("enrichment without a process record"))?;
+                    if self.result.processes[index].start_id != record.start_id
+                        || record.gpu.is_none()
+                        || !self.enriched.insert(pid)
+                    {
+                        return Err(invalid("inconsistent deep scan enrichment identity"));
+                    }
+                    self.result.processes[index] = *record;
+                } else {
+                    if self.result.metadata.collection.stage != DeepScanStage::Processes
+                        || !self.outcomes.insert(pid)
+                    {
+                        return Err(invalid("duplicate or unannounced deep scan process"));
+                    }
+                    self.records.insert(pid, self.result.processes.len());
+                    self.result.processes.push(*record);
+                }
+            }
+            DeepScanWorkerEvent::Skipped {
+                pid,
+                failed,
+                warning,
+            } => {
+                if self.result.metadata.collection.stage != DeepScanStage::Processes
+                    || !self
+                        .expected_pids
+                        .as_ref()
+                        .is_some_and(|pids| pids.contains(&pid))
+                    || !self.outcomes.insert(pid)
+                {
+                    return Err(invalid("duplicate or unannounced deep scan skip"));
+                }
+                if failed {
+                    self.result.metadata.collection.failed_count += 1;
+                } else {
+                    self.result.metadata.skipped_count += 1;
+                }
+                if let Some(warning) = warning {
+                    self.result.metadata.warnings.push(warning);
+                }
+            }
+            DeepScanWorkerEvent::Gpu { snapshot } => {
+                if self.result.metadata.collection.stage != DeepScanStage::Gpu || self.gpu_received
+                {
+                    return Err(invalid("unexpected deep scan GPU snapshot"));
+                }
+                self.gpu_received = true;
+                self.result.metadata.warnings.extend(
+                    snapshot
+                        .provenance
+                        .warnings
+                        .iter()
+                        .map(|warning| format!("GPU: {warning}")),
+                );
+                self.result.gpu = *snapshot;
+            }
+            DeepScanWorkerEvent::Complete { metadata } => {
+                if !self.inventory_received
+                    || self.result.metadata.collection.requested_count != Some(self.outcomes.len())
+                    || metadata.process_count != self.result.processes.len()
+                    || metadata.skipped_count != self.result.metadata.skipped_count
+                    || metadata.collection.failed_count
+                        != self.result.metadata.collection.failed_count
+                    || self.enriched.len() != self.result.processes.len()
+                    || !metadata.collection.complete
+                    || metadata.collection.stage != DeepScanStage::Complete
+                    || self.result.metadata.collection.stage != DeepScanStage::GpuEnrichment
+                    || metadata.collection.requested_count != Some(self.outcomes.len())
+                    || metadata.collection.processed_count != self.outcomes.len()
+                    || metadata.collection.enriched_count != self.enriched.len()
+                    || metadata.collection.incomplete_count != Some(0)
+                    || metadata.collection.timed_out
+                    || metadata.collection.output_truncated
+                {
+                    return Err(invalid(
+                        "deep scan completion does not match observed coverage",
+                    ));
+                }
+                self.terminal_received = true;
+                self.result.metadata.warnings = metadata.warnings;
+            }
+        }
+        if self
+            .result
+            .metadata
+            .collection
+            .requested_count
+            .is_some_and(|count| self.outcomes.len() > count)
+        {
+            return Err(invalid("deep scan outcomes exceed the inventory"));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, started: Instant, successful: bool) -> DeepScanResult {
+        let collection = &mut self.result.metadata.collection;
+        collection.complete = successful && self.terminal_received && self.pending.is_empty();
+        collection.processed_count = self.outcomes.len();
+        collection.incomplete_count = collection
+            .requested_count
+            .map(|count| count.saturating_sub(self.outcomes.len()));
+        collection.enriched_count = self.enriched.len();
+        if collection.complete {
+            collection.stage = DeepScanStage::Complete;
+        } else {
+            self.result.metadata.warnings.push(format!(
+                "Incomplete deep scan: {} process outcomes, inventory {:?}, last stage {:?}; missing evidence remains unknown",
+                collection.processed_count, collection.requested_count, collection.stage
+            ));
+        }
+        self.result.metadata.process_count = self.result.processes.len();
+        self.result.metadata.duration_ms =
+            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        // ToolRunner has already exited or cancelled its worker before finish.
+        // Never invoke arbitrary callback I/O while probes still own a deadline.
+        if let Some(emitter) = self.options.progress.as_ref() {
+            if let Some(event) = self.progress_started {
+                emitter.emit(event);
+            }
+            if collection.processed_count > 0 {
+                emitter.emit(
+                    ProgressEvent::new(event_names::DEEP_SCAN_PROGRESS, Phase::DeepScan)
+                        .with_progress(
+                            collection.processed_count as u64,
+                            collection.requested_count.map(|count| count as u64),
+                        )
+                        .with_detail("skipped", self.result.metadata.skipped_count)
+                        .with_detail("failed", collection.failed_count),
+                );
+            }
+            emitter.emit(
+                ProgressEvent::new(event_names::DEEP_SCAN_COMPLETE, Phase::DeepScan)
+                    .with_elapsed_ms(self.result.metadata.duration_ms)
+                    .with_detail("complete", collection.complete)
+                    .with_detail("timed_out", collection.timed_out)
+                    .with_detail("process_count", self.result.metadata.process_count)
+                    .with_detail("skipped", self.result.metadata.skipped_count)
+                    .with_detail("warnings", self.result.metadata.warnings.len())
+                    .with_detail("stage", collection.stage),
+            );
+        }
+        self.result
+    }
+}
+
+#[derive(Default)]
+struct ProcessCollection {
+    processes: Vec<DeepScanRecord>,
+    warnings: Vec<String>,
+    skipped: usize,
+    failed: usize,
+}
+
+impl ProcessCollection {
+    fn record(
+        &mut self,
+        pid: u32,
+        result: Result<DeepScanRecord, DeepScanError>,
+        skip_inaccessible: bool,
+        observer: Option<&ScanObserver<'_>>,
+    ) -> Result<(), DeepScanError> {
+        match result {
+            Ok(record) => {
+                if let Some(observer) = observer {
+                    observer(DeepScanWorkerEvent::Record {
+                        record: Box::new(record.clone()),
+                        enriched: false,
+                    })?;
+                }
+                self.processes.push(record);
+            }
+            Err(error) => {
+                let failed =
+                    !skip_inaccessible && !matches!(error, DeepScanError::ProcessVanished(_));
+                let warning = failed.then(|| format!("PID {pid}: {error}"));
+                if failed {
+                    self.failed += 1;
+                } else {
+                    self.skipped += 1;
+                }
+                if let Some(observer) = observer {
+                    observer(DeepScanWorkerEvent::Skipped {
+                        pid,
+                        failed,
+                        warning: warning.clone(),
+                    })?;
+                }
+                if let Some(warning) = warning {
+                    self.warnings.push(warning);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Perform a deep scan of running processes.
@@ -265,8 +917,34 @@ pub struct DeepScanMetadata {
 /// # Errors
 /// * `DeepScanError` if critical failures occur
 pub fn deep_scan(options: &DeepScanOptions) -> Result<DeepScanResult, DeepScanError> {
+    deep_scan_observed(options, None)
+}
+
+fn deep_scan_observed(
+    options: &DeepScanOptions,
+    observer: Option<&ScanObserver<'_>>,
+) -> Result<DeepScanResult, DeepScanError> {
     let start = Instant::now();
     let started_at = chrono::Utc::now().to_rfc3339();
+
+    // Inventory precedes potentially blocked initialization so partial results
+    // can distinguish an unknown census from a known set of unfinished PIDs.
+    let pids = if options.pids.is_empty() {
+        list_all_pids()?
+    } else {
+        // Explicit target order can encode VOI priority; retain first occurrence.
+        let mut seen = HashSet::new();
+        options
+            .pids
+            .iter()
+            .copied()
+            .filter(|pid| seen.insert(*pid))
+            .collect::<Vec<_>>()
+    };
+    let total_pids = pids.len() as u64;
+    if let Some(observer) = observer {
+        observer(DeepScanWorkerEvent::Inventory { pids: pids.clone() })?;
+    }
 
     // Initialize user cache to avoid reading /etc/passwd for every process
     let user_cache = UserCache::new();
@@ -279,14 +957,6 @@ pub fn deep_scan(options: &DeepScanOptions) -> Result<DeepScanResult, DeepScanEr
         .ok()
         .map(|s| s.trim().to_string());
 
-    // Get list of PIDs to scan
-    let pids = if options.pids.is_empty() {
-        list_all_pids()?
-    } else {
-        options.pids.clone()
-    };
-    let total_pids = pids.len() as u64;
-
     if let Some(emitter) = options.progress.as_ref() {
         emitter.emit(
             ProgressEvent::new(event_names::DEEP_SCAN_STARTED, Phase::DeepScan)
@@ -297,9 +967,12 @@ pub fn deep_scan(options: &DeepScanOptions) -> Result<DeepScanResult, DeepScanEr
         );
     }
 
-    let mut processes = Vec::new();
-    let mut warnings = Vec::new();
-    let mut total_skipped = 0;
+    if let Some(observer) = observer {
+        observer(DeepScanWorkerEvent::Stage {
+            stage: DeepScanStage::Processes,
+        })?;
+    }
+    let mut collected = ProcessCollection::default();
 
     // Try to use wait-free prober if requested
     if options.use_wait_free {
@@ -347,33 +1020,28 @@ pub fn deep_scan(options: &DeepScanOptions) -> Result<DeepScanResult, DeepScanEr
 
                 for &pid in chunk {
                     let results = pid_results.remove(&pid).unwrap_or_default();
-                    match parse_probed_process(
+                    collected.record(
                         pid,
-                        &results,
-                        &user_cache,
-                        &boot_id,
-                        &network_snapshot,
-                    ) {
-                        Ok(record) => processes.push(record),
-                        Err(DeepScanError::ProcessVanished(_)) => total_skipped += 1,
-                        Err(e) => {
-                            if options.skip_inaccessible {
-                                total_skipped += 1;
-                            } else {
-                                warnings.push(format!("PID {}: {}", pid, e));
-                            }
-                        }
-                    }
+                        parse_probed_process(
+                            pid,
+                            &results,
+                            &user_cache,
+                            &boot_id,
+                            &network_snapshot,
+                        ),
+                        options.skip_inaccessible,
+                        observer,
+                    )?;
                 }
             }
 
             return finish_scan(
                 start,
                 started_at,
-                processes,
-                warnings,
-                total_skipped,
+                collected,
+                pids.len(),
                 options.progress.as_ref(),
+                observer,
             );
         } else {
             warn!("Failed to initialize io_uring prober, falling back to standard threaded mode");
@@ -389,10 +1057,10 @@ pub fn deep_scan(options: &DeepScanOptions) -> Result<DeepScanResult, DeepScanEr
         .map(|n| n.get())
         .unwrap_or(1)
         .min(16); // Cap threads
-    let chunk_size = (pids.len() + num_threads - 1) / num_threads.max(1);
+    let chunk_size = pids.len().div_ceil(num_threads.max(1)).max(1);
     let chunks: Vec<_> = pids.chunks(chunk_size).collect();
 
-    let (procs, warns, skipped) = thread::scope(|s| {
+    let collected = thread::scope(|s| -> Result<ProcessCollection, DeepScanError> {
         let mut handles = Vec::new();
 
         for chunk in chunks {
@@ -402,84 +1070,173 @@ pub fn deep_scan(options: &DeepScanOptions) -> Result<DeepScanResult, DeepScanEr
             let progress_ref = options.progress.as_ref();
             let counter_ref = &scanned_counter;
 
-            handles.push(s.spawn(move || {
-                let mut local_processes = Vec::new();
-                let mut local_warnings = Vec::new();
-                let mut local_skipped = 0;
+            handles.push(
+                s.spawn(move || -> Result<ProcessCollection, DeepScanError> {
+                    let mut local = ProcessCollection::default();
 
-                for &pid in chunk {
-                    match scan_process(
-                        pid,
-                        options.include_environ,
-                        user_cache_ref,
-                        boot_id_ref,
-                        network_snapshot_ref,
-                    ) {
-                        Ok(record) => local_processes.push(record),
-                        Err(DeepScanError::ProcessVanished(_)) => {
-                            // Always skip vanished processes without warning
-                            local_skipped += 1;
-                        }
-                        Err(e) => {
-                            if options.skip_inaccessible {
-                                local_skipped += 1;
-                            } else {
-                                local_warnings.push(format!("PID {}: {}", pid, e));
+                    for &pid in chunk {
+                        local.record(
+                            pid,
+                            scan_process(
+                                pid,
+                                options.include_environ,
+                                user_cache_ref,
+                                boot_id_ref,
+                                network_snapshot_ref,
+                            ),
+                            options.skip_inaccessible,
+                            observer,
+                        )?;
+
+                        let current = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        if current.is_multiple_of(PROGRESS_STEP) {
+                            if let Some(emitter) = progress_ref {
+                                emitter.emit(
+                                    ProgressEvent::new(
+                                        event_names::DEEP_SCAN_PROGRESS,
+                                        Phase::DeepScan,
+                                    )
+                                    .with_progress(current as u64, Some(total_pids))
+                                    .with_detail("skipped", local.skipped),
+                                );
                             }
                         }
                     }
-
-                    let current = counter_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    if current.is_multiple_of(PROGRESS_STEP) {
-                        if let Some(emitter) = progress_ref {
-                            emitter.emit(
-                                ProgressEvent::new(
-                                    event_names::DEEP_SCAN_PROGRESS,
-                                    Phase::DeepScan,
-                                )
-                                .with_progress(current as u64, Some(total_pids))
-                                .with_detail("skipped", local_skipped),
-                            );
-                        }
-                    }
-                }
-                (local_processes, local_warnings, local_skipped)
-            }));
+                    Ok(local)
+                }),
+            );
         }
 
-        let mut all_processes = Vec::new();
-        let mut all_warnings = Vec::new();
-        let mut total_skipped = 0;
+        let mut all = ProcessCollection::default();
 
         for handle in handles {
-            if let Ok((p, w, s)) = handle.join() {
-                all_processes.extend(p);
-                all_warnings.extend(w);
-                total_skipped += s;
-            }
+            let local = handle
+                .join()
+                .map_err(|_| DeepScanError::Worker("process collector panicked".into()))??;
+            all.processes.extend(local.processes);
+            all.warnings.extend(local.warnings);
+            all.skipped += local.skipped;
+            all.failed += local.failed;
         }
 
-        (all_processes, all_warnings, total_skipped)
-    });
+        Ok(all)
+    })?;
 
     finish_scan(
         start,
         started_at,
-        procs,
-        warns,
-        skipped,
+        collected,
+        pids.len(),
         options.progress.as_ref(),
+        observer,
     )
+}
+
+/// Collect optional filesystem context only after the base record is retained.
+/// Only the observed worker path calls this: direct synchronous deep_scan
+/// callers must not inherit arbitrary checkout-filesystem I/O.
+fn collect_workflow_context(
+    record: &DeepScanRecord,
+) -> (Option<UserIntentFeatures>, Option<RawWorkspaceEvidence>) {
+    use crate::action::{IdentityProvider, LiveIdentityProvider};
+
+    let provider = LiveIdentityProvider::new();
+    let identity = record.to_identity();
+    if !record.can_automate() || !matches!(provider.revalidate(&identity), Ok(true)) {
+        return (None, None);
+    }
+    let cwd_path = format!("/proc/{}/cwd", record.pid.0);
+    let Ok(cwd) = fs::read_link(&cwd_path) else {
+        return (None, None);
+    };
+    let config = UserIntentConfig {
+        enable_tty: false,
+        enable_session_mux: false,
+        enable_ssh: false,
+        enable_shell_activity: false,
+        enable_repo_activity: true,
+        enable_editor_focus: false,
+        ..UserIntentConfig::default()
+    };
+    let user_intent = collect_user_intent(record.pid.0, &config);
+    let workspace = resolve_workspace_for_pid(record.pid.0);
+    if !matches!(fs::read_link(&cwd_path), Ok(current) if current == cwd)
+        || !matches!(provider.revalidate(&identity), Ok(true))
+    {
+        return (None, None);
+    }
+    let workspace = workspace
+        .cwd
+        .as_ref()
+        .is_some_and(|observed| Path::new(&observed.original) == cwd.as_path())
+        .then_some(workspace);
+    (user_intent, workspace)
 }
 
 fn finish_scan(
     start: Instant,
     started_at: String,
-    processes: Vec<DeepScanRecord>,
-    warnings: Vec<String>,
-    skipped_count: usize,
+    collected: ProcessCollection,
+    requested_count: usize,
     progress: Option<&Arc<dyn ProgressEmitter>>,
+    observer: Option<&ScanObserver<'_>>,
 ) -> Result<DeepScanResult, DeepScanError> {
+    use crate::action::{IdentityProvider, LiveIdentityProvider};
+
+    let ProcessCollection {
+        mut processes,
+        mut warnings,
+        skipped: skipped_count,
+        failed,
+    } = collected;
+    if let Some(observer) = observer {
+        observer(DeepScanWorkerEvent::Stage {
+            stage: DeepScanStage::Gpu,
+        })?;
+    }
+    let gpu = collect_gpu_snapshot();
+    if let Some(observer) = observer {
+        observer(DeepScanWorkerEvent::Gpu {
+            snapshot: Box::new(gpu.clone()),
+        })?;
+        observer(DeepScanWorkerEvent::Stage {
+            stage: DeepScanStage::GpuEnrichment,
+        })?;
+    }
+    let identity_provider = LiveIdentityProvider::new();
+    let observed_at = chrono::Utc::now().to_rfc3339();
+    for record in &mut processes {
+        // Only the dedicated worker's observed path may inspect arbitrary
+        // checkout files. Its base records were streamed first, so a deadline
+        // here preserves their counters with context explicitly unknown.
+        if observer.is_some() {
+            let (user_intent, workspace) = collect_workflow_context(record);
+            record.user_intent = user_intent;
+            record.workspace = workspace;
+        }
+        let handles = collect_gpu_handles(record.pid.0, record.fd.as_ref());
+        let identity = record.to_identity();
+        let identity_verified =
+            record.can_automate() && matches!(identity_provider.revalidate(&identity), Ok(true));
+        let evidence =
+            process_gpu_evidence(record.fd.as_ref(), handles, identity_verified, &observed_at);
+        record
+            .local_resource_evidence
+            .extend(gpu_resource_evidence(record.pid.0, &evidence));
+        record.gpu = Some(evidence);
+        if let Some(observer) = observer {
+            observer(DeepScanWorkerEvent::Record {
+                record: Box::new(record.clone()),
+                enriched: true,
+            })?;
+        }
+    }
+    warnings.extend(
+        gpu.provenance
+            .warnings
+            .iter()
+            .map(|warning| format!("GPU: {warning}")),
+    );
     let duration = start.elapsed();
     let process_count = processes.len();
 
@@ -493,15 +1250,32 @@ fn finish_scan(
         );
     }
 
+    let metadata = DeepScanMetadata {
+        started_at,
+        duration_ms: duration.as_millis() as u64,
+        process_count,
+        skipped_count,
+        warnings,
+        collection: DeepScanCollection {
+            complete: true,
+            requested_count: Some(requested_count),
+            processed_count: process_count + skipped_count + failed,
+            incomplete_count: Some(0),
+            failed_count: failed,
+            enriched_count: process_count,
+            stage: DeepScanStage::Complete,
+            ..DeepScanCollection::default()
+        },
+    };
+    if let Some(observer) = observer {
+        observer(DeepScanWorkerEvent::Complete {
+            metadata: metadata.clone(),
+        })?;
+    }
     Ok(DeepScanResult {
         processes,
-        metadata: DeepScanMetadata {
-            started_at,
-            duration_ms: duration.as_millis() as u64,
-            process_count,
-            skipped_count,
-            warnings,
-        },
+        gpu,
+        metadata,
     })
 }
 
@@ -599,9 +1373,7 @@ fn parse_probed_process(
     let fd = parse_fd(pid); // fd is a directory, still sync for now
     let local_resource_evidence = collect_local_resource_evidence(pid, fd.as_ref());
     let wchan = parse_wchan(pid); // wchan might be better probed but keep sync for now
-    let network = network_snapshot.get_process_info(pid);
-
-    Ok(DeepScanRecord {
+    let mut record = DeepScanRecord {
         pid: ProcessId(pid),
         ppid: ProcessId(stat_info.ppid),
         uid,
@@ -619,14 +1391,20 @@ fn parse_probed_process(
         mem,
         fd,
         local_resource_evidence,
+        gpu: None,
+        user_intent: None,
+        workspace: None,
         cgroup,
         wchan,
-        network,
+        network: None,
+        network_unavailable: Vec::new(),
         environ,
         starttime: stat_info.starttime,
         source: "deep_scan".to_string(),
         identity_quality,
-    })
+    };
+    record.collect_network(network_snapshot);
+    Ok(record)
 }
 
 /// List all PIDs from /proc.
@@ -722,7 +1500,6 @@ fn scan_process(
     let local_resource_evidence = collect_local_resource_evidence(pid, fd.as_ref());
     let cgroup = parse_cgroup(pid);
     let wchan = parse_wchan(pid);
-    let network = network_snapshot.get_process_info(pid);
 
     // Collect environment variables if requested (may contain sensitive data)
     let environ = if include_environ {
@@ -731,7 +1508,7 @@ fn scan_process(
         None
     };
 
-    Ok(DeepScanRecord {
+    let mut record = DeepScanRecord {
         pid: ProcessId(pid),
         ppid: ProcessId(stat_info.ppid),
         uid,
@@ -749,14 +1526,20 @@ fn scan_process(
         mem,
         fd,
         local_resource_evidence,
+        gpu: None,
+        user_intent: None,
+        workspace: None,
         cgroup,
         wchan,
-        network,
+        network: None,
+        network_unavailable: Vec::new(),
         environ,
         starttime: stat_info.starttime,
         source: "deep_scan".to_string(),
         identity_quality,
-    })
+    };
+    record.collect_network(network_snapshot);
+    Ok(record)
 }
 
 /// Compute start_id from available information.
@@ -768,6 +1551,381 @@ fn compute_start_id(boot_id: &Option<String>, starttime: u64, pid: u32) -> Start
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn protocol_record(pid: u32) -> DeepScanRecord {
+        DeepScanRecord {
+            pid: ProcessId(pid),
+            ppid: ProcessId(1),
+            uid: 1000,
+            user: "fixture".into(),
+            pgid: Some(pid),
+            sid: Some(pid),
+            start_id: StartId::from_linux("fixture-boot", 12345, pid),
+            comm: "fixture".into(),
+            cmdline: "fixture --wait".into(),
+            exe: None,
+            state: 'S',
+            io: None,
+            schedstat: None,
+            sched: None,
+            mem: None,
+            fd: None,
+            local_resource_evidence: Vec::new(),
+            gpu: None,
+            user_intent: None,
+            workspace: None,
+            cgroup: None,
+            wchan: None,
+            network: None,
+            network_unavailable: Vec::new(),
+            environ: None,
+            starttime: 12345,
+            source: "protocol-fixture".into(),
+            identity_quality: IdentityQuality::Full,
+        }
+    }
+
+    fn protocol_bytes(events: &[DeepScanWorkerEvent]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for event in events {
+            serde_json::to_writer(&mut bytes, event).unwrap();
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+
+    fn process_events(pids: Vec<u32>, record_pid: u32) -> Vec<DeepScanWorkerEvent> {
+        vec![
+            DeepScanWorkerEvent::Inventory { pids },
+            DeepScanWorkerEvent::Stage {
+                stage: DeepScanStage::Processes,
+            },
+            DeepScanWorkerEvent::Record {
+                record: Box::new(protocol_record(record_pid)),
+                enriched: false,
+            },
+        ]
+    }
+
+    fn blocked_worker(events: &[DeepScanWorkerEvent]) -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("worker");
+        let fifo = directory.path().join("worker.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        // Consume the real bounded request, emit complete records, then block
+        // inside a synchronous filesystem open until the owned process is killed.
+        let script = format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' \"$$\" >\"$0.pid\"\ncat <<'PT_DEEP_SCAN_EVENTS'\n{}PT_DEEP_SCAN_EVENTS\nexec 3<\"$0.fifo\"\n",
+            String::from_utf8(protocol_bytes(events)).unwrap(),
+        );
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        (directory, executable)
+    }
+
+    #[test]
+    fn deadline_zero_never_starts_a_worker_and_keeps_unknown_inventory() {
+        for pids in [vec![], vec![41, 42, 41]] {
+            let options = DeepScanOptions {
+                pids,
+                ..DeepScanOptions::default()
+            };
+            let result =
+                deep_scan_with_budget(&options, Duration::ZERO, Path::new("/does/not/exist"))
+                    .expect("zero budget does not validate or launch an executable");
+            assert!(result.metadata.collection.timed_out);
+            assert!(!result.metadata.collection.complete);
+            assert_eq!(result.metadata.collection.processed_count, 0);
+            assert_eq!(result.metadata.skipped_count, 0);
+            assert_eq!(
+                result.metadata.collection.incomplete_count,
+                if options.pids.is_empty() {
+                    None
+                } else {
+                    Some(2)
+                }
+            );
+            assert!(result.processes.is_empty());
+            assert_eq!(result.gpu.has_gpu, None);
+        }
+    }
+
+    #[test]
+    fn deadline_retains_completed_records_when_a_worker_blocks_in_a_fifo_open() {
+        let mut events = process_events(vec![41, 42, 43], 41);
+        events.push(DeepScanWorkerEvent::Skipped {
+            pid: 42,
+            failed: false,
+            warning: None,
+        });
+        let (_directory, executable) = blocked_worker(&events);
+        let options = DeepScanOptions {
+            pids: vec![41, 42, 43],
+            ..DeepScanOptions::default()
+        };
+        let started = Instant::now();
+        let result =
+            deep_scan_with_budget(&options, Duration::from_millis(750), &executable).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            result.metadata.collection.timed_out,
+            "{:?}",
+            result.metadata
+        );
+        assert!(!result.metadata.collection.complete);
+        assert_eq!(result.processes.len(), 1);
+        assert_eq!(result.processes[0].pid.0, 41);
+        assert_eq!(result.metadata.collection.processed_count, 2);
+        assert_eq!(result.metadata.collection.incomplete_count, Some(1));
+        assert_eq!(result.metadata.skipped_count, 1);
+        assert_eq!(result.metadata.collection.enriched_count, 0);
+        assert_eq!(result.metadata.collection.stage, DeepScanStage::Processes);
+        assert!(result.processes[0].gpu.is_none());
+    }
+
+    #[test]
+    fn deadline_during_gpu_keeps_process_evidence_without_claiming_completion() {
+        let mut events = process_events(vec![41], 41);
+        events.push(DeepScanWorkerEvent::Stage {
+            stage: DeepScanStage::Gpu,
+        });
+        let (_directory, executable) = blocked_worker(&events);
+        let options = DeepScanOptions {
+            pids: vec![41],
+            ..DeepScanOptions::default()
+        };
+        let result =
+            deep_scan_with_budget(&options, Duration::from_millis(750), &executable).unwrap();
+        assert!(
+            result.metadata.collection.timed_out,
+            "{:?}",
+            result.metadata
+        );
+        assert!(!result.metadata.collection.complete);
+        assert_eq!(result.metadata.collection.incomplete_count, Some(0));
+        assert_eq!(result.metadata.collection.stage, DeepScanStage::Gpu);
+        assert_eq!(result.metadata.process_count, 1);
+        assert_eq!(result.gpu.has_gpu, None);
+        assert!(result.processes[0].gpu.is_none());
+    }
+
+    #[test]
+    fn deadline_protocol_rejects_unrequested_duplicate_and_reused_processes() {
+        let options = DeepScanOptions {
+            pids: vec![41],
+            ..DeepScanOptions::default()
+        };
+        let prefix = protocol_bytes(&process_events(vec![41], 41));
+        let mut stream = DeepScanStream::new(&options, 1000);
+        stream.consume(&prefix).unwrap();
+        let duplicate = protocol_bytes(&[DeepScanWorkerEvent::Record {
+            record: Box::new(protocol_record(41)),
+            enriched: false,
+        }]);
+        assert!(stream.consume(&duplicate).is_err());
+
+        let mut stream = DeepScanStream::new(&options, 1000);
+        assert!(stream
+            .consume(&protocol_bytes(&process_events(vec![41], 42)))
+            .is_err());
+        assert!(stream.result.processes.is_empty());
+
+        let mut stream = DeepScanStream::new(&options, 1000);
+        stream.consume(&prefix).unwrap();
+        stream
+            .consume(&protocol_bytes(&[
+                DeepScanWorkerEvent::Stage {
+                    stage: DeepScanStage::Gpu,
+                },
+                DeepScanWorkerEvent::Gpu {
+                    snapshot: Box::default(),
+                },
+                DeepScanWorkerEvent::Stage {
+                    stage: DeepScanStage::GpuEnrichment,
+                },
+            ]))
+            .unwrap();
+        let mut reused = protocol_record(41);
+        reused.start_id = StartId::from_linux("fixture-boot", 99999, 41);
+        reused.gpu = Some(ProcessGpuEvidence::default());
+        assert!(stream
+            .consume(&protocol_bytes(&[DeepScanWorkerEvent::Record {
+                record: Box::new(reused),
+                enriched: true
+            }]))
+            .is_err());
+        assert_eq!(stream.result.processes[0].starttime, 12345);
+    }
+
+    #[test]
+    fn deadline_protocol_requires_a_complete_terminal_record_and_bounds_messages() {
+        let options = DeepScanOptions {
+            pids: vec![41],
+            ..DeepScanOptions::default()
+        };
+        let bytes = protocol_bytes(&process_events(vec![41], 41));
+        let mut stream = DeepScanStream::new(&options, 1000);
+        for byte in &bytes {
+            stream.consume(std::slice::from_ref(byte)).unwrap();
+        }
+        stream.consume(b"{\"event\":\"complete\"").unwrap();
+        let partial = stream.finish(Instant::now(), true);
+        assert_eq!(partial.processes.len(), 1);
+        assert!(!partial.metadata.collection.complete);
+
+        let mut stream = DeepScanStream::new(&options, 1000);
+        assert!(stream
+            .consume(&vec![b' '; WORKER_MESSAGE_LIMIT + 1])
+            .is_err());
+        assert!(stream.result.metadata.collection.output_truncated);
+        assert!(stream.pending.len() <= WORKER_MESSAGE_LIMIT);
+    }
+
+    #[test]
+    fn deadline_protocol_verifies_terminal_totals_before_declaring_completion() {
+        let options = DeepScanOptions {
+            pids: vec![41],
+            ..DeepScanOptions::default()
+        };
+        for terminal_count in [2, 1] {
+            let mut events = process_events(vec![41], 41);
+            let mut enriched = protocol_record(41);
+            enriched.gpu = Some(ProcessGpuEvidence::default());
+            events.extend([
+                DeepScanWorkerEvent::Stage {
+                    stage: DeepScanStage::Gpu,
+                },
+                DeepScanWorkerEvent::Gpu {
+                    snapshot: Box::default(),
+                },
+                DeepScanWorkerEvent::Stage {
+                    stage: DeepScanStage::GpuEnrichment,
+                },
+                DeepScanWorkerEvent::Record {
+                    record: Box::new(enriched),
+                    enriched: true,
+                },
+                DeepScanWorkerEvent::Complete {
+                    metadata: DeepScanMetadata {
+                        started_at: "2026-01-01T00:00:00Z".into(),
+                        duration_ms: 5,
+                        process_count: terminal_count,
+                        skipped_count: 0,
+                        warnings: vec![],
+                        collection: DeepScanCollection {
+                            complete: true,
+                            requested_count: Some(1),
+                            processed_count: 1,
+                            incomplete_count: Some(0),
+                            enriched_count: 1,
+                            stage: DeepScanStage::Complete,
+                            ..DeepScanCollection::default()
+                        },
+                    },
+                },
+            ]);
+            let mut stream = DeepScanStream::new(&options, 1000);
+            let parsed = stream.consume(&protocol_bytes(&events));
+            assert_eq!(parsed.is_ok(), terminal_count == 1);
+            let result = stream.finish(Instant::now(), parsed.is_ok());
+            assert_eq!(result.metadata.collection.complete, terminal_count == 1);
+            assert_eq!(result.metadata.process_count, 1);
+            assert_eq!(result.metadata.collection.enriched_count, 1);
+            assert_eq!(result.metadata.collection.budget_ms, Some(1000));
+        }
+    }
+
+    #[test]
+    fn deadline_explicit_pid_order_preserves_probe_priority() {
+        let options = DeepScanOptions {
+            pids: vec![300, 100, 300, 200],
+            ..DeepScanOptions::default()
+        };
+        let observed = Mutex::new(None);
+        let observer = |event| {
+            if let DeepScanWorkerEvent::Inventory { pids } = event {
+                *observed.lock().unwrap() = Some(pids);
+                Err(DeepScanError::Worker("stop after inventory".into()))
+            } else {
+                panic!("inventory must precede every probe");
+            }
+        };
+        assert!(matches!(
+            deep_scan_observed(&options, Some(&observer)),
+            Err(DeepScanError::Worker(_))
+        ));
+        assert_eq!(observed.into_inner().unwrap().unwrap(), vec![300, 100, 200]);
+    }
+
+    #[test]
+    fn deadline_cancels_worker_before_invoking_progress_callbacks() {
+        struct ConfirmWorkerStopped {
+            marker: PathBuf,
+            events: Mutex<Vec<ProgressEvent>>,
+        }
+        impl ProgressEmitter for ConfirmWorkerStopped {
+            fn emit(&self, event: ProgressEvent) {
+                let pid: u32 = fs::read_to_string(&self.marker)
+                    .expect("worker recorded its identity before streaming")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                let checked = Instant::now();
+                loop {
+                    let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|contents| parse_proc_stat_content(&contents))
+                        .map(|stat| stat.state);
+                    if matches!(state, None | Some('Z') | Some('X')) {
+                        break;
+                    }
+                    assert!(
+                        checked.elapsed() < Duration::from_secs(1),
+                        "a progress callback ran while collection was still active"
+                    );
+                    thread::sleep(Duration::from_millis(5));
+                }
+                self.events.lock().unwrap().push(event);
+            }
+        }
+
+        let events = process_events(vec![41], 41);
+        let (_directory, executable) = blocked_worker(&events);
+        let emitter = Arc::new(ConfirmWorkerStopped {
+            marker: executable.with_extension("pid"),
+            events: Mutex::new(Vec::new()),
+        });
+        let options = DeepScanOptions {
+            pids: vec![41],
+            use_wait_free: false,
+            progress: Some(emitter.clone()),
+            ..DeepScanOptions::default()
+        };
+        let result =
+            deep_scan_with_budget(&options, Duration::from_millis(750), &executable).unwrap();
+        assert!(result.metadata.collection.timed_out);
+        assert_eq!(result.metadata.process_count, 1);
+        let events = emitter.events.lock().unwrap();
+        assert_eq!(
+            events.len(),
+            3,
+            "progress is coalesced to a bounded event set"
+        );
+        assert_eq!(events[0].event, event_names::DEEP_SCAN_STARTED);
+        assert_eq!(events[0].details["wait_free"], serde_json::json!(false));
+        assert_eq!(events[1].event, event_names::DEEP_SCAN_PROGRESS);
+        assert_eq!(
+            serde_json::to_value(&events[1]).unwrap()["progress"]["current"],
+            1
+        );
+        assert_eq!(events[2].event, event_names::DEEP_SCAN_COMPLETE);
+        assert_eq!(events[2].details["complete"], serde_json::json!(false));
+        assert_eq!(events[2].details["timed_out"], serde_json::json!(true));
+    }
 
     #[test]
     fn test_resolve_username_root() {
@@ -891,6 +2049,108 @@ mod tests {
             comm = record.comm.as_str(),
             state = format!("{}", record.state).as_str()
         );
+    }
+
+    #[test]
+    fn worker_collects_checkout_context_on_both_collection_paths() {
+        use std::process::{Command, Stdio};
+
+        struct OwnedChild(std::process::Child);
+        impl Drop for OwnedChild {
+            fn drop(&mut self) {
+                // Only an unreaped owned child is signalled; an exited child
+                // reaped by try_wait is never addressed again by numeric PID.
+                if matches!(self.0.try_wait(), Ok(None)) {
+                    let _ = self.0.kill();
+                }
+                let _ = self.0.wait();
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "pt-deep-workflow-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let main_gitdir = root.join("main/.git");
+        let worktree = root.join("linked");
+        let gitdir = main_gitdir.join("worktrees/linked");
+        let cwd = worktree.join("src");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(main_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(gitdir.join("HEAD"), "ref: refs/heads/agent-work\n").unwrap();
+        fs::write(gitdir.join("index"), b"owned workflow fixture").unwrap();
+        fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .unwrap();
+        let mut child = OwnedChild(
+            Command::new("sleep")
+                .arg("60")
+                .current_dir(&cwd)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|boot| boot.trim().to_string());
+
+        for use_wait_free in [false, true] {
+            assert!(child.0.try_wait().unwrap().is_none());
+            let options = DeepScanOptions {
+                pids: vec![child.0.id()],
+                skip_inaccessible: false,
+                include_environ: false,
+                use_wait_free,
+                progress: None,
+            };
+            let direct = deep_scan(&options).unwrap();
+            assert!(direct
+                .processes
+                .iter()
+                .all(|record| { record.user_intent.is_none() && record.workspace.is_none() }));
+            let observer = |_event: DeepScanWorkerEvent| Ok(());
+            let scan = deep_scan_observed(&options, Some(&observer)).unwrap();
+            let record = scan.processes.first().expect("owned process was scanned");
+            let intent = record.user_intent.as_ref().expect("identity-bound context");
+            assert_eq!(intent.pid, child.0.id());
+            assert!(intent.privacy_mode.repo_activity_collected);
+            assert!(!intent.privacy_mode.session_mux_enabled);
+            assert!(!intent.privacy_mode.ssh_enabled);
+            assert!(intent.evidence.iter().any(|evidence| {
+                evidence.signal_type
+                    == super::super::user_intent::IntentSignalType::ActiveRepoContext
+            }));
+            let workspace = record.workspace.as_ref().expect("checkout provenance");
+            assert_eq!(workspace.pid, child.0.id());
+            assert_eq!(
+                workspace.worktree.as_ref().unwrap().effective_path(),
+                fs::canonicalize(&worktree).unwrap().to_str().unwrap()
+            );
+            assert_eq!(
+                workspace.head_state,
+                Some(pt_common::HeadState::Branch {
+                    name: "agent-work".to_string()
+                })
+            );
+
+            // The optional fields survive the same serialization used by the
+            // worker stream; stale numeric-PID joins never acquire context.
+            let serialized = serde_json::to_value(record).unwrap();
+            assert!(serialized["user_intent"].is_object());
+            assert!(serialized["workspace"].is_object());
+            let mut stale = record.clone();
+            stale.start_id = compute_start_id(&boot_id, record.starttime + 1, record.pid.0);
+            let (intent, workspace) = collect_workflow_context(&stale);
+            assert!(intent.is_none());
+            assert!(workspace.is_none());
+        }
     }
 
     #[test]

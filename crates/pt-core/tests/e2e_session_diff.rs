@@ -9,7 +9,7 @@
 //! - `diff --category` filters by delta kind
 //! - `agent diff --base` with focus modes (all, new, removed, changed)
 //! - `agent sessions` lists and shows session details
-//! - `agent sessions --cleanup` removes old sessions
+//! - `agent sessions --cleanup` previews old sessions and requires confirmation to remove them
 //! - Error paths: invalid session IDs, missing sessions, incompatible flags
 //! - Exit codes for success and error paths
 //!
@@ -174,6 +174,7 @@ fn create_custom_session(
         session_id,
         "host-test",
         InferenceArtifact {
+            decision_skipped: Vec::new(),
             candidate_count: inferences.len(),
             candidates: inferences,
         },
@@ -224,6 +225,7 @@ fn inf(
         confidence: "high".to_string(),
         recommended_action: action.to_string(),
         score,
+        evidence_ledger: None,
         blast_radius_risk_level: None,
         blast_radius_total_affected: None,
         provenance_evidence_completeness: None,
@@ -623,6 +625,84 @@ fn test_diff_category_filter() {
 }
 
 #[test]
+fn diff_uses_validated_snapshots_from_one_host() {
+    let dir = tempdir().unwrap();
+    let data_dir = dir.path().to_str().unwrap();
+    let store = SessionStore::at_data_dir(dir.path());
+    let base = create_custom_session(data_dir, "pt-20260317-000001-aaab", vec![], vec![]);
+    let foreign = create_custom_session(data_dir, "pt-20260317-000002-aaac", vec![], vec![]);
+    let compare = create_custom_session(
+        data_dir,
+        "pt-20260317-000003-aaad",
+        vec![proc(100, 42, 1000, "b1:100:100", "S", 3600)],
+        vec![inf(100, "b1:100:100", "useful_bad", 40, "review", 0.3)],
+    );
+    for (id, time) in [
+        (&base, "00:00:01"),
+        (&foreign, "00:00:02"),
+        (&compare, "00:00:03"),
+    ] {
+        let handle = store.open(&SessionId(id.clone())).unwrap();
+        let mut manifest = handle.read_manifest().unwrap();
+        manifest.timing.created_at = format!("2026-03-17T{time}Z");
+        handle.write_manifest(&manifest).unwrap();
+    }
+    let foreign_handle = store.open(&SessionId(foreign.clone())).unwrap();
+    for file in ["scan/inventory.json", "inference/results.json"] {
+        let path = foreign_handle.dir.join(file);
+        let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        envelope["host_id"] = "another-host".into();
+        std::fs::write(path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    }
+    let output = pt_core_with_data(data_dir)
+        .args(["--format", "json", "diff", "--last"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let diff: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(diff["comparison"]["base_session"], base);
+    assert_eq!(diff["comparison"]["compare_session"], compare);
+    assert_eq!(diff["comparison"]["host_id"], "host-test");
+    assert_eq!(diff["summary"]["new_count"], 1);
+    pt_core_with_data(data_dir)
+        .args(["diff", &base, &foreign])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("different hosts"));
+
+    let handle = store.open(&SessionId(compare.clone())).unwrap();
+    let path = handle.dir.join("inference/results.json");
+    let mut envelope: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    envelope["payload"]["candidates"][0]["score"] = 99.into();
+    std::fs::write(path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    pt_core_with_data(data_dir)
+        .args(["diff", &base, &compare])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("integrity check failed"));
+
+    // A valid checksum on the wrong process's result still cannot establish continuity.
+    persist_inference(
+        &handle,
+        &compare,
+        "host-test",
+        InferenceArtifact {
+            decision_skipped: Vec::new(),
+            candidate_count: 1,
+            candidates: vec![inf(100, "b1:999:100", "abandoned", 90, "kill", 0.9)],
+        },
+    )
+    .unwrap();
+    pt_core_with_data(data_dir)
+        .args(["diff", &base, &compare])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("does not match its inventory"));
+}
+
+#[test]
 fn test_diff_json_includes_lifecycle_metadata() {
     let dir = tempdir().expect("tempdir");
     let data_dir = dir.path().to_str().unwrap();
@@ -971,39 +1051,108 @@ fn test_agent_sessions_invalid_session_id() {
 // ============================================================================
 
 #[test]
-fn test_agent_sessions_cleanup_removes_old() {
+fn test_agent_sessions_cleanup_previews_then_removes_only_eligible_sessions() {
     let dir = tempdir().expect("tempdir");
     let data_dir = dir.path().to_str().unwrap();
 
-    // Create a session
-    create_snapshot(data_dir, None);
-
-    // Cleanup with 0 hours (should clean everything)
-    // Note: Sessions just created won't be "older than 0d" in practice,
-    // so use "0h" or "1s" if supported. Otherwise just test the command works.
-    let output = pt_core_with_data(data_dir)
-        .args([
-            "--format",
-            "json",
-            "agent",
-            "sessions",
-            "--cleanup",
-            "--older-than",
-            "0d",
-        ])
-        .assert()
-        .get_output()
-        .stdout
-        .clone();
-
-    // If zero-duration isn't supported, the command may error — that's fine,
-    // we just verify the command is parseable.
-    if let Ok(json) = serde_json::from_slice::<Value>(&output) {
-        assert!(
-            json.get("removed_count").is_some() || json.get("status").is_some(),
-            "cleanup should produce structured output"
-        );
+    let sessions = dir.path().join("sessions");
+    let mut predicted_bytes = 0u64;
+    for (suffix, old, state) in [
+        ("plan", true, SessionState::Planned),
+        ("scan", true, SessionState::Scanning),
+        ("exec", true, SessionState::Executing),
+        ("undo", true, SessionState::Completed),
+        ("fres", false, SessionState::Completed),
+    ] {
+        let id = SessionId(format!("pt-20260101-000000-{suffix}"));
+        let path = sessions.join(&id.0);
+        std::fs::create_dir_all(path.join("scan")).unwrap();
+        let mut manifest = SessionManifest::new(&id, None, SessionMode::RobotPlan, None);
+        manifest.state = state;
+        if old {
+            manifest.timing.created_at = "2001-01-01T00:00:00Z".into();
+        }
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        std::fs::write(path.join("manifest.json"), &manifest_bytes).unwrap();
+        std::fs::write(path.join("scan/inventory.json"), b"[]").unwrap();
+        if suffix == "undo" {
+            std::fs::create_dir_all(path.join("action/reversals")).unwrap();
+        }
+        if matches!(suffix, "plan" | "scan") {
+            predicted_bytes += manifest_bytes.len() as u64 + 2;
+        }
     }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        sessions.join("pt-20260101-000000-fres"),
+        sessions.join("pt-20260101-000000-scan/external"),
+    )
+    .unwrap();
+
+    let run = |format: &str, args: &[&str]| -> Value {
+        let output = pt_core_with_data(data_dir)
+            .args([
+                "--format",
+                format,
+                "agent",
+                "sessions",
+                "--cleanup",
+                "--older-than",
+                "7d",
+            ])
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice(&output).unwrap()
+    };
+    let eligible = serde_json::json!(["pt-20260101-000000-plan", "pt-20260101-000000-scan"]);
+    for args in [
+        &[][..],
+        &["--robot"][..],
+        &["--yes", "--dry-run"][..],
+        &["--yes", "--shadow"][..],
+    ] {
+        let preview = run("json", args);
+        assert_eq!(preview["preview"], true);
+        assert_eq!(preview["removed_count"], 0);
+        assert_eq!(preview["eligible_sessions"], eligible);
+        assert_eq!(preview["eligible_count"], 2);
+        assert_eq!(preview["eligible_file_bytes"], predicted_bytes);
+        assert!(sessions
+            .join("pt-20260101-000000-plan/manifest.json")
+            .is_file());
+    }
+    assert_eq!(run("jsonl", &[])["eligible_sessions"], eligible);
+    for invalid in [
+        &["--session", "pt-20260101-000000-plan"][..],
+        &["--limit", "10"][..],
+        &["--older-than=-1d"][..],
+    ] {
+        pt_core_with_data(data_dir)
+            .args(["agent", "sessions", "--cleanup", "--yes"])
+            .args(invalid)
+            .assert()
+            .code(10);
+        assert!(sessions.join("pt-20260101-000000-plan").is_dir());
+    }
+    let applied = run("json", &["--yes"]);
+    assert_eq!(applied["preview"], false);
+    assert_eq!(applied["removed_sessions"], eligible);
+    assert_eq!(applied["eligible_file_bytes"], predicted_bytes);
+    for suffix in ["plan", "scan"] {
+        assert!(!sessions
+            .join(format!("pt-20260101-000000-{suffix}"))
+            .exists());
+    }
+    for suffix in ["exec", "undo", "fres"] {
+        assert!(sessions
+            .join(format!("pt-20260101-000000-{suffix}/manifest.json"))
+            .is_file());
+    }
+    assert_eq!(run("json", &["--yes"])["removed_count"], 0);
 }
 
 // ============================================================================
