@@ -15,6 +15,7 @@ Last merge: upstream `main` at b4f44dc (committed 2026-11-27 22:10 -0500; v2.4.2
 | `.beads/` is no longer tracked, except its `.gitignore`, which ignores everything. The files stay on disk, and the fork's own work is tracked in this checkout's br. It is not part of a release. | ACFS's agents take reports on pt in this repo (the operator, 2026-10-14), and br writes the local user name and checkout path into every bead, while this fork is public | b643128 |
 | A bare `pt update` runs the installer without `--verify` and warns that the release is unsigned; `pt update --verify` still requires a signature | the fork has no signing key (the operator, 2026-10-12), so a verified update refused every fork release | 83054a3; kept in 40dd523 on upstream's direct run of the downloaded installer |
 | `release.yml`'s release notes take the install URL from `${{ github.repository }}`, show `--verify` only for a signed release, and say when a release is unsigned | the notes told readers to curl upstream's installer and to use a `--verify` that refuses the fork's releases | 2d3738b |
+| Temporary musl build fix: `kernel_has_no_time_namespaces` in `action/prechecks.rs` compares `f_type` and `PROC_SUPER_MAGIC` as `u64`. Drop it once upstream builds for musl (bd-0phf). | upstream's comparison (5984a962) does not compile for musl, where `f_type` is `u64`, and the release needs the musl builds | e371115 |
 
 ## Releases
 
@@ -26,7 +27,8 @@ Releases are unsigned: the fork has no signing key. A bare `pt update` installs 
 |---|---|
 | v2.3.0-herdr.1 | upstream's v2.3.0, plus the herdr, `OWNER`, version-suffix and CI changes above |
 | v2.3.0-herdr.2 | v2.3.0-herdr.1, plus the local bead queue, the unsigned `pt update` and the release notes |
-| v2.4.2-herdr.1 | upstream `main` at b4f44dc (v2.4.2 and 145 commits after it), plus every change above |
+| v2.4.2-herdr.1 | tag only, no release: its release run failed on the musl builds (bd-0phf) |
+| v2.4.2-herdr.2 | upstream `main` at b4f44dc (v2.4.2 and 145 commits after it), plus every change above, including the temporary musl build fix |
 
 ## Merging upstream
 
